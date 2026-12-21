@@ -1,0 +1,27 @@
+*.bak
+*.bak-*
+_bak_*
+cache/
+cert_*
+core.*
+_deploy_*
+.env
+.env.*
+install/
+*.key
+*.log
+mer/install/
+node_modules/
+*.old
+*.pem
+public/uploads/
+runtime/
+*.tar.gz
+*.tgz
+tmp/
+vendor/
+wp-content/cache/
+wp-content/upgrade/
+wp-content/uploads/
+*.zip
+# 敏感与体积排除（20261221 建立）

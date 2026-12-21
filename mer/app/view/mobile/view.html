@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title><?=$siteName?></title>
+    <style>
+        html, body {
+            margin: 0;
+            height: 100%;
+        }
+        #frame {
+            width: 350px;
+            height: 100%;
+            margin: 0 auto;
+        }
+        #page {
+            width: 100%;
+            height: 100%;
+            display: block;
+            border: 0;
+        }
+    </style>
+</head>
+<body>
+<div id="frame">
+    <iframe id="page" src="<?=$url?>" frameborder="0"></iframe>
+</div>
+</body>
+</html>

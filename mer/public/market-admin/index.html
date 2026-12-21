@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>每食达 · 行情采集台</title>
+<style>
+  :root {
+    --blue: #014DC3;
+    --blue-2: #2A6BE0;
+    --ink: #16202B;
+    --muted: #7A8797;
+    --line: #E3E9F1;
+    --bg: #F2F5F9;
+    --red: #E4393C;
+    --green: #1F7A52;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--ink); background: var(--bg); }
+  button, input, select, textarea { font: inherit; }
+  .hide { display: none !important; }
+
+  /* 登录 */
+  .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #013A96, #2A6BE0); padding: 24px; }
+  .login-card { width: 380px; max-width: 100%; background: #fff; border-radius: 16px; padding: 30px 28px; box-shadow: 0 20px 60px rgba(1, 40, 100, .35); }
+  .login-card h1 { margin: 0 0 4px; font-size: 22px; }
+  .login-card p { margin: 0 0 22px; color: var(--muted); font-size: 13px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; margin-bottom: 6px; font-size: 13px; color: var(--muted); }
+  .input, .select, .textarea { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; background: #fff; outline: none; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(1,77,195,.12); }
+  .btn { border: 0; border-radius: 8px; padding: 9px 16px; background: var(--blue); color: #fff; cursor: pointer; font-weight: 600; }
+  .btn:hover { background: #0140a3; }
+  .btn.ghost { background: #fff; color: var(--blue); border: 1px solid #B9CCEA; }
+  .btn.ghost:hover { background: #F3F8FF; }
+  .btn.danger { background: #fff; color: var(--red); border: 1px solid #F2B9B8; }
+  .btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 6px; }
+  .login-btn { width: 100%; padding: 11px; margin-top: 6px; }
+  .login-err { color: var(--red); font-size: 13px; min-height: 20px; }
+
+  /* 主体 */
+  .shell { max-width: 1220px; margin: 0 auto; padding: 0 20px 40px; }
+  .top { background: linear-gradient(135deg, #014DC3, #2A6BE0); color: #fff; margin: 0 -20px 20px; padding: 20px calc((100vw - 1220px) / 2 + 20px); display: flex; align-items: center; gap: 16px; }
+  .top h1 { font-size: 20px; margin: 0; }
+  .top .sub { font-size: 12px; opacity: .85; margin-left: 10px; }
+  .top .spacer { flex: 1; }
+  .top .who { font-size: 13px; opacity: .9; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tab { padding: 8px 18px; border-radius: 999px; background: #fff; color: var(--muted); cursor: pointer; border: 1px solid var(--line); }
+  .tab.on { background: var(--blue); color: #fff; border-color: var(--blue); font-weight: 600; }
+  .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px 16px; border: 1px solid var(--line); }
+  .card .k { font-size: 12px; color: var(--muted); }
+  .card .v { font-size: 24px; font-weight: 800; margin-top: 2px; }
+  .card .s { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .panel { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { font-size: 15px; margin: 0 0 4px; }
+  .panel .desc { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .grid .span2 { grid-column: span 2; }
+  .grid .span4 { grid-column: span 4; }
+  .actions { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+  .note { font-size: 12px; color: var(--muted); }
+  .note.warn { color: #A26900; background: #FFF8E6; border: 1px solid #F5E2B0; padding: 8px 10px; border-radius: 8px; }
+
+  /* 表格 */
+  .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 12px; }
+  .filters .field { margin: 0; min-width: 140px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: top; font-size: 13px; }
+  th { background: #F7F9FC; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  td.num { font-variant-numeric: tabular-nums; font-weight: 700; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: #EAF1FC; color: var(--blue); }
+  .pill.o { background: #FFF3E6; color: #B35A00; }
+  .pill.w { background: #EAF7F1; color: var(--green); }
+  .empty { padding: 34px 0; text-align: center; color: var(--muted); }
+  .pager { display: flex; gap: 8px; align-items: center; justify-content: flex-end; margin-top: 12px; }
+  .pager button { padding: 5px 12px; }
+  .toast { position: fixed; left: 50%; top: 24px; transform: translateX(-50%); background: rgba(22,32,43,.92); color: #fff; padding: 10px 18px; border-radius: 8px; z-index: 99; max-width: 80vw; }
+  .toast.err { background: rgba(180, 30, 30, .95); }
+  .toast.hide { display: none; }
+
+  @media (max-width: 900px) {
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid .span4 { grid-column: span 2; }
+    .top { padding: 16px 20px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="loginView" class="login-wrap">
+  <div class="login-card">
+    <h1>行情采集台</h1>
+    <p>每食达 · 三口径行情录入（产地 / 批发市场 / 电商批发）</p>
+    <div class="field">
+      <label>后台管理员账号</label>
+      <input id="loginAccount" class="input" autocomplete="username" placeholder="后台账号" />
+    </div>
+    <div class="field">
+      <label>密码</label>
+      <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="密码" />
+    </div>
+    <div id="loginErr" class="login-err"></div>
+    <button class="btn login-btn" onclick="doLogin()">登录</button>
+    <p class="note" style="margin-top:14px;margin-bottom:0;">使用 CRMEB 后台管理员账号登录；行情采集不参与商品定价。</p>
+  </div>
+</div>
+
+<div id="appView" class="hide">
+  <div class="top">
+    <h1>行情采集台</h1><span class="sub">三口径分列 · 不混算 · 不取平均</span>
+    <span class="spacer"></span>
+    <span class="who" id="whoText"></span>
+    <button class="btn ghost sm" onclick="logout()">退出</button>
+  </div>
+
+  <div class="shell">
+    <div class="cards">
+      <div class="card"><div class="k">行情品类</div><div class="v" id="statCate">-</div><div class="s">一期 10 个</div></div>
+      <div class="card"><div class="k">产地价格</div><div class="v" id="statOrigin">-</div><div class="s" id="statOriginDate">最新 -</div></div>
+      <div class="card"><div class="k">批发市场价格</div><div class="v" id="statWholesale">-</div><div class="s" id="statWholesaleDate">最新 -</div></div>
+      <div class="card"><div class="k">电商批发价格</div><div class="v" id="statEcommerce">-</div><div class="s" id="statEcommerceDate">最新 -</div></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab on" data-tab="entry" onclick="switchTab('entry')">录入价格</div>
+      <div class="tab" data-tab="list" onclick="switchTab('list')">价格列表</div>
+      <div class="tab" data-tab="spec" onclick="switchTab('spec')">规格字典</div>
+    </div>
+
+    <!-- 录入 -->
+    <section id="tab-entry">
+      <div class="panel">
+        <h2>新增 / 覆盖价格</h2>
+        <div class="desc">同口径 + 品类 + 规格 + 地区 + 市场 + 日期 视为同一条，再次保存会覆盖主流价与区间。</div>
+        <div class="grid">
+          <div class="field">
+            <label>价格口径 *</label>
+            <select id="fPriceType" class="select" onchange="onTypeChange()">
+              <option value="origin">产地价格</option>
+              <option value="wholesale">批发市场价格</option>
+              <option value="ecommerce">电商批发价格</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>行情品类 *</label>
+            <select id="fCate" class="select" onchange="onCateChange()"></select>
+          </div>
+          <div class="field">
+            <label>规格 *</label>
+            <select id="fSpec" class="select" onchange="onSpecChange()"></select>
+          </div>
+          <div class="field">
+            <label>单位 *</label>
+            <input id="fUnit" class="input" placeholder="元/斤、元/件、元/kg" />
+          </div>
+          <div class="field">
+            <label>地区 <span class="note">产地/批发市场必填</span></label>
+            <input id="fRegion" class="input" placeholder="如 越南同塔 / 广东湛江 / 南宁" />
+          </div>
+          <div class="field">
+            <label>市场 / 平台名称</label>
+            <input id="fMarketName" class="input" placeholder="如 南宁海吉星 / 每食达供应大厅" />
+          </div>
+          <div class="field">
+            <label>市场编码 <span class="note">可留空自动生成</span></label>
+            <input id="fMarketCode" class="input" placeholder="如 hjx_nn / msd_hall" />
+          </div>
+          <div class="field">
+            <label>主流价 *</label>
+            <input id="fPriceMain" class="input" type="number" step="0.01" placeholder="主流报价，不取平均" />
+          </div>
+          <div class="field">
+            <label>最低价</label>
+            <input id="fPriceMin" class="input" type="number" step="0.01" placeholder="选填" />
+          </div>
+          <div class="field">
+            <label>最高价</label>
+            <input id="fPriceMax" class="input" type="number" step="0.01" placeholder="选填" />
+          </div>
+          <div class="field">
+            <label>周期 *</label>
+            <select id="fPeriod" class="select"><option value="day">日</option><option value="week">周</option></select>
+          </div>
+          <div class="field">
+            <label>行情日期 *</label>
+            <input id="fPriceDate" class="input" type="date" />
+          </div>
+          <div class="field">
+            <label>来源类型 *</label>
+            <select id="fSourceType" class="select">
+              <option value="self">自采</option>
+              <option value="official">官方公开</option>
+              <option value="partner">合作方</option>
+              <option value="platform">平台内部</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>采集人</label>
+            <input id="fCollector" class="input" placeholder="运营姓名/编号" />
+          </div>
+          <div class="field">
+            <label>样本数</label>
+            <input id="fSampleCount" class="input" type="number" min="0" placeholder="0" />
+          </div>
+          <div class="field span2">
+            <label>来源链接</label>
+            <input id="fSourceUrl" class="input" placeholder="https://..." />
+          </div>
+          <div class="field span2">
+            <label>凭证 / 截图路径</label>
+            <input id="fEvidence" class="input" placeholder="如 docs/行情采集/20261123/hjx.jpg" />
+          </div>
+          <div class="field span4">
+            <label>备注</label>
+            <input id="fRemark" class="input" placeholder="如 主流规格、含税/包邮口径、样本说明" />
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn" onclick="savePrice()">保存价格</button>
+          <button class="btn ghost" onclick="resetForm()">重置</button>
+          <span class="note">样本 &lt; 3 时请在备注注明「样本不足」，前端展示会降级为参考。</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>CSV 批量导入</h2>
+        <div class="desc">先下载模板，按行填写后导入；单次最多 500 行，逐行校验并返回失败明细。</div>
+        <div class="actions" style="margin-top:0;">
+          <button class="btn ghost" onclick="downloadTemplate()">下载 CSV 模板</button>
+          <input id="csvFile" type="file" accept=".csv,text/csv" onchange="onCsvPick()" />
+        </div>
+        <div id="csvPreview" class="note" style="margin-top:10px;"></div>
+        <div class="actions">
+          <button class="btn" id="csvImportBtn" onclick="importCsv()" disabled>导入 CSV</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 列表 -->
+    <section id="tab-list" class="hide">
+      <div class="panel">
+        <h2>价格列表</h2>
+        <div class="desc">三口径分列展示；编辑会回填到「录入价格」。</div>
+        <div class="filters">
+          <div class="field"><label>口径</label>
+            <select id="qType" class="select" onchange="loadList(1)">
+              <option value="">全部</option>
+              <option value="origin">产地价格</option>
+              <option value="wholesale">批发市场价格</option>
+              <option value="ecommerce">电商批发价格</option>
+            </select>
+          </div>
+          <div class="field"><label>品类</label>
+            <select id="qCate" class="select" onchange="loadList(1)"><option value="">全部</option></select>
+          </div>
+          <div class="field"><label>开始日期</label><input id="qStart" class="input" type="date" onchange="loadList(1)" /></div>
+          <div class="field"><label>结束日期</label><input id="qEnd" class="input" type="date" onchange="loadList(1)" /></div>
+          <div class="field" style="min-width:220px;"><label>关键词</label><input id="qKeyword" class="input" placeholder="市场 / 规格 / 地区" onkeydown="if(event.key==='Enter')loadList(1)" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" onclick="loadList(1)">查询</button></div>
+        </div>
+        <div style="overflow:auto;">
+          <table>
+            <thead><tr>
+              <th>日期</th><th>口径</th><th>品类</th><th>规格</th><th>地区/市场</th>
+              <th>主流价</th><th>区间</th><th>单位</th><th>来源</th><th>采集人</th><th>操作</th>
+            </tr></thead>
+            <tbody id="listBody"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <span class="note" id="listCount"></span>
+          <button class="btn ghost sm" onclick="loadList(pageNo-1)">上一页</button>
+          <span id="pageText" class="note">1</span>
+          <button class="btn ghost sm" onclick="loadList(pageNo+1)">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 规格 -->
+    <section id="tab-spec" class="hide">
+      <div class="panel">
+        <h2>规格字典</h2>
+        <div class="desc">录入价格时从字典选择，避免手写规格漂移；可停用不再使用的规格。</div>
+        <div class="filters">
+          <div class="field"><label>品类</label><select id="sCate" class="select" onchange="loadSpecs()"></select></div>
+          <div class="field" style="min-width:200px;"><label>规格名</label><input id="sName" class="input" placeholder="如 31-40只/斤" /></div>
+          <div class="field" style="min-width:120px;"><label>单位</label><input id="sUnit" class="input" placeholder="元/斤" /></div>
+          <div class="field" style="min-width:100px;"><label>排序</label><input id="sSort" class="input" type="number" value="0" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" onclick="saveSpec()">新增/更新规格</button></div>
+        </div>
+        <table>
+          <thead><tr><th>品类</th><th>规格</th><th>单位</th><th>排序</th><th>操作</th></tr></thead>
+          <tbody id="specBody"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div id="toast" class="toast hide"></div>
+
+<script>
+const TOKEN_KEY = 'MSD_MARKET_ADMIN_TOKEN';
+const API = '';
+let token = localStorage.getItem(TOKEN_KEY) || '';
+let cates = [];
+let specs = [];
+let pageNo = 1;
+let pageSize = 20;
+let csvRows = [];
+let listRows = [];
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast' + (isErr ? ' err' : '');
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => el.className = 'toast hide', 2600);
+}
+async function api(path, options) {
+  options = options || {};
+  const headers = Object.assign({ 'Content-Type': 'application/json', 'X-Source': '9ed24b559c4b4c3c' }, options.headers || {});
+  if (token) headers['X-Token'] = 'Bearer ' + token;
+  const res = await fetch(API + path, Object.assign({}, options, { headers }));
+  let body = {};
+  try { body = await res.json(); } catch (e) { throw new Error('接口返回异常（HTTP ' + res.status + '）'); }
+  if (body.status === 410 || body.status === 40000) { logout(); throw new Error('登录已过期，请重新登录'); }
+  if (body.status !== 200) throw new Error(body.msg || body.message || '请求失败');
+  return body.data;
+}
+
+async function doLogin() {
+  const account = document.getElementById('loginAccount').value.trim();
+  const password = document.getElementById('loginPassword').value;
+  const err = document.getElementById('loginErr');
+  err.textContent = '';
+  if (!account || !password) { err.textContent = '请输入账号和密码'; return; }
+  try {
+    const data = await api('/sys/login', { method: 'POST', body: JSON.stringify({ account, password }) });
+    token = data.token;
+    localStorage.setItem(TOKEN_KEY, token);
+    document.getElementById('whoText').textContent = account;
+    document.getElementById('loginView').classList.add('hide');
+    document.getElementById('appView').classList.remove('hide');
+    await boot();
+  } catch (e) {
+    err.textContent = e.message;
+  }
+}
+function logout() {
+  token = '';
+  localStorage.removeItem(TOKEN_KEY);
+  document.getElementById('appView').classList.add('hide');
+  document.getElementById('loginView').classList.remove('hide');
+}
+
+async function boot() {
+  await loadCates();
+  await loadSummary();
+}
+async function loadSummary() {
+  try {
+    const s = await api('/sys/meishida/market/summary');
+    document.getElementById('statCate').textContent = s.cate_count;
+    const map = [['origin','statOrigin','statOriginDate'],['wholesale','statWholesale','statWholesaleDate'],['ecommerce','statEcommerce','statEcommerceDate']];
+    map.forEach(([k,v,d]) => {
+      const t = s.types[k] || {};
+      document.getElementById(v).textContent = t.count || 0;
+      document.getElementById(d).textContent = '最新 ' + (t.latest_date || '-');
+    });
+  } catch (e) { toast(e.message, true); }
+}
+async function loadCates() {
+  cates = await api('/sys/meishida/market/cates');
+  const opts = cates.map(c => `<option value="${c.market_cate_id}">${esc(c.cate_name)}</option>`).join('');
+  document.getElementById('fCate').innerHTML = opts;
+  document.getElementById('qCate').innerHTML = '<option value="">全部</option>' + opts;
+  document.getElementById('sCate').innerHTML = opts;
+  await loadSpecsForForm();
+}
+
+function switchTab(name) {
+  ['entry','list','spec'].forEach(n => {
+    document.getElementById('tab-' + n).classList.toggle('hide', n !== name);
+  });
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === name));
+  if (name === 'list') loadList(1);
+  if (name === 'spec') loadSpecs();
+}
+function onTypeChange() {
+  const type = document.getElementById('fPriceType').value;
+  const nameEl = document.getElementById('fMarketName');
+  if (type === 'ecommerce' && !nameEl.value) nameEl.value = '每食达供应大厅';
+  if (type === 'origin') nameEl.placeholder = '产地供应商 / 工厂名（选填）';
+  else if (type === 'wholesale') nameEl.placeholder = '如 南宁海吉星 / 淡村海鲜批发城';
+  else nameEl.placeholder = '如 每食达供应大厅 / 1688';
+}
+async function onCateChange() { await loadSpecsForForm(); }
+async function loadSpecsForForm() {
+  const cateId = Number(document.getElementById('fCate').value || 0);
+  const cate = cates.find(c => Number(c.market_cate_id) === cateId);
+  if (cate) document.getElementById('fUnit').value = cate.unit_default || '元/斤';
+  specs = cateId ? await api('/sys/meishida/market/specs?market_cate_id=' + cateId) : [];
+  const sel = document.getElementById('fSpec');
+  sel.innerHTML = specs.map(s => `<option value="${esc(s.spec_name)}" data-unit="${esc(s.unit)}">${esc(s.spec_name)}</option>`).join('')
+    + '<option value="__custom__">自定义规格…</option>';
+  onSpecChange();
+}
+function onSpecChange() {
+  const sel = document.getElementById('fSpec');
+  const opt = sel.options[sel.selectedIndex];
+  if (sel.value === '__custom__') {
+    const v = prompt('输入自定义规格名（如 5kg/箱）');
+    if (v) {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = v; o.dataset.unit = document.getElementById('fUnit').value;
+      sel.insertBefore(o, sel.lastElementChild);
+      sel.value = v;
+    } else {
+      sel.selectedIndex = 0;
+    }
+  }
+  const cur = sel.options[sel.selectedIndex];
+  if (cur && cur.dataset.unit) document.getElementById('fUnit').value = cur.dataset.unit;
+}
+
+function formData() {
+  return {
+    price_type: document.getElementById('fPriceType').value,
+    market_cate_id: Number(document.getElementById('fCate').value || 0),
+    spec_name: document.getElementById('fSpec').value,
+    unit: document.getElementById('fUnit').value.trim(),
+    region: document.getElementById('fRegion').value.trim(),
+    market_name: document.getElementById('fMarketName').value.trim(),
+    market_code: document.getElementById('fMarketCode').value.trim(),
+    price_main: document.getElementById('fPriceMain').value,
+    price_min: document.getElementById('fPriceMin').value,
+    price_max: document.getElementById('fPriceMax').value,
+    period_type: document.getElementById('fPeriod').value,
+    price_date: document.getElementById('fPriceDate').value,
+    source_type: document.getElementById('fSourceType').value,
+    source_url: document.getElementById('fSourceUrl').value.trim(),
+    evidence_path: document.getElementById('fEvidence').value.trim(),
+    collector: document.getElementById('fCollector').value.trim(),
+    sample_count: Number(document.getElementById('fSampleCount').value || 0),
+    remark: document.getElementById('fRemark').value.trim()
+  };
+}
+async function savePrice() {
+  const data = formData();
+  if (data.spec_name === '__custom__') { toast('请选择或填写规格', true); return; }
+  if (!data.price_main || Number(data.price_main) <= 0) { toast('请填写主流价', true); return; }
+  if (!data.price_date) { toast('请选择行情日期', true); return; }
+  try {
+    const r = await api('/sys/meishida/market/price/save', { method: 'POST', body: JSON.stringify(data) });
+    toast(r.created ? '已新增价格' : '已覆盖同条件价格');
+    loadSummary();
+    if (!document.getElementById('tab-list').classList.contains('hide')) loadList(1);
+  } catch (e) { toast(e.message, true); }
+}
+function resetForm() {
+  document.getElementById('fPriceMain').value = '';
+  document.getElementById('fPriceMin').value = '';
+  document.getElementById('fPriceMax').value = '';
+  document.getElementById('fRegion').value = '';
+  document.getElementById('fMarketName').value = '';
+  document.getElementById('fMarketCode').value = '';
+  document.getElementById('fCollector').value = '';
+  document.getElementById('fSampleCount').value = '';
+  document.getElementById('fSourceUrl').value = '';
+  document.getElementById('fEvidence').value = '';
+  document.getElementById('fRemark').value = '';
+  document.getElementById('fPriceDate').value = today();
+}
+
+async function loadList(page) {
+  if (page < 1) return;
+  pageNo = page;
+  const p = new URLSearchParams();
+  p.set('page', pageNo); p.set('limit', pageSize);
+  const type = document.getElementById('qType').value;
+  const cate = document.getElementById('qCate').value;
+  const start = document.getElementById('qStart').value;
+  const end = document.getElementById('qEnd').value;
+  const kw = document.getElementById('qKeyword').value.trim();
+  if (type) p.set('price_type', type);
+  if (cate) p.set('market_cate_id', cate);
+  if (start) p.set('date_start', start);
+  if (end) p.set('date_end', end);
+  if (kw) p.set('keyword', kw);
+  const body = document.getElementById('listBody');
+  body.innerHTML = '<tr><td colspan="11" class="empty">加载中…</td></tr>';
+  try {
+    const d = await api('/sys/meishida/market/price/lst?' + p.toString());
+    const list = d.list || [];
+    listRows = list;
+    document.getElementById('listCount').textContent = '共 ' + (d.count || 0) + ' 条';
+    document.getElementById('pageText').textContent = pageNo;
+    if (!list.length) {
+      body.innerHTML = '<tr><td colspan="11" class="empty">暂无数据</td></tr>';
+      return;
+    }
+    body.innerHTML = list.map(r => {
+      const cls = r.price_type === 'origin' ? 'o' : (r.price_type === 'wholesale' ? 'w' : '');
+      const range = (r.price_min != null || r.price_max != null)
+        ? (r.price_min != null ? r.price_min : '-') + ' ~ ' + (r.price_max != null ? r.price_max : '-') : '-';
+      return `<tr>
+        <td>${esc(r.price_date)}</td>
+        <td><span class="pill ${cls}">${esc(r.price_type_text)}</span></td>
+        <td>${esc(r.cate_name)}</td>
+        <td>${esc(r.spec_name)}</td>
+        <td>${esc(r.region || '-')}<br><span class="note">${esc(r.market_name || '')}</span></td>
+        <td class="num">${esc(r.price_main)}</td>
+        <td>${esc(range)}</td>
+        <td>${esc(r.unit)}</td>
+        <td>${esc(r.source_type_text)}</td>
+        <td>${esc(r.collector || '-')}</td>
+        <td>
+          <button class="btn ghost sm" onclick="editRowById(${r.price_id})">编辑</button>
+          <button class="btn danger sm" onclick="delRow(${r.price_id})">删除</button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="11" class="empty">' + esc(e.message) + '</td></tr>';
+  }
+}
+function editRowById(id) {
+  const row = listRows.find(r => Number(r.price_id) === Number(id));
+  if (row) editRow(row);
+}
+function editRow(r) {
+  switchTab('entry');
+  document.getElementById('fPriceType').value = r.price_type;
+  document.getElementById('fCate').value = r.market_cate_id;
+  loadSpecsForForm().then(() => {
+    const sel = document.getElementById('fSpec');
+    const hit = Array.from(sel.options).find(o => o.value === r.spec_name);
+    if (hit) sel.value = r.spec_name;
+    else {
+      const o = document.createElement('option'); o.value = r.spec_name; o.textContent = r.spec_name;
+      sel.insertBefore(o, sel.lastElementChild); sel.value = r.spec_name;
+    }
+    document.getElementById('fUnit').value = r.unit;
+  });
+  document.getElementById('fRegion').value = r.region || '';
+  document.getElementById('fMarketName').value = r.market_name || '';
+  document.getElementById('fMarketCode').value = r.market_code || '';
+  document.getElementById('fPriceMain').value = r.price_main;
+  document.getElementById('fPriceMin').value = r.price_min == null ? '' : r.price_min;
+  document.getElementById('fPriceMax').value = r.price_max == null ? '' : r.price_max;
+  document.getElementById('fPeriod').value = r.period_type;
+  document.getElementById('fPriceDate').value = r.price_date;
+  document.getElementById('fSourceType').value = r.source_type;
+  document.getElementById('fSourceUrl').value = r.source_url || '';
+  document.getElementById('fEvidence').value = r.evidence_path || '';
+  document.getElementById('fCollector').value = r.collector || '';
+  document.getElementById('fSampleCount').value = r.sample_count || 0;
+  document.getElementById('fRemark').value = r.remark || '';
+  toast('已回填，保存后将新增一条（原记录请删除）');
+}
+async function delRow(id) {
+  if (!confirm('确认作废这条价格？')) return;
+  try {
+    await api('/sys/meishida/market/price/' + id, { method: 'DELETE' });
+    toast('已作废');
+    loadList(pageNo);
+    loadSummary();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadSpecs() {
+  const cateId = Number(document.getElementById('sCate').value || 0);
+  const body = document.getElementById('specBody');
+  try {
+    const list = await api('/sys/meishida/market/specs' + (cateId ? '?market_cate_id=' + cateId : ''));
+    if (!list.length) { body.innerHTML = '<tr><td colspan="5" class="empty">暂无规格</td></tr>'; return; }
+    body.innerHTML = list.map(s => {
+      const c = cates.find(x => Number(x.market_cate_id) === Number(s.market_cate_id));
+      return `<tr>
+        <td>${esc(c ? c.cate_name : s.market_cate_id)}</td>
+        <td>${esc(s.spec_name)}</td>
+        <td>${esc(s.unit)}</td>
+        <td>${esc(s.sort)}</td>
+        <td><button class="btn danger sm" onclick="delSpec(${s.spec_id})">停用</button></td>
+      </tr>`;
+    }).join('');
+  } catch (e) { body.innerHTML = '<tr><td colspan="5" class="empty">' + esc(e.message) + '</td></tr>'; }
+}
+async function saveSpec() {
+  const data = {
+    market_cate_id: Number(document.getElementById('sCate').value || 0),
+    spec_name: document.getElementById('sName').value.trim(),
+    unit: document.getElementById('sUnit').value.trim(),
+    sort: Number(document.getElementById('sSort').value || 0)
+  };
+  if (!data.spec_name) { toast('请填写规格名', true); return; }
+  if (!data.unit) { toast('请填写单位', true); return; }
+  try {
+    await api('/sys/meishida/market/spec/save', { method: 'POST', body: JSON.stringify(data) });
+    toast('规格已保存');
+    loadSpecs();
+    loadSpecsForForm();
+  } catch (e) { toast(e.message, true); }
+}
+async function delSpec(id) {
+  if (!confirm('确认停用该规格？')) return;
+  try {
+    await api('/sys/meishida/market/spec/' + id, { method: 'DELETE' });
+    toast('已停用');
+    loadSpecs();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ---------- CSV ---------- */
+const CSV_HEADERS = ['口径','品类ID','品类名称','规格','单位','地区','市场名称','市场编码','主流价','最低价','最高价','周期','行情日期','来源类型','来源链接','凭证路径','采集人','样本数','备注'];
+const TYPE_MAP = { '产地价格':'origin','产地':'origin','origin':'origin','批发市场价格':'wholesale','批发市场':'wholesale','wholesale':'wholesale','电商批发价格':'ecommerce','电商批发':'ecommerce','ecommerce':'ecommerce' };
+const SOURCE_MAP = { '自采':'self','self':'self','官方公开':'official','官方':'official','official':'official','合作方':'partner','partner':'partner','平台内部':'platform','platform':'platform' };
+const PERIOD_MAP = { '日':'day','day':'day','周':'week','week':'week' };
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cur = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i+1] === '"') { cur += '"'; i++; }
+        else quoted = false;
+      } else cur += ch;
+    } else {
+      if (ch === '"') quoted = true;
+      else if (ch === ',') { row.push(cur); cur = ''; }
+      else if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
+      else if (ch === '\r') { /* skip */ }
+      else cur += ch;
+    }
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter(r => r.some(x => String(x).trim() !== ''));
+}
+function onCsvPick() {
+  const file = document.getElementById('csvFile').files[0];
+  const preview = document.getElementById('csvPreview');
+  const btn = document.getElementById('csvImportBtn');
+  csvRows = [];
+  if (!file) { preview.textContent = ''; btn.disabled = true; return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const table = parseCsv(String(reader.result || '').replace(/^\uFEFF/, ''));
+      if (table.length < 2) throw new Error('CSV 没有数据行');
+      const head = table[0].map(h => h.trim());
+      const idx = {};
+      CSV_HEADERS.forEach(h => { idx[h] = head.indexOf(h); });
+      if (idx['口径'] < 0 || idx['品类ID'] < 0 || idx['主流价'] < 0) throw new Error('表头缺少：口径 / 品类ID / 主流价');
+      const errors = [];
+      csvRows = table.slice(1).map((cols, i) => {
+        const get = h => (idx[h] >= 0 ? String(cols[idx[h]] || '').trim() : '');
+        const cateId = Number(get('品类ID') || 0);
+        const cateName = get('品类名称');
+        const cate = cates.find(c => (cateId && Number(c.market_cate_id) === cateId) || (cateName && c.cate_name === cateName));
+        if (!cate) errors.push('第 ' + (i + 2) + ' 行品类不存在');
+        const type = TYPE_MAP[get('口径')];
+        if (!type) errors.push('第 ' + (i + 2) + ' 行口径不合法');
+        return {
+          price_type: type,
+          market_cate_id: cate ? Number(cate.market_cate_id) : cateId,
+          spec_name: get('规格'),
+          unit: get('单位'),
+          region: get('地区'),
+          market_name: get('市场名称'),
+          market_code: get('市场编码'),
+          price_main: get('主流价'),
+          price_min: get('最低价'),
+          price_max: get('最高价'),
+          period_type: PERIOD_MAP[get('周期')] || 'day',
+          price_date: get('行情日期'),
+          source_type: SOURCE_MAP[get('来源类型')] || 'self',
+          source_url: get('来源链接'),
+          evidence_path: get('凭证路径'),
+          collector: get('采集人'),
+          sample_count: Number(get('样本数') || 0),
+          remark: get('备注')
+        };
+      });
+      preview.innerHTML = '已解析 <b>' + csvRows.length + '</b> 行' + (errors.length ? '<br><span style="color:#E4393C">' + errors.slice(0,5).map(esc).join('<br>') + '</span>' : '，可点击导入');
+      btn.disabled = errors.length > 0 || !csvRows.length;
+    } catch (e) {
+      preview.innerHTML = '<span style="color:#E4393C">' + esc(e.message) + '</span>';
+      btn.disabled = true;
+    }
+  };
+  reader.readAsText(file, 'utf-8');
+}
+async function importCsv() {
+  if (!csvRows.length) return;
+  try {
+    const r = await api('/sys/meishida/market/price/import', { method: 'POST', body: JSON.stringify({ rows: csvRows }) });
+    let msg = '导入完成：成功 ' + r.success + ' 行';
+    if (r.failed) msg += '，失败 ' + r.failed + ' 行';
+    toast(msg, r.failed > 0);
+    if (r.failed && r.errors && r.errors.length) {
+      document.getElementById('csvPreview').innerHTML = r.errors.map(e => '第 ' + e.line + ' 行：' + esc(e.msg)).join('<br>');
+    }
+    loadSummary();
+    if (!document.getElementById('tab-list').classList.contains('hide')) loadList(1);
+  } catch (e) { toast(e.message, true); }
+}
+function downloadTemplate() {
+  const rows = [
+    CSV_HEADERS.join(','),
+    ['产地','1','巴沙鱼','0.7–1.0kg/尾','元/kg','越南同塔','','','9.55','9.40','9.70','周','2026-11-21','合作方','','','运营A','3','同塔周报主流规格'],
+    ['批发市场','1','巴沙鱼','2.5kg×4包（整件）','元/件','南宁','南宁海吉星','hjx_nn','168.00','','','日','2026-11-22','自采','','','运营A','5','整件主流成交'],
+    ['电商批发','1','巴沙鱼','2.5kg×4包（整件）','元/件','','每食达供应大厅','msd_hall','165.00','','','日','2026-11-22','平台内部','','','系统','12','供应大厅档位价中位']
+  ];
+  const csv = rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = '每食达行情采集模板.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function today() {
+  const d = new Date();
+  const p = n => (n < 10 ? '0' + n : '' + n);
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+document.getElementById('fPriceDate').value = today();
+document.getElementById('loginPassword').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+onTypeChange();
+
+if (token) {
+  document.getElementById('loginView').classList.add('hide');
+  document.getElementById('appView').classList.remove('hide');
+  document.getElementById('whoText').textContent = '已登录';
+  boot().catch(() => logout());
+}
+</script>
+</body>
+</html>

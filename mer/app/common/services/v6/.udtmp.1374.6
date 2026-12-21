@@ -1,0 +1,950 @@
+<?php
+// +----------------------------------------------------------------------
+// | 每食达 V6/M6 · 商品 BFF（商品库列表 / 审核队列 / 审核详情 / 商户本店列表）
+// +----------------------------------------------------------------------
+// | 真源：
+// |   eb_store_product            主表（名称/编码/分类/商户/售价/成本/库存/状态/议价）
+// |   eb_meishida_product_ext     质量分 quality_score、审核状态 audit_status、合规字段、价格风险
+// |   eb_store_product_attr(_value) SKU 表
+// |   eb_product_tier_price       阶梯/客户类型档位价（808 行）
+// |   eb_meishida_price_tier      档位浮动规则（上浮/下调）
+// |   eb_store_category           分类
+// | 成本/毛利：成本 <=0 视为「未录成本」→ 成本/毛利 null + degraded，禁止按 0 成本算 100% 毛利。
+// | 缺数据：null + degraded[]；手机号等 PII 一律脱敏。
+// | 一致性（2026-12-18 P1 修复）：
+// |   · 审核态唯一真源 = eb_meishida_product_ext.audit_status（0 草稿 / 1 待审 / 2 驳回 / 3 通过）；
+// |     eb_store_product.status 只表示「上架销售状态」，不得再拿来当审核态。
+// |   · 审核队列 risk 条件全部下推 SQL（count 与 list 用同一条件，total 不再随 pageSize 变）。
+// |   · 商品库页签与审核队列同源：pending=1 / rejected=2 / draft=0 / on_sale=3且在售 / off_shelf=3且非在售。
+// +----------------------------------------------------------------------
+
+namespace app\common\services\v6;
+
+use app\common\services\meishida\TestDataIsolationService;
+use think\facade\Db;
+
+class V6ProductService
+{
+    /** 合规字段（9 项必填 + 单位/产地等辅助项）；顺序即前端展示顺序 */
+    public const COMPLIANCE_FIELDS = [
+        'variety' => ['label' => '品种', 'missing' => '没填品种', 'fix' => '填具体品种（如：带鱼段/虾仁）', 'impact' => '买家搜不到、审核不过'],
+        'brand_name' => ['label' => '品牌', 'missing' => '没填品牌', 'fix' => '填包装品牌名（无品牌填「无品牌」）', 'impact' => '审核要求品牌可追溯'],
+        'standard_no' => ['label' => '产品标准证号', 'missing' => '没填执行标准号', 'fix' => '填产品标准号（如 GB 2733）', 'impact' => '合规审核不通过'],
+        'shelf_life' => ['label' => '保质期', 'missing' => '没填保质期', 'fix' => '填保质期（如 12 个月）', 'impact' => '买家不敢下单、售后易纠纷'],
+        'storage_temp' => ['label' => '储存温度', 'missing' => '没填储存温度', 'fix' => '填储存温度（如 -18℃冷冻）', 'impact' => '冷链合规缺失'],
+        'exec_standard' => ['label' => '执行标准', 'missing' => '没填执行标准', 'fix' => '填执行标准（如 GB 19295）', 'impact' => '合规审核不通过'],
+        'producer' => ['label' => '生产商', 'missing' => '没填生产商', 'fix' => '填生产商全称（预包装食品必填）', 'impact' => '预包装合规缺失、平台被罚风险'],
+        'license_no' => ['label' => '生产许可证号', 'missing' => '没填 SC 许可证号', 'fix' => '填 SC 开头生产许可证号', 'impact' => '预包装合规缺失、不可上架'],
+        'packaging_image' => ['label' => '包装图', 'missing' => '没上传包装图', 'fix' => '上传含标签信息的包装正面图', 'impact' => '审核无法核验标签'],
+    ];
+
+    /** 状态文案（eb_store_product.status / is_show） */
+    public const STATUS_TEXT = [
+        -2 => '已下架',
+        -1 => '审核驳回',
+        0 => '审核中',
+        1 => '已通过',
+    ];
+
+    /** 审核态文案（唯一真源 eb_meishida_product_ext.audit_status） */
+    public const AUDIT_STATUS_TEXT = [
+        0 => '草稿',
+        1 => '待审核',
+        2 => '已驳回',
+        3 => '已通过',
+    ];
+
+    /** audit_status 入参别名（页签名与数字都认；2026-12-19 M6 商户商品列表补齐） */
+    public const AUDIT_STATUS_ALIAS = [
+        'draft' => 0, '0' => 0,
+        'pending' => 1, 'wait' => 1, 'auditing' => 1, '1' => 1,
+        'rejected' => 2, 'refused' => 2, '2' => 2,
+        'passed' => 3, 'approved' => 3, 'on_sale' => 3, '3' => 3,
+    ];
+
+    // ==================================================================
+    // 平台端：商品库列表
+    // ==================================================================
+    public function platformList(array $params): array
+    {
+        [$page, $pageSize] = $params['page'];
+        $degraded = [];
+
+        $q = Db::name('store_product')->alias('p')->where('p.is_del', 0);
+
+        // 过滤
+        if (!empty($params['keyword'])) {
+            $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], (string)$params['keyword']) . '%';
+            $q->where(function ($sub) use ($kw) {
+                $sub->whereLike('p.store_name', $kw)->whereOr('p.bar_code', 'like', $kw);
+            });
+        }
+        if (!empty($params['mer_id'])) {
+            $q->where('p.mer_id', (int)$params['mer_id']);
+        }
+        if (!empty($params['cate_id'])) {
+            $q->where('p.cate_id', (int)$params['cate_id']);
+        }
+        // ---- 页签口径（审核态统一走 ext.audit_status，与 /product/audit/list、/workbench 同源）
+        //   pending   status=0  → e.audit_status=1（待审核，= 审核队列）
+        //   rejected  status=-1 → e.audit_status=2（已驳回）
+        //   draft     audit_status=0（草稿；后端已支持，前端待接线）
+        //   on_sale   status=1 & is_show=1（在售：审核通过且上架展示，买家可下单）
+        //   off_shelf status=-2 → e.audit_status=3 且非在售（status<>1 或 is_show<>1）
+        //   其余 status 值仍按 p.status 原样过滤（兼容旧调用）
+        $statusRaw = $params['status'] ?? null;
+        $statusFilter = ($statusRaw === '' || $statusRaw === null) ? null : (int)$statusRaw;
+        $auditStatus = null;
+        $auditTab = '';
+        if (isset($params['audit_status']) && $params['audit_status'] !== '' && $params['audit_status'] !== null) {
+            $auditStatus = (int)$params['audit_status'];
+            $auditTab = 'audit_status=' . $auditStatus;
+        } elseif ($statusFilter === 0) {
+            $auditStatus = 1;
+            $auditTab = 'pending';
+        } elseif ($statusFilter === -1) {
+            $auditStatus = 2;
+            $auditTab = 'rejected';
+        } elseif ($statusFilter === -2) {
+            $auditStatus = 3;
+            $auditTab = 'off_shelf';
+        }
+        if ($auditStatus !== null) {
+            $q->join('meishida_product_ext e', 'e.product_id = p.product_id')
+                ->where('e.audit_status', $auditStatus);
+        }
+        if ($auditTab === 'off_shelf') {
+            $q->where(function ($sub) {
+                $sub->where('p.status', '<>', 1)->whereOr('p.is_show', '<>', 1);
+            });
+        } elseif ($statusFilter !== null && $auditTab === '') {
+            $q->where('p.status', $statusFilter);
+        }
+        if (isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
+            $q->where('p.is_show', (int)$params['is_show']);
+        }
+
+        $total = (clone $q)->count();
+        [$sort, $dir] = $params['sort'];
+        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
+            ->order('p.' . $sort, $dir)
+            // 稳定次序：排序字段大量并列时，缺省 ORDER 会让同一行在翻页间漂移/重复
+            ->order('p.product_id', 'desc')
+            ->page($page, $pageSize)
+            ->select()->toArray();
+
+        $ids = array_map(static function ($r) {
+            return (int)$r['product_id'];
+        }, $rows);
+        $ext = $this->extMap($ids);
+        $merNames = $this->merNames(array_values(array_unique(array_map(static function ($r) {
+            return (int)$r['mer_id'];
+        }, $rows))));
+        $cates = $this->cateNames(array_values(array_unique(array_map(static function ($r) {
+            return (int)$r['cate_id'];
+        }, $rows))));
+
+        if (!$ext && $ids) {
+            $degraded[] = 'product.quality';
+        }
+
+        $list = [];
+        foreach ($rows as $r) {
+            $list[] = $this->formatRow($r, $ext[(int)$r['product_id']] ?? null, $merNames, $cates, true, $degraded);
+        }
+
+        // 页签计数（与列表筛选同源；一次聚合查询；失败只降级该块）
+        $tabCounts = null;
+        try {
+            $tabCounts = $this->productTabCounts();
+        } catch (\Throwable $e) {
+            $degraded[] = 'product.tab_counts';
+        }
+        $extra = ['caliber' => $this->caliber()];
+        if ($tabCounts !== null) {
+            $extra['tab_counts'] = $tabCounts;
+        }
+
+        return [
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, $extra),
+            'degraded' => array_values(array_unique($degraded)),
+        ];
+    }
+
+    // ==================================================================
+    // 平台端：审核队列（status=0，默认等待时长降序 = create_time 升序）
+    // ==================================================================
+    public function auditList(array $params): array
+    {
+        [$page, $pageSize] = $params['page'];
+        $degraded = [];
+
+        // 待审队列真源 = eb_meishida_product_ext.audit_status=1（1=待审核）
+        // 修正前误用 p.status=0（该列是商品状态非审核态），导致队列只剩 1 件
+        $q = $this->auditBaseQuery($params);
+
+        // 风险筛选：missing_cert / missing_cost / negotiable / timeout(audit_timeout)
+        // 关键修复：条件全部下推 SQL，count() 与 list() 用同一条件，total 不再随 pageSize 变；
+        //          不再「先分页再内存过滤」，也不存在 500 行上限。
+        $risk = $this->normalizeRisk((string)($params['risk'] ?? ''));
+        if ($risk !== '') {
+            $applied = $this->applyRiskFilter($q, $risk, $this->riskCutoff());
+            if (!$applied) {
+                // 未知枚举：fail-open（不过滤）但显式声明，避免静默返回全量
+                $degraded[] = 'product.risk.unknown';
+            }
+        }
+
+        $total = (clone $q)->count();
+        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.create_time,p.image,p.slider_image,p.refusal')
+            ->order('p.create_time', 'asc')
+            // 稳定次序：待审商品 submit/create_time 常大量并列，缺省 ORDER 会让行跨页漂移/重复
+            ->order('p.product_id', 'asc')
+            ->page($page, $pageSize)
+            ->select()->toArray();
+
+        $ids = array_map(static function ($r) {
+            return (int)$r['product_id'];
+        }, $rows);
+        $ext = $this->extMap($ids);
+        $merNames = $this->merNames(array_values(array_unique(array_map(static function ($r) {
+            return (int)$r['mer_id'];
+        }, $rows))));
+        $cates = $this->cateNames(array_values(array_unique(array_map(static function ($r) {
+            return (int)$r['cate_id'];
+        }, $rows))));
+
+        $now = time();
+        $list = [];
+        foreach ($rows as $r) {
+            $pid = (int)$r['product_id'];
+            $e = $ext[$pid] ?? null;
+            $item = $this->formatRow($r, $e, $merNames, $cates, true, $degraded);
+            // 等待时长（字面值即北京时区口径，与已上线归班逻辑同源）
+            $createdTs = strtotime((string)$r['create_time']);
+            $waitSeconds = $createdTs ? max(0, $now - $createdTs) : null;
+            $item['wait_seconds'] = $waitSeconds;
+            $item['wait_hours'] = $waitSeconds === null ? null : round($waitSeconds / 3600, 1);
+            $item['wait_text'] = $waitSeconds === null ? null : $this->waitText($waitSeconds);
+            $item['is_timeout'] = $waitSeconds === null ? null : ($waitSeconds > 86400);
+            $item['risk'] = $this->riskTags($r, $e);
+            $item['missing_count'] = count($this->missingFields($e));
+            $list[] = $item;
+        }
+
+        // 风险各 Tab 全量计数（与列表同一条件；失败只降级该块）
+        $riskCounts = null;
+        try {
+            $riskCounts = $this->riskCounts($params);
+        } catch (\Throwable $e) {
+            $degraded[] = 'product.risk_counts';
+        }
+
+        $extra = [
+            'sort' => 'wait_desc',
+            'caliber' => $this->caliber(),
+        ];
+        if ($riskCounts !== null) {
+            $extra['risk_counts'] = $riskCounts;
+        }
+
+        return [
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, $extra),
+            'degraded' => array_values(array_unique($degraded)),
+        ];
+    }
+
+    // ==================================================================
+    // 平台端：审核详情（完整商品详情 + 缺失项清单）
+    // ==================================================================
+    public function auditDetail(int $productId): array
+    {
+        $degraded = [];
+        $r = Db::name('store_product')->where('product_id', $productId)->where('is_del', 0)->find();
+        if (!$r) {
+            return ['not_found' => true];
+        }
+        $ext = $this->extMap([$productId])[$productId] ?? null;
+        $merNames = $this->merNames([(int)$r['mer_id']]);
+        $cates = $this->cateNames([(int)$r['cate_id']]);
+        $item = $this->formatRow($r, $ext, $merNames, $cates, true, $degraded);
+
+        // 图集
+        $item['images'] = V6Support::images($r['slider_image'] ?? '');
+        if (!$item['images'] && !empty($r['image'])) {
+            $item['images'] = V6Support::images($r['image']);
+        }
+        $item['main_image'] = $r['image'] ?? null;
+
+        // 详情图文（extend/video）
+        $item['video_link'] = (string)($r['video_link'] ?? '') ?: null;
+        $item['store_info'] = (string)($r['store_info'] ?? '') ?: null;
+
+        // SKU 表
+        try {
+            $skuRows = Db::name('store_product_attr_value')->where('product_id', $productId)
+                ->field('value_id,sku,stock,sales,price,cost,ot_price,image,bar_code,unique,weight,volume,min_price')
+                ->order('value_id', 'asc')->select()->toArray();
+            $attrs = Db::name('store_product_attr')->where('product_id', $productId)
+                ->field('attr_name,attr_values')->select()->toArray();
+            $item['sku_list'] = $this->formatSkus($skuRows, $degraded);
+            $item['attr_list'] = array_map(static function ($a) {
+                return [
+                    'name' => (string)$a['attr_name'],
+                    'values' => V6Support::toArray($a['attr_values']),
+                ];
+            }, $attrs);
+            if (!$skuRows) {
+                $degraded[] = 'product.sku';
+            }
+        } catch (\Throwable $e) {
+            $item['sku_list'] = null;
+            $item['attr_list'] = null;
+            $degraded[] = 'product.sku';
+        }
+
+        // 档位价（阶梯价/客户类型价 808 行；档位浮动规则）
+        try {
+            $tierRows = Db::name('product_tier_price')->where('product_id', $productId)
+                ->where('status', 1)
+                ->field('tier_price_id,attr_unique,customer_type,min_qty,price,price_version')
+                ->order('min_qty', 'asc')->select()->toArray();
+            $item['tier_prices'] = array_map(static function ($t) {
+                return [
+                    'id' => (int)$t['tier_price_id'],
+                    'sku_unique' => (string)($t['attr_unique'] ?? ''),
+                    'customer_type' => (string)($t['customer_type'] ?? ''),
+                    'min_qty' => (int)($t['min_qty'] ?? 0),
+                    'price' => V6Support::moneyOrNull($t['price'] ?? null),
+                    'price_version' => (int)($t['price_version'] ?? 0),
+                ];
+            }, $tierRows);
+            $ruleRows = Db::name('meishida_price_tier')->where('product_id', $productId)->where('status', 1)
+                ->field('tier_id,sku_unique,tier_no,mode,value')->order('tier_no', 'asc')->select()->toArray();
+            $item['tier_rules'] = array_map(static function ($t) {
+                return [
+                    'tier_no' => (int)$t['tier_no'],
+                    'sku_unique' => (string)($t['sku_unique'] ?? ''),
+                    'mode' => (int)$t['mode'],
+                    'mode_text' => (int)$t['mode'] === 1 ? '按点数浮动%' : '固定金额',
+                    'value' => V6Support::moneyOrNull($t['value'] ?? null),
+                ];
+            }, $ruleRows);
+        } catch (\Throwable $e) {
+            $item['tier_prices'] = null;
+            $item['degraded'][] = 'product.tiers';
+            $degraded[] = 'product.tiers';
+        }
+
+        // 合规字段 + 缺失清单
+        $item['compliance'] = $this->compliance($ext);
+        $item['missing'] = $this->missingDetails($ext);
+        $item['risk'] = $this->riskTags($r, $ext);
+        if (!$ext) {
+            $degraded[] = 'product.ext';
+        }
+
+        // M1 双轨（2026-12-19）：在售商品改资料时，审核台要能「旧值 vs 待审新值」并排看。
+        // pending.diff 为逐字段差异（field/label/old/new/old_text/new_text），无待审时为空数组。
+        try {
+            $pendingSummary = \app\common\services\meishida\ProductMaterialPendingService::summaryForReview($productId);
+            $item['pending'] = [
+                'has_pending'    => (int)$pendingSummary['has_pending'],
+                'pending_count'  => (int)$pendingSummary['pending_count'],
+                'pending_fields' => $pendingSummary['pending_fields'],
+                'pending_time'   => $pendingSummary['pending_time'],
+                'diff'           => \app\common\services\meishida\ProductMaterialPendingService::diffForReview($productId),
+                'kept_online'    => (int)($r['is_show'] ?? 0) === 1 ? 1 : 0,
+                // 2026-12-20 P0 供货价审核：审核台据此显示「供货价 旧→新 + 会改变分润基数」醒目提示
+                'has_cost_pending' => (int)($pendingSummary['has_cost_pending'] ?? 0),
+                'cost_impact'      => $pendingSummary['cost_impact'] ?? [],
+            ];
+        } catch (\Throwable $e) {
+            $item['pending'] = [
+                'has_pending' => 0, 'pending_count' => 0, 'pending_fields' => [],
+                'pending_time' => '', 'diff' => [], 'kept_online' => 0,
+                'has_cost_pending' => 0, 'cost_impact' => [],
+            ];
+            $degraded[] = 'product.pending';
+        }
+
+        $item['caliber'] = $this->caliber();
+        $item['degraded'] = array_values(array_unique($degraded));
+        return ['data' => $item];
+    }
+
+    // ==================================================================
+    // 商户端：本店商品列表（强制 mer_id；成本/毛利按码裁剪）
+    // ==================================================================
+    public function merchantList(int $merId, array $params, bool $canViewCost): array
+    {
+        [$page, $pageSize] = $params['page'];
+        $degraded = [];
+
+        $q = Db::name('store_product')->alias('p')->where('p.is_del', 0)->where('p.mer_id', $merId);
+        if (!empty($params['keyword'])) {
+            $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], (string)$params['keyword']) . '%';
+            $q->where(function ($sub) use ($kw) {
+                $sub->whereLike('p.store_name', $kw)->whereOr('p.bar_code', 'like', $kw);
+            });
+        }
+        if (!empty($params['cate_id'])) {
+            $q->where('p.cate_id', (int)$params['cate_id']);
+        }
+        if (isset($params['status']) && $params['status'] !== '' && $params['status'] !== null) {
+            $q->where('p.status', (int)$params['status']);
+        }
+        if (isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
+            $q->where('p.is_show', (int)$params['is_show']);
+        }
+        // 审核态筛选（2026-12-19 修复：此前 m6/product/list 收到 audit_status 却被忽略）
+        //   真源 = eb_meishida_product_ext.audit_status；带筛选项时才 INNER JOIN，
+        //   无 ext 行的商品（历史遗留）不参与任何审核态页签 —— 与 /v6/product/list 页签口径一致。
+        $auditFilter = self::mapAuditStatus($params['audit_status'] ?? '');
+        if ($auditFilter['error'] !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $auditFilter['error']];
+        }
+        if ($auditFilter['value'] !== null) {
+            $q->join('meishida_product_ext e', 'e.product_id = p.product_id')
+                ->where('e.audit_status', (int)$auditFilter['value']);
+        }
+        // 缺成本筛选（运营最常查）
+        if (!empty($params['missing_cost'])) {
+            $q->where('p.cost', '<=', 0);
+        }
+
+        $total = (clone $q)->count();
+        [$sort, $dir] = $params['sort'];
+        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
+            ->order('p.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
+
+        $ids = array_map(static function ($r) {
+            return (int)$r['product_id'];
+        }, $rows);
+        $ext = $this->extMap($ids);
+        // 2026-12-20 G1：列表行下发「待审供货价」（前端 ProductList 的「供货价审核中：¥X → ¥Y」）
+        // 口径与审核台 cost_impact 同源；无待审 → pending_cost=null（前端不显示标签，不编造）
+        $pendingCostMap = \app\common\services\meishida\ProductMaterialPendingService::pendingCostMap($ids);
+        $cates = $this->cateNames(array_values(array_unique(array_map(static function ($r) {
+            return (int)$r['cate_id'];
+        }, $rows))));
+        if (!$ext && $ids) {
+            $degraded[] = 'product.quality';
+        }
+        if (!$canViewCost) {
+            $degraded[] = 'product.cost.hidden';
+        }
+
+        $list = [];
+        foreach ($rows as $r) {
+            $item = $this->formatRow($r, $ext[(int)$r['product_id']] ?? null, [], $cates, $canViewCost, $degraded);
+            $pc = $pendingCostMap[(int)$r['product_id']] ?? null;
+            if ($pc) {
+                $rowCost = round((float)($r['cost'] ?? 0), 2);
+                $item['has_cost_pending'] = 1;
+                $item['pending_cost'] = [
+                    'has_cost_pending' => 1,
+                    'cost_pending'     => [
+                        'old'         => $rowCost > 0 ? $rowCost : null,
+                        'new'         => round((float)$pc['new'], 2),
+                        'delta'       => round((float)$pc['new'] - $rowCost, 2),
+                        'old_is_null' => $rowCost > 0 ? 0 : 1,
+                    ],
+                    'pending_time'     => (string)($pc['pending_time'] ?? ''),
+                    'sku_diff'         => $pc['sku_diff'] ?? [],
+                ];
+            } else {
+                $item['has_cost_pending'] = 0;
+                $item['pending_cost'] = null;
+            }
+            if (!$canViewCost) {
+                $item['cost'] = null;
+                $item['gross_profit'] = null;
+                $item['gross_profit_rate'] = null;
+                $item['cost_state'] = 'hidden';
+                // 供货价待审也属于成本信息：无 product.cost.view 时一并裁剪（不泄露基数）
+                $item['has_cost_pending'] = 0;
+                $item['pending_cost'] = null;
+            }
+            $list[] = $item;
+        }
+
+        return [
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, [
+                'caliber' => $this->caliber(),
+                'cost_visible' => $canViewCost ? 1 : 0,
+            ]),
+            'degraded' => array_values(array_unique($degraded)),
+        ];
+    }
+
+    // ==================================================================
+    // 行格式化
+    // ==================================================================
+    private function formatRow(array $r, ?array $ext, array $merNames, array $cates, bool $withCost, array &$degraded): array
+    {
+        $pid = (int)$r['product_id'];
+        $priceRaw = ((float)($r['min_price'] ?? 0) > 0) ? (float)$r['min_price'] : (float)($r['price'] ?? 0);
+        $costRaw = (float)($r['cost'] ?? 0);
+        $costMissing = $costRaw <= 0;
+
+        $salePrice = $priceRaw > 0 ? V6Support::moneyOrNull($priceRaw) : null;
+        $cost = ($withCost && !$costMissing) ? V6Support::moneyOrNull($costRaw) : null;
+        $gross = null;
+        $rate = null;
+        if ($withCost && !$costMissing && $priceRaw > 0) {
+            $gross = V6Support::moneyOrNull($priceRaw - $costRaw);
+            $rate = round(($priceRaw - $costRaw) / $priceRaw * 100, 2);
+        }
+        if ($withCost && $costMissing) {
+            $degraded[] = 'product.cost';
+        }
+
+        $quality = null;
+        $auditStatus = null;
+        $priceRisk = null;
+        $submitTime = null;
+        $auditTime = null;
+        $rejectReason = null;
+        if ($ext) {
+            $quality = isset($ext['quality_score']) && (int)$ext['quality_score'] > 0 ? (int)$ext['quality_score'] : null;
+            $auditStatus = isset($ext['audit_status']) ? (int)$ext['audit_status'] : null;
+            $priceRisk = isset($ext['price_risk']) ? (int)$ext['price_risk'] : null;
+            // 2026-12-19 补齐商户审核状态页所需三字段（来自 eb_meishida_product_ext）
+            $submitTime = self::extTime($ext['submit_time'] ?? null);
+            $auditTime = self::extTime($ext['audit_time'] ?? null);
+            $rawReject = trim((string)($ext['reject_reason'] ?? ''));
+            // 只在「已驳回」时下发原因：再次提交/通过后不残留历史驳回原因，避免商户误判
+            $rejectReason = ($auditStatus === 2 && $rawReject !== '') ? $rawReject : null;
+        }
+
+        return [
+            'product_id' => $pid,
+            'store_name' => (string)$r['store_name'],
+            'bar_code' => (string)($r['bar_code'] ?? '') !== '' ? (string)$r['bar_code'] : null,
+            'mer_id' => (int)$r['mer_id'],
+            'mer_name' => $merNames[(int)$r['mer_id']] ?? null,
+            'cate_id' => (int)$r['cate_id'],
+            'cate_name' => $cates[(int)$r['cate_id']] ?? null,
+            'unit_name' => (string)($r['unit_name'] ?? '') !== '' ? (string)$r['unit_name'] : null,
+            'price' => $salePrice,
+            'cost' => $cost,
+            'cost_state' => $costMissing ? 'missing' : ($withCost ? 'ok' : 'hidden'),
+            'gross_profit' => $gross,
+            'gross_profit_rate' => $rate,
+            'stock' => isset($r['stock']) ? (int)$r['stock'] : null,
+            'sales' => isset($r['sales']) ? (int)$r['sales'] : 0,
+            'quality_score' => $quality,
+            'audit_status' => $auditStatus,
+            'audit_status_text' => $auditStatus !== null ? (self::AUDIT_STATUS_TEXT[$auditStatus] ?? null) : null,
+            'submit_time' => $submitTime,
+            'audit_time' => $auditTime,
+            'reject_reason' => $rejectReason,
+            'price_risk' => $priceRisk,
+            'risk' => $this->riskTags($r, $ext),
+            'status' => (int)$r['status'],
+            'status_text' => self::STATUS_TEXT[(int)$r['status']] ?? '未知',
+            'is_show' => (int)$r['is_show'],
+            'is_show_text' => (int)$r['is_show'] === 1 ? '已上架' : ((int)$r['is_show'] === 2 ? '定时上架' : '未上架'),
+            'is_price_negotiable' => (int)($r['is_price_negotiable'] ?? 0) === 1,
+            'create_time' => (string)($r['create_time'] ?? ''),
+            'image' => (string)($r['image'] ?? '') ?: null,
+        ];
+    }
+
+    private function formatSkus(array $rows, array &$degraded): array
+    {
+        if (!$rows) return [];
+        $out = [];
+        foreach ($rows as $s) {
+            $costRaw = (float)($s['cost'] ?? 0);
+            if ($costRaw <= 0) {
+                $degraded[] = 'product.sku.cost';
+            }
+            $out[] = [
+                'value_id' => (int)$s['value_id'],
+                'sku' => (string)$s['sku'],
+                'unique' => (string)($s['unique'] ?? ''),
+                'stock' => (int)$s['stock'],
+                'sales' => (int)$s['sales'],
+                'price' => V6Support::moneyOrNull($s['price'] ?? null),
+                'cost' => $costRaw > 0 ? V6Support::moneyOrNull($costRaw) : null,
+                'ot_price' => V6Support::moneyOrNull($s['ot_price'] ?? null),
+                'min_price' => V6Support::moneyOrNull($s['min_price'] ?? null),
+                'bar_code' => (string)($s['bar_code'] ?? '') ?: null,
+                'image' => (string)($s['image'] ?? '') ?: null,
+                'weight' => (float)($s['weight'] ?? 0),
+            ];
+        }
+        return $out;
+    }
+
+    // ==================================================================
+    // 审核队列：筛选基座 / 风险条件（SQL 与 riskTags 同源，改一处必须同步另一处）
+    // ==================================================================
+
+    /** 待审队列基座：ext.audit_status=1 + 关键字/商户筛选（count 与 list 共用） */
+    private function auditBaseQuery(array $params)
+    {
+        $q = Db::name('store_product')->alias('p')
+            ->join('meishida_product_ext e', 'e.product_id = p.product_id')
+            ->where('p.is_del', 0)
+            ->where('e.audit_status', 1);
+        if (!empty($params['keyword'])) {
+            $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], (string)$params['keyword']) . '%';
+            $q->where(function ($sub) use ($kw) {
+                $sub->whereLike('p.store_name', $kw)->whereOr('p.bar_code', 'like', $kw);
+            });
+        }
+        if (!empty($params['mer_id'])) {
+            $q->where('p.mer_id', (int)$params['mer_id']);
+        }
+        return $q;
+    }
+
+    /** 风险枚举归一（timeout 是前端叫法，规范名 audit_timeout） */
+    private function normalizeRisk(string $risk): string
+    {
+        $risk = strtolower(trim($risk));
+        if ($risk === '') {
+            return '';
+        }
+        $alias = [
+            'timeout' => 'audit_timeout',
+            'cert' => 'missing_cert',
+            'cost' => 'missing_cost',
+        ];
+        return $alias[$risk] ?? $risk;
+    }
+
+    /** 超时阈值（字面值口径，与 riskTags/等待时长同源；禁止用 NOW()/UNIX_TIMESTAMP） */
+    private function riskCutoff(): string
+    {
+        return date('Y-m-d H:i:s', time() - 86400);
+    }
+
+    /**
+     * 把单个风险条件下推到 SQL。返回 false = 不认识的风险码（调用方 fail-open + degraded）。
+     * 条件必须与 riskTags() 一一对应：
+     *   missing_cert          ⇔ missingFields($ext) 非空（9 项合规字段任一为空/全空白）
+     *   missing_cost          ⇔ (float)p.cost <= 0
+     *   negotiable            ⇔ (int)p.is_price_negotiable === 1
+     *   audit_timeout/timeout ⇔ 待审（基座已限定 audit_status=1）且 create_time 早于 24 小时
+     *   quality_unrated       ⇔ quality_score = 0
+     *   quality_low           ⇔ 0 < quality_score < 60
+     *   price_not_set         ⇔ price_risk = 1
+     *   price_below_line      ⇔ price_risk = 2
+     */
+    private function applyRiskFilter($q, string $risk, string $cutoff): bool
+    {
+        switch ($risk) {
+            case 'missing_cert':
+                $parts = [];
+                foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
+                    // 字段名来自类内常量，仍做白名单自证，绝不拼外部输入
+                    if (!preg_match('/^[a-z][a-z0-9_]{1,31}$/', $field)) {
+                        continue;
+                    }
+                    $parts[] = "e.`{$field}` IS NULL OR TRIM(e.`{$field}`) = ''";
+                }
+                if (!$parts) {
+                    return false;
+                }
+                $q->whereRaw('(' . implode(' OR ', $parts) . ')');
+                return true;
+
+            case 'missing_cost':
+                // PHP 口径：(float)$cost <= 0（列为 NULL 时也按 0 视为未录）
+                $q->whereRaw('(p.cost IS NULL OR p.cost <= 0)');
+                return true;
+
+            case 'negotiable':
+                $q->where('p.is_price_negotiable', 1);
+                return true;
+
+            case 'audit_timeout':
+                // 基座已限定 e.audit_status=1，故等价于「待审且等待 > 24h」
+                $q->whereRaw('p.create_time < ?', [$cutoff]);
+                return true;
+
+            case 'quality_unrated':
+                $q->where('e.quality_score', 0);
+                return true;
+
+            case 'quality_low':
+                $q->where('e.quality_score', '>', 0)->where('e.quality_score', '<', 60);
+                return true;
+
+            case 'price_not_set':
+                $q->where('e.price_risk', 1);
+                return true;
+
+            case 'price_below_line':
+                $q->where('e.price_risk', 2);
+                return true;
+        }
+        return false;
+    }
+
+    /** 审核队列各风险 Tab 的全量计数（与列表同条件；供前端 Tab 直接使用） */
+    private function riskCounts(array $params): array
+    {
+        $cutoff = $this->riskCutoff();
+        $tags = [
+            'missing_cert',
+            'missing_cost',
+            'negotiable',
+            'audit_timeout',
+            'quality_unrated',
+            'quality_low',
+            'price_not_set',
+            'price_below_line',
+        ];
+        $out = [];
+        foreach ($tags as $tag) {
+            $q = $this->auditBaseQuery($params);
+            $this->applyRiskFilter($q, $tag, $cutoff);
+            $out[$tag] = (int)$q->count();
+        }
+        $out['timeout'] = $out['audit_timeout']; // 兼容前端别名
+        $base = $this->auditBaseQuery($params);
+        $out['all'] = (int)$base->count();
+        return $out;
+    }
+
+    /**
+     * 商品库页签计数：唯一真源 ext.audit_status（与审核队列同源）。
+     * 口径：
+     *   all       = 未删除商品总数
+     *   draft     = audit_status=0（草稿）
+     *   pending   = audit_status=1（待审核）← 必须等于 /product/audit/list 的 total
+     *   rejected  = audit_status=2（已驳回）
+     *   on_sale   = audit_status=3 且 status=1 且 is_show=1（在售）
+     *   off_shelf = audit_status=3 且非在售（status<>1 或 is_show<>1）
+     *   no_ext    = 没有 ext 行的商品（口径缺口，单列，不混入任何页签）
+     * 校验：draft+pending+rejected+on_sale+off_shelf+no_ext = all
+     */
+    private function productTabCounts(): array
+    {
+        $row = Db::name('store_product')->alias('p')
+            ->leftJoin('meishida_product_ext e', 'e.product_id = p.product_id')
+            ->where('p.is_del', 0)
+            ->field("COUNT(*) AS all_c,
+                SUM(CASE WHEN e.audit_status = 1 THEN 1 ELSE 0 END) AS pending,
+                SUM(CASE WHEN e.audit_status = 2 THEN 1 ELSE 0 END) AS rejected,
+                SUM(CASE WHEN e.audit_status = 0 THEN 1 ELSE 0 END) AS draft,
+                SUM(CASE WHEN e.audit_status = 3 AND p.status = 1 AND p.is_show = 1 THEN 1 ELSE 0 END) AS on_sale,
+                SUM(CASE WHEN e.audit_status = 3 AND (p.status <> 1 OR p.is_show <> 1) THEN 1 ELSE 0 END) AS off_shelf,
+                SUM(CASE WHEN e.product_id IS NULL THEN 1 ELSE 0 END) AS no_ext")
+            ->find();
+        if (!is_array($row)) {
+            throw new \RuntimeException('tab_counts query failed');
+        }
+        return [
+            'all' => (int)($row['all_c'] ?? 0),
+            'draft' => (int)($row['draft'] ?? 0),
+            'pending' => (int)($row['pending'] ?? 0),
+            'rejected' => (int)($row['rejected'] ?? 0),
+            'on_sale' => (int)($row['on_sale'] ?? 0),
+            'off_shelf' => (int)($row['off_shelf'] ?? 0),
+            'no_ext' => (int)($row['no_ext'] ?? 0),
+        ];
+    }
+
+    // ==================================================================
+    // 风险 / 合规 / 缺失
+    // ==================================================================
+    private function riskTags(array $r, ?array $ext): array
+    {
+        $tags = [];
+        if ((float)($r['cost'] ?? 0) <= 0) $tags[] = 'missing_cost';
+        if ((int)($r['is_price_negotiable'] ?? 0) === 1) $tags[] = 'negotiable';
+        $missing = $this->missingFields($ext);
+        if ($missing) $tags[] = 'missing_cert';
+        if ($ext) {
+            $q = (int)($ext['quality_score'] ?? 0);
+            if ($q === 0) $tags[] = 'quality_unrated';
+            elseif ($q < 60) $tags[] = 'quality_low';
+            if ((int)($ext['price_risk'] ?? 0) === 1) $tags[] = 'price_not_set';
+            if ((int)($ext['price_risk'] ?? 0) === 2) $tags[] = 'price_below_line';
+        }
+        $createdTs = strtotime((string)($r['create_time'] ?? ''));
+        // 超时 = 待审核（ext.audit_status=1；无 ext 时回退旧口径 p.status=0）且等待 > 24h。
+        // 修正前只认 p.status=0（那是商品上架状态），真实超时件永不命中（与 P1-1 同源）。
+        $isPending = $ext
+            ? ((int)($ext['audit_status'] ?? 0) === 1)
+            : ((int)($r['status'] ?? 1) === 0);
+        if ($isPending && $createdTs && (time() - $createdTs) > 86400) {
+            $tags[] = 'audit_timeout';
+        }
+        return array_values(array_unique($tags));
+    }
+
+    /** 合规字段取值表（缺失返回 []) */
+    private function compliance(?array $ext): array
+    {
+        $out = [];
+        foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
+            $v = $ext[$field] ?? null;
+            $v = is_string($v) ? trim($v) : $v;
+            $out[$field] = [
+                'label' => $meta['label'],
+                'value' => ($v === '' || $v === null) ? null : $v,
+                'filled' => !($v === '' || $v === null),
+            ];
+        }
+        // 辅助项
+        foreach (['origin' => '产地', 'net_content' => '净含量', 'box_spec' => '箱规', 'glaze_rate' => '包冰率', 'is_import' => '是否进口'] as $f => $label) {
+            $v = $ext[$f] ?? null;
+            $out[$f] = ['label' => $label, 'value' => ($v === '' || $v === null) ? null : $v, 'filled' => !($v === '' || $v === null)];
+        }
+        return $out;
+    }
+
+    private function missingFields(?array $ext): array
+    {
+        $missing = [];
+        foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
+            $v = $ext[$field] ?? null;
+            if (is_string($v)) $v = trim($v);
+            if ($v === '' || $v === null) {
+                $missing[] = $field;
+            }
+        }
+        return $missing;
+    }
+
+    /** 缺失项清单：每项含「缺什么 → 补什么 → 影响」 */
+    private function missingDetails(?array $ext): array
+    {
+        $out = [];
+        foreach ($this->missingFields($ext) as $field) {
+            $meta = self::COMPLIANCE_FIELDS[$field];
+            $out[] = [
+                'field' => $field,
+                'label' => $meta['label'],
+                'missing' => $meta['missing'],
+                'fix' => $meta['fix'],
+                'impact' => $meta['impact'],
+            ];
+        }
+        if ((float)($ext['_cost'] ?? 0) <= 0) {
+            // 成本不在 ext 里，由调用方补充（保持纯函数）
+        }
+        return $out;
+    }
+
+    // ==================================================================
+    // 关联查询（批量，避免 N+1）
+    // ==================================================================
+    private function extMap(array $ids): array
+    {
+        if (!$ids) return [];
+        try {
+            $rows = Db::name('meishida_product_ext')->whereIn('product_id', $ids)->select()->toArray();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        $map = [];
+        foreach ($rows as $r) {
+            $map[(int)$r['product_id']] = $r;
+        }
+        return $map;
+    }
+
+    private function merNames(array $merIds): array
+    {
+        $merIds = array_values(array_filter(array_unique(array_map('intval', $merIds))));
+        if (!$merIds) return [];
+        try {
+            $rows = Db::name('merchant')->whereIn('mer_id', $merIds)->field('mer_id,mer_name')->select()->toArray();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        $map = [];
+        foreach ($rows as $r) {
+            $map[(int)$r['mer_id']] = (string)$r['mer_name'];
+        }
+        return $map;
+    }
+
+    private function cateNames(array $cateIds): array
+    {
+        $cateIds = array_values(array_filter(array_unique(array_map('intval', $cateIds))));
+        if (!$cateIds) return [];
+        try {
+            $rows = Db::name('store_category')->whereIn('store_category_id', $cateIds)->field('store_category_id,cate_name')->select()->toArray();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        $map = [];
+        foreach ($rows as $r) {
+            $map[(int)$r['store_category_id']] = (string)$r['cate_name'];
+        }
+        return $map;
+    }
+
+    private function waitText(int $seconds): string
+    {
+        if ($seconds < 3600) return max(1, (int)floor($seconds / 60)) . ' 分钟';
+        if ($seconds < 86400) return round($seconds / 3600, 1) . ' 小时';
+        return round($seconds / 86400, 1) . ' 天';
+    }
+
+    /**
+     * audit_status 入参归一（数字 + 页签名都认；空=不筛选）
+     * @return array{value:?int,error:?array}
+     */
+    public static function mapAuditStatus($raw): array
+    {
+        if ($raw === null) {
+            return ['value' => null, 'error' => null];
+        }
+        $s = strtolower(trim((string)$raw));
+        if ($s === '') {
+            return ['value' => null, 'error' => null];
+        }
+        if (array_key_exists($s, self::AUDIT_STATUS_ALIAS)) {
+            return ['value' => (int)self::AUDIT_STATUS_ALIAS[$s], 'error' => null];
+        }
+        return ['value' => null, 'error' => [
+            'http' => 400,
+            'code' => 'PARAM_INVALID',
+            'message' => 'audit_status 仅支持 0/1/2/3（或 draft/pending/rejected/passed）',
+            'data' => ['field' => 'audit_status', 'accepted' => array_values(array_unique(array_keys(self::AUDIT_STATUS_ALIAS)))],
+        ]];
+    }
+
+    /** ext 表 datetime 字段归一：空/零值 → null；其它按 Y-m-d H:i:s 原样 */
+    private static function extTime($v): ?string
+    {
+        if ($v === null || $v === '') {
+            return null;
+        }
+        $s = trim((string)$v);
+        if ($s === '' || strpos($s, '0000-00-00') === 0) {
+            return null;
+        }
+        $ts = strtotime($s);
+        return $ts === false || $ts <= 0 ? null : date('Y-m-d H:i:s', $ts);
+    }
+
+    private function caliber(): array
+    {
+        return [
+            'price' => '售价取 min_price（>0 时）否则 price；成本取 eb_store_product.cost',
+            'gross_profit' => '毛利额 = 售价 - 成本；毛利率 = 毛利额/售价；成本<=0 视为未录 → null + degraded',
+            'quality' => 'eb_meishida_product_ext.quality_score（0=未评分 → null）',
+            'audit_status' => '审核态唯一真源 eb_meishida_product_ext.audit_status（0=草稿 / 1=待审核 / 2=已驳回 / 3=已通过）',
+            'audit_fields' => 'submit_time/audit_time 来自 eb_meishida_product_ext（datetime，Asia/Shanghai 字面值，空为 null）；reject_reason 仅在 audit_status=2（已驳回）时下发，避免历史原因残留',
+            'audit_filter' => 'audit_status 参数已下推 SQL（INNER JOIN ext）：0/1/2/3 或 draft/pending/rejected/passed；无 ext 行的商品不参与任何审核态筛选',
+            'audit_queue' => 'eb_store_product.is_del=0 AND eb_meishida_product_ext.audit_status=1；默认等待时长降序（create_time 升序，product_id 次序稳定）',
+            'audit_risk' => 'risk 条件已下推 SQL（missing_cert/missing_cost/negotiable/audit_timeout + quality/price 4 类），count 与 list 同一条件，total 不随 pageSize 变',
+            'audit_timeout' => '超时 = 待审核且 create_time 早于当前时间 24 小时（字面值口径，不用 NOW()）',
+            'product_tabs' => '商品库页签与审核队列同源：draft=0 / pending=1 / rejected=2 / on_sale=3且在售(status=1&is_show=1) / off_shelf=3且非在售',
+            'compliance' => '9 项必填合规字段来自 eb_meishida_product_ext',
+            'timezone' => V6Support::TZ,
+            'missing' => 'null + degraded[]，禁止 0 兜底',
+        ];
+    }
+}

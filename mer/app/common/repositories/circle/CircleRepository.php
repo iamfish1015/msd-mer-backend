@@ -1,0 +1,497 @@
+<?php
+
+// +----------------------------------------------------------------------
+// | CRMEB [ CRMEB赋能开发者，助力企业发展 ]
+// +----------------------------------------------------------------------
+// | Copyright (c) 2016-2026 https://www.crmeb.com All rights reserved.
+// +----------------------------------------------------------------------
+// | Licensed CRMEB并不是自由软件，未经许可不能去掉CRMEB相关版权
+// +----------------------------------------------------------------------
+// | Author: CRMEB Team <admin@crmeb.com>
+// +----------------------------------------------------------------------
+
+namespace app\common\repositories\circle;
+
+use think\facade\Db;
+use think\facade\Queue;
+use app\common\dao\circle\CircleDao;
+use crmeb\jobs\ChangeCircleMerchantStatusJob;
+use crmeb\traits\CategoresRepository;
+use think\exception\ValidateException;
+use app\common\repositories\BaseRepository;
+use app\common\repositories\system\attachment\AttachmentRepository;
+use app\common\repositories\system\admin\AdminRepository;
+use app\common\repositories\system\merchant\MerchantRepository;
+use app\common\repositories\system\auth\RoleRepository;
+use crmeb\services\QrcodeService;
+
+class CircleRepository extends BaseRepository
+{
+    use CategoresRepository;
+
+    const IS_AGENT = [
+        CircleDao::TYPE['REGION'] => 1, // 区域
+        CircleDao::TYPE['MERCHANT'] => 2, // 商户
+    ];
+
+    const LIST_FIELDS = 'circle_id,pid,name,circle_agent_id,commission_rate,sort,status,commission_type,level,type';
+
+    const SYSTEMC_COMMISSION = [
+        0 => 'one_agent_commission',
+        1 => 'two_agent_commission',
+        2 => 'three_agent_commission',
+    ];
+
+    public function __construct(CircleDao $dao)
+    {
+        $this->dao = $dao;
+    }
+
+    /**
+     * 获取组织列表
+     *
+     * @param array $where
+     * @param int $page
+     * @param int $limit
+     * @param array $with
+     * @return void
+     */
+    public function getListCircle(array $where, int $page, int $limit, array $with = [])
+    {
+        $query = $this->dao->search($where)
+            ->when(!empty($with), function ($query) use ($with) {
+                $query->with($with);
+            });
+
+        $count = $query->count();
+        $list = [];
+        if ($where['type'] == CircleDao::TYPE['REGION']) {
+            $list = formatCategory($query->field(self::LIST_FIELDS)->append(['merchant_count'], true)->select()->toArray(), $this->dao->getPk());
+        }
+        if ($where['type'] == CircleDao::TYPE['MERCHANT']) {
+            $list = $query->page($page, $limit)->append(['merchant_count'], true)->select();
+        }
+
+        $siteUrl = rtrim((string)systemConfig('site_url'), '/');
+        $url = tidy_url(
+            '/pages/store/settled/index',
+            null,
+            $siteUrl
+        );
+        return compact('list', 'count','url');
+    }
+
+    /**
+     * 创建组织
+     *
+     * @param array $data
+     * @return void
+     */
+    public function createCircle(array $data)
+    {
+        if ($data['pid'] && !$this->dao->exists($data['pid'])) {
+            throw new ValidateException('上级商圈不存在!');
+        }
+
+        if ($data['pid'] && ($this->getLevelById($data['pid']) >= $this->dao->getMaxLevel())) {
+            throw new ValidateException('最多' . $this->dao->getMaxLevel() . '级!');
+        }
+        $data[$this->dao->getPath()] = $this->getPathById($data[$this->dao->getParentId()]);
+        $data[$this->dao->getLevel()] = $this->getLevelById($data[$this->dao->getParentId()]);
+        $this->checkName($data['name'], $data['type']);
+        $this->checkRate($data);
+        // 检查身份权限数据
+        $this->checkRole($data);
+        $merchantRepository = app()->make(MerchantRepository::class);
+        return Db::transaction(function () use ($data, $merchantRepository) {
+            $res = $this->dao->create($data);
+            // 商圈创建后更新商圈管理员账号所属商圈ID
+            $this->updateAdminRegionIds($data['circle_agent_id'], $res->circle_id, true);
+
+            $merchantIds = $data['merchant_ids'];
+            unset($data['merchant_ids']);
+            if ($merchantIds) {
+                // 更新店铺所属区域id
+                if ($data['type'] == CircleDao::TYPE['REGION']) {
+                    $merchantRepository->search(['region_id' => $res->circle_id])->update(['region_id' => 0]);
+                    $merchantRepository->search(['mer_id' => $merchantIds])->update(['region_id' => $res->circle_id]);
+                }
+                // 更新店铺所属商户id
+                if ($data['type'] == CircleDao::TYPE['MERCHANT']) {
+                    $merchantRepository->search(['business_id' => $res->circle_id])->update(['business_id' => 0]);
+                    $merchantRepository->search(['mer_id' => $merchantIds])->update([
+                        'business_id' => $res->circle_id,
+                        'platform_category' => $data['platform_category'],
+                        'mer_product_type' => $data['mer_product_type'],
+                    ]);
+                }
+            }
+
+            return true;
+        });
+    }
+
+    public function checkName($name, $type)
+    {
+        if ($this->dao->search(['name' => $name, 'type' => $type])->find()) {
+            throw new ValidateException(($type == 1 ? '商户' : '商圈') . '已存在:' . $name);
+        }
+        return true;
+    }
+
+    /**
+     * 更新组织
+     *
+     * @param integer $id
+     * @param array $data
+     * @return void
+     */
+    public function updateCircle(int $id, array $data)
+    {
+        $info = $this->dao->get($id);
+        if (!$info) {
+            throw new ValidateException('记录不存在!');
+        }
+        if ($data['pid'] && !$this->dao->exists($data['pid'])) {
+            throw new ValidateException('上级商圈不存在!');
+        }
+        if ($data['pid'] && ($this->getLevelById($data['pid']) >= $this->dao->getMaxLevel())) {
+            throw new ValidateException('最多' . $this->dao->getMaxLevel() . '级!');
+        }
+        if ($this->dao->checkChangeToChild($id, $data['pid'])) {
+            throw new ValidateException('无法修改到当前分类到子集，请先修改子类');
+        }
+        if (!$this->checkChildLevel($id, $data['pid'])) {
+            throw new ValidateException('子类超过最高等级限制，请先修改子类');
+        }
+
+        $data[$this->dao->getPath()] = $this->getPathById($data[$this->dao->getParentId()]);
+        $data[$this->dao->getLevel()] = $this->getLevelById($data[$this->dao->getParentId()]);
+        $this->checkRate($data, $id, $info);
+        // 检查身份权限数据
+        $this->checkRole($data);
+
+        $data['update_time'] = date('Y-m-d H:i:s');
+        $data['commission_rate'] = $data['commission_type'] == 0 ? 0 : $data['commission_rate'];
+        unset($data['type']);
+
+        $circleAgentChanged = (int)$data['circle_agent_id'] !== (int)$info->circle_agent_id;
+        if ($circleAgentChanged) {
+            // 先确认新代理已有可用的后台管理员账号，避免进入事务后才发现无法分配商圈权限。
+            $this->getCircleAgentAdmin((int)$data['circle_agent_id']);
+        }
+
+        return Db::transaction(function () use ($id, $data, $info, $circleAgentChanged) {
+            if ($circleAgentChanged) {
+                if ($info['circle_agent_id']) {
+                    // 清除原商圈管理员所属商圈ID
+                    $this->updateAdminRegionIds($info['circle_agent_id'], $id, false);
+                }
+                // 更新新商圈管理员账号所属商圈ID
+                $this->updateAdminRegionIds($data['circle_agent_id'], $id, true);
+            }
+            $merchantIds = $data['merchant_ids'];
+            unset($data['merchant_ids']);
+
+            if ($merchantIds) {
+                $merchantRepository = app()->make(MerchantRepository::class);
+                // 更新店铺所属区域id
+                if ($info['type'] == CircleDao::TYPE['REGION']) {
+                    $merchantRepository->search(['region_id' => $info['circle_id']])->update(['region_id' => 0]);
+                    $merchantRepository->search(['mer_id' => $merchantIds])->update(['region_id' => $id]);
+                }
+                // 更新店铺所属商户id
+                if ($info['type'] == CircleDao::TYPE['MERCHANT']) {
+                    $merchantRepository->search(['business_id' => $info['circle_id']])->update(['business_id' => 0]);
+                    $merchantRepository->search(['mer_id' => $merchantIds])->update([
+                        'business_id' => $id,
+                        'platform_category' => $data['platform_category'],
+                        'mer_product_type' => $data['mer_product_type'],
+                    ]);
+                }
+            }
+
+            $this->dao->update($id, $data);
+
+            return true;
+        });
+    }
+
+    /**
+     * 删除组织
+     *
+     * @param integer $id
+     * @return void
+     */
+    public function delete(int $id)
+    {
+        $info = $this->dao->get($id);
+        if (!$info) {
+            throw new ValidateException('记录不存在!');
+        }
+        if ($this->dao->hasChild($id)) {
+            throw new ValidateException('该代理存在子级，请先处理子级');
+        }
+
+        return Db::transaction(function () use ($id, $info) {
+            if ($info['circle_agent_id']) {
+                // 清除原商圈管理员所属商圈ID
+                $this->updateAdminRegionIds($info['circle_agent_id'], $id, false);
+            }
+            // 商圈删除后释放商户所属商圈
+            app()->make(MerchantRepository::class)->search(['region_id' => $info['circle_id']])->update(['region_id' => 0]);
+            $this->dao->delete($id);
+
+            return true;
+        });
+    }
+
+    /**
+     * 切换组织状态
+     *
+     * @param integer $id
+     * @param array $data
+     * @return void
+     */
+    public function switch(int $id, array $data)
+    {
+        $info = $this->dao->get($id);
+        if (!$info) {
+            throw new ValidateException('记录不存在!');
+        }
+
+        return Db::transaction(function () use ($info, $data) {
+            $status = $data['status'];
+            if ($status == 1 && $info['pid']) {
+                $parent = $this->dao->get($info['pid']);
+                if (!$parent || !$parent['status']) {
+                    throw new ValidateException('上级商圈未开启，无法开启');
+                }
+            }
+            $info->status = $status;
+            $res = $info->save();
+
+            if ($status == 0) {
+                $merchantRepository = app()->make(MerchantRepository::class);
+                $where = [];
+                if ($info['type'] == CircleDao::TYPE['REGION']) {
+                    $where['region_id'] = $info['circle_id'];
+                }
+                if ($info['type'] == CircleDao::TYPE['MERCHANT']) {
+                    $where['business_id'] = $info['circle_id'];
+                }
+
+                $merchantIds = $where ? $merchantRepository->search($where)->column('mer_id') : [];
+                if ($merchantIds) {
+                    Queue::push(ChangeCircleMerchantStatusJob::class, [
+                        'merchant_ids' => $merchantIds,
+                        'status' => 0,
+                    ]);
+                }
+            }
+
+            return $res;
+        });
+    }
+
+    /**
+     * 获取商圈下关联的店铺列表
+     *
+     * @param integer $id
+     * @param integer $page
+     * @param integer $limit
+     * @param array $where
+     * @return array
+     */
+    public function associatedMerchantListCircle($id, $page, $limit, $where)
+    {
+        $info = $this->dao->get($id);
+        if (!$info) {
+            throw new ValidateException('商圈记录不存在!');
+        }
+        if ($info['type'] == CircleDao::TYPE['REGION']) {
+            $where['region_id'] = $id;
+        }
+        if ($info['type'] == CircleDao::TYPE['MERCHANT']) {
+            $where['business_id'] = $id;
+        }
+        $query = app()->make(MerchantRepository::class)->search($where);
+
+        $count = $query->count();
+        $list = $query->page($page, $limit)->field('mer_id, mer_name, real_name ,mer_phone, region_id,status,mer_state')->select();
+
+        return compact('list', 'count');
+    }
+
+    /**
+     * 更新商圈管理员所属商圈ID
+     *
+     * @param integer $circleAgentId
+     * @param integer $regionId
+     * @param bool $isAdd
+     * @return bool
+     */
+    protected function updateAdminRegionIds(int $circleAgentId, int $regionId, bool $isAdd = true)
+    {
+        $adminInfo = $this->getCircleAgentAdmin($circleAgentId);
+        $adminRegionIds = array_values(array_unique(array_map('intval', (array)$adminInfo->region_ids)));
+
+        if ($isAdd) {
+            if (!in_array($regionId, $adminRegionIds, true)) {
+                $adminRegionIds[] = $regionId;
+            }
+        } else {
+            $adminRegionIds = array_values(array_diff($adminRegionIds, [$regionId]));
+        }
+
+        $adminInfo->region_ids = implode(',', $adminRegionIds);
+
+        return $adminInfo->save();
+    }
+
+    /**
+     * 获取代理对应的后台管理员账号。
+     *
+     * 代理未审核通过或后台账号未创建时不能分配商圈权限，统一在这里返回明确的业务错误。
+     */
+    protected function getCircleAgentAdmin(int $circleAgentId)
+    {
+        $adminInfo = app()->make(AdminRepository::class)
+            ->getSearch(['circle_agent_id' => $circleAgentId, 'status' => 1])
+            ->find();
+
+        if (!$adminInfo) {
+            throw new ValidateException('代理ID：' . $circleAgentId . ' 未创建可用的管理员账号，无法关联商圈');
+        }
+
+        return $adminInfo;
+    }
+
+    /**
+     * 检查身份权限数据
+     *
+     * @param array $data
+     * @return void
+     */
+    private function checkRole(array $data)
+    {
+        // 检查身份权限数据
+        $role = app()->make(RoleRepository::class)->get($data['role_id']);
+        if (!$role) {
+            throw new ValidateException('身份权限数据不存在!');
+        }
+        if (self::IS_AGENT[$data['type']] != $role['is_agent']) {
+            throw new ValidateException('组织类型和身份权限类型不匹配!');
+        }
+    }
+
+    /**
+     * 检查提成比例
+     *
+     * @param array $data
+     * @param integer $id
+     * @param array $info
+     * @return void
+     */
+    private function checkRate($data, $id = 0, $info = null)
+    {
+        if ($data['type'] == CircleDao::TYPE['MERCHANT']) {
+            return false;
+        }
+        if ($data['pid'] && $data['commission_type']) {
+            $this->checkParentLevelRate($data['commission_rate'], $data['pid']);
+        }
+        // 存在子级时，检查当前层级提成比例是否低于子级层级提成比例
+        if ($id && $info['level'] != 2) {
+            $this->checkChildLevelRate($data['commission_rate'], $id);
+        }
+    }
+
+    /**
+     * 检查父级层级提成比例
+     *
+     * @param float $rate
+     * @param int $pid
+     * @return void
+     */
+    private function checkParentLevelRate(float $rate, int $pid)
+    {
+        $parentRateInfo = $this->dao->getWhere(['circle_id' => $pid], 'commission_type, commission_rate, level');
+        if ($rate > $parentRateInfo['commission_rate']) {
+            throw new ValidateException("子级提成比例【{$rate}】不能大于父级提成比例【{$parentRateInfo['commission_rate']}】，请重新设置!");
+        }
+
+        return true;
+    }
+
+    /**
+     * 检查子级层级提成比例
+     *
+     * @param float $rate
+     * @param int $id
+     * @return void
+     */
+    private function checkChildLevelRate(float $rate, int $id)
+    {
+        $childRateInfo = $this->dao->getSearch(['pid' => $id])->field('circle_id, name, commission_type, commission_rate, level')->select()->toArray();
+        if (!$childRateInfo) {
+            return true;
+        }
+
+        foreach ($childRateInfo as $child) {
+            if ($child['commission_rate'] > $rate) {
+                throw new ValidateException("当前层级提成比例【{$rate}】不能小于子级【{$child['name']}】的提成比例【{$child['commission_rate']}】，请先修改子级设置!");
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     *
+     * 生成商圈商户入驻二维码。
+     *
+     * 二维码内容为站点域名加商户入驻页面，并携带 circle_id。二维码按完整链接缓存，
+     * 当后台站点域名变化时会使用新的文件名重新生成，避免继续返回旧域名二维码。
+     */
+    public function wxQrcode(int $circleId): string
+    {
+        if (!$this->dao->exists($circleId)) {
+            throw new ValidateException('商圈不存在');
+        }
+
+        $siteUrl = rtrim((string)systemConfig('site_url'), '/');
+        if ($siteUrl === '') {
+            throw new ValidateException('请先在系统设置中配置网站域名');
+        }
+
+        $codeUrl = tidy_url(
+            '/pages/store/settled/index?' . http_build_query(['circle_id' => $circleId]),
+            null,
+            $siteUrl
+        );
+
+        $name = md5('circle_settled_' . $circleId . '_' . $codeUrl) . '.png';
+        $attachmentRepository = app()->make(AttachmentRepository::class);
+        $imageInfo = $attachmentRepository->getWhere(['attachment_name' => $name]);
+
+        if ($imageInfo) {
+            return tidy_url($imageInfo['attachment_src'], null, $siteUrl);
+        }
+
+        $imageInfo = app()->make(QrcodeService::class)->getQRCodePath($codeUrl, $name);
+        if (!is_array($imageInfo) || empty($imageInfo['dir'])) {
+            $message = is_string($imageInfo) ? $imageInfo : '未知错误';
+            throw new ValidateException('二维码生成失败：' . $message);
+        }
+
+        $qrcodeUrl = tidy_url($imageInfo['dir'], null, $siteUrl);
+        $attachmentRepository->create(systemConfig('upload_type') ?: 1, -2, $circleId, [
+            'attachment_category_id' => 0,
+            'attachment_name' => $imageInfo['name'],
+            'attachment_src' => $qrcodeUrl,
+        ]);
+
+        return $qrcodeUrl;
+    }
+}

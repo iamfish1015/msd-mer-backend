@@ -1,0 +1,17 @@
+*
+!.gitignore
+!font/
+!font/**
+!install/
+!install/**
+!static/
+!static/**
+!statics/
+!statics/**
+!favicon.ico
+!index.php
+!robots.txt
+!router.php
+!.htaccess
+!market-admin/
+!market-admin/**
