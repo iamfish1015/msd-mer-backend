@@ -20,8 +20,6 @@ class NoticeTemplateRenderer
         'reason', 'items', 'return_stage', 'stage_name', 'return_time', 'reject_time',
         'audit_time', 'login_hint',
         'product_id', 'product_name', 'op_time',
-        // 商品审核人（2026-12-21）：审核结果通知正文「审核人：姓名（角色）· 时间」所需
-        'audit_admin_name', 'audit_role_text',
         // AI 内容巡检（2026-12-20 F1/F2）：通知标题/正文/去重键所需；均为通用非敏感语义
         'score', 'issue_summary', 'content_version', 'grade',
         'order_id', 'order_sn', 'order_no', 'amount', 'net_amount', 'pay_time',

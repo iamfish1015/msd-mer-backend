@@ -3,6 +3,7 @@
 // | 每食达 V6 · 商品接口
 // |   GET /v6/api/product/list         商品库（成本/毛利/质量分/风险标签）
 // |   GET /v6/api/product/audit/list   审核队列（等待时长降序）
+// |   GET /v6/api/product/audit/category/tree 审核分类树（含子类件数，2026-12-21）
 // |   GET /v6/api/product/audit/detail 完整商品详情（图集/SKU/档位价/合规/缺失项）
 // +----------------------------------------------------------------------
 // | 2026-12-20 商品列表 8 项参数 + 审核页状态维度（本包改动点，只增不删）：
@@ -12,6 +13,10 @@
 // |                      + mer_name / cate_code（含子类）/ date_from / date_to / date_field
 // |                      + sort 白名单 + submit_time / audit_time / wait_hours（非法值 400）
 // | 兼容红线：不传新参数时，取数与排序与改造前逐字一致（默认 sort/order 已按状态推导）。
+// | 2026-12-21（分类筛选 + 在售口径 + 合计行，只增不删）：
+// |   /product/list      + cate_ids / cate_codes（多值、含子类，with_children=0 可关）+ on_sale + with_sum
+// |   /product/audit/list + cate_codes / cate_ids（多值、含子类）
+// |   /product/audit/category/tree + 审核分类码树（scope=pending 默认，父类=自己+后代）
 // +----------------------------------------------------------------------
 
 namespace app\controller\v6;
@@ -77,6 +82,11 @@ class Product extends BaseController
         $params['status'] = $status;
         $params['mer_name'] = trim((string)$this->request->param('mer_name', ''));
         $params['cate_code'] = trim((string)$this->request->param('cate_code', ''));
+        // 2026-12-21 分类多值 + 含子类（cate_code 单值保留兼容；cate_ids 走平台分类树）
+        $params['cate_codes'] = trim((string)$this->request->param('cate_codes', ''));
+        $params['cate_ids'] = trim((string)$this->request->param('cate_ids', ''));
+        $params['cate_id'] = (int)$this->request->param('cate_id', 0);
+        $params['with_children'] = $this->request->param('with_children', '');
         $params['date_from'] = trim((string)$this->request->param('date_from', ''));
         $params['date_to'] = trim((string)$this->request->param('date_to', ''));
         $params['date_field'] = (string)$this->request->param('date_field', '');
@@ -89,6 +99,36 @@ class Product extends BaseController
             return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
         }
         return V6Support::ok($res['data'], (array)$res['degraded']);
+    }
+
+    /**
+     * GET /v6/api/product/audit/category/tree（2026-12-21 新增）
+     * 审核台分类树：msd_cate_def 采购分类码树 + 含子类件数（父类 = 自己 + 全部后代）。
+     *   scope=pending（默认，待审）/ approved / rejected / draft / all / on_sale
+     *   与审核列表同一公共 where（关键词/商户/日期），保证「树上 N 件」=「点进去 total」。
+     */
+    public function auditCateTree()
+    {
+        /** @var V6ProductService $svc */
+        $svc = app()->make(V6ProductService::class);
+        $params = [
+            'scope' => (string)$this->request->param('scope', 'pending'),
+            'keyword' => trim((string)$this->request->param('keyword', '')),
+            'mer_id' => (int)$this->request->param('mer_id', 0),
+            'mer_name' => trim((string)$this->request->param('mer_name', '')),
+            'date_from' => trim((string)$this->request->param('date_from', '')),
+            'date_to' => trim((string)$this->request->param('date_to', '')),
+            'date_field' => (string)$this->request->param('date_field', ''),
+        ];
+        $res = $svc->auditCategoryTree($params);
+        if (!empty($res['error'])) {
+            $e = (array)$res['error'];
+            return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
+        }
+        if ($res['data'] === null) {
+            return V6Support::ok(null, (array)($res['degraded'] ?? []));
+        }
+        return V6Support::ok($res['data'], (array)($res['degraded'] ?? []));
     }
 
     public function auditDetail()
@@ -115,6 +155,14 @@ class Product extends BaseController
             'keyword' => trim((string)$this->request->param('keyword', '')),
             'mer_id' => (int)$this->request->param('mer_id', 0),
             'cate_id' => (int)$this->request->param('cate_id', 0),
+            // 2026-12-21 分类多值 + 含子类（商品库）：cate_ids 走 eb_store_category 树，cate_codes 走采购分类码树
+            'cate_ids' => trim((string)$this->request->param('cate_ids', '')),
+            'cate_codes' => trim((string)$this->request->param('cate_codes', '')),
+            'with_children' => $this->request->param('with_children', ''),
+            // 在售口径（老板 2026-12-21 拍板）：on_sale=1 = 审核通过 + 已上架 + 有库存
+            'on_sale' => $this->request->param('on_sale', ''),
+            // 合计行：默认 1（返回 summary）；with_sum=0 可关掉省一次聚合
+            'with_sum' => $this->request->param('with_sum', '1'),
             'status' => $this->request->param('status', ''),
             // 审核态筛选（与 /product/audit/list 同源：0 草稿 / 1 待审 / 2 驳回 / 3 通过）
             // 兼容：status=0 等价 audit_status=1（待审）、status=-1 → 2（驳回）、status=-2 → 3 且非在售

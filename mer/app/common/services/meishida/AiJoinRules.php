@@ -1245,17 +1245,19 @@ class AiJoinRules
             if ($w <= 0 || $h <= 0) {
                 $issues[] = ['code' => 'no_size', 'level' => 'warn', 'message' => '未取到图片宽高，无法做清晰度检查，请肉眼确认清晰完整'];
             } else {
-                if ($minSide < 480) {
-                    $issues[] = ['code' => 'too_small', 'level' => 'error', 'message' => '图片分辨率偏小（' . $w . '×' . $h . '，短边 ' . $minSide . 'px），文字可能看不清，请用相机重拍或上传原图'];
+                if ($minSide < 320) {
+                    $issues[] = ['code' => 'too_small', 'level' => 'warn', 'message' => '图片分辨率偏低（' . $w . '×' . $h . '，短边 ' . $minSide . 'px），建议上传原图更清晰（不阻塞提交）'];
                 }
-                if ($b > 0 && $b < 60 * 1024) {
+                if ($b > 0 && $b < 30 * 1024) {
                     $issues[] = ['code' => 'low_bytes', 'level' => 'warn', 'message' => '文件较小（' . max(1, (int)round($b / 1024)) . 'KB），可能被压缩过度，建议上传原图'];
                 }
-                if ($ratio > 2.6 || $ratio < 0.38) {
-                    $issues[] = ['code' => 'bad_ratio', 'level' => $isReq ? 'error' : 'warn', 'message' => '画面比例异常（' . $w . '×' . $h . '），请确认拍摄完整、未裁切/拼接，建议重拍'];
+                if ($ratio > 3.5 || $ratio < 0.28) {
+                    $issues[] = ['code' => 'bad_ratio', 'level' => 'warn', 'message' => '画面比例偏长（' . $w . '×' . $h . '），请确认拍摄完整（不阻塞提交）'];
                 }
                 $screenshot = false;
-                if ($isReq) {
+                // 2026-12-21 热修：身份证横拍/竖拍都正常，不参与「疑似截图/竖长图」判定
+                $isIdCardSlot = in_array($slot, ['id_front', 'id_back'], true);
+                if ($isReq && !$isIdCardSlot) {
                     if ($h > $w && ($h / max(1, $w)) >= 1.85) $screenshot = true;
                     if ($ratio >= 2.3) $screenshot = true;
                     if (in_array($w, [720, 750, 828, 1080, 1170, 1242, 1284, 1290], true) && $h > $w * 1.6) $screenshot = true;
@@ -1266,7 +1268,7 @@ class AiJoinRules
                 if (in_array($slot, ['id_front', 'id_back'], true) && $h > $w) {
                     $issues[] = ['code' => 'portrait', 'level' => 'warn', 'message' => '身份证建议横版拍摄，确保人像面/国徽面完整清晰'];
                 }
-                if ($isReq && $ratio <= 2.6 && $ratio >= 0.38 && !$screenshot && $minSide >= 480 && !($b > 0 && $b < 60 * 1024)) {
+                if ($isReq && $ratio <= 3.5 && $ratio >= 0.28 && !$screenshot && $minSide >= 320 && !($b > 0 && $b < 30 * 1024)) {
                     $issues[] = ['code' => 'ok', 'level' => 'ok', 'message' => '尺寸与比例正常；请再确认四角完整、公章/文字清晰、无反光遮挡'];
                 }
             }

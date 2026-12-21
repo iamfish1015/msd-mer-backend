@@ -280,9 +280,13 @@ class BuyerAuthRepository
         }
         $now = date('Y-m-d H:i:s');
         $uid = (int)$row['uid'];
-        Db::transaction(function () use ($adminId, $id, $status, $failMsg, $failCode, $type, $uid, $now, $row) {
+        // 【S3 店铺码 2026-12-21】认证通过那一刻 → 店铺码绑定生效（同一事务，不追溯扫码时刻）
+        $shopBindActivation = null;
+        Db::transaction(function () use ($adminId, $id, $status, $failMsg, $failCode, $type, $uid, $now, $row, &$shopBindActivation) {
             if ($status === 1) {
                 Db::name(self::USER)->where('uid', $uid)->update(['customer_type' => $type]);
+                // S3：同一事务内激活该买家待生效的店铺码绑定（无待生效记录返回 null，不报错）
+                $shopBindActivation = app()->make(ProfitShopBindRepository::class)->activateOnCertPass($uid, $now);
             }
             Db::name(self::TABLE)->where('id', $id)->update([
                 'status' => $status,
@@ -300,6 +304,7 @@ class BuyerAuthRepository
             'uid' => $uid,
             'status' => $status,
             'customer_type' => $type,
+            'shop_bind' => $shopBindActivation,
             'fail_code' => $failCode,
             'fail_code_text' => self::REJECT_REASONS[$failCode] ?? '',
         ];
@@ -337,8 +342,11 @@ class BuyerAuthRepository
         if (!$user) throw new ValidateException('用户不存在');
         $old = (string)($user['customer_type'] ?? '');
         $now = date('Y-m-d H:i:s');
-        Db::transaction(function () use ($adminId, $uid, $type, $now) {
+        // 【S3 店铺码 2026-12-21】人工定档同样视为「认证通过」→ 同事务激活待生效绑定
+        $shopBindActivation = null;
+        Db::transaction(function () use ($adminId, $uid, $type, $now, &$shopBindActivation) {
             Db::name(self::USER)->where('uid', $uid)->update(['customer_type' => $type]);
+            $shopBindActivation = app()->make(ProfitShopBindRepository::class)->activateOnCertPass($uid, $now);
             // 若存在待审申请，一并置为已通过，避免买家端停在「待审核」
             Db::name(self::TABLE)->where('uid', $uid)->where('status', 0)->update([
                 'status' => 1,
@@ -350,7 +358,7 @@ class BuyerAuthRepository
             ]);
         });
         $this->notify($uid, 1, $type, '');
-        return ['uid' => $uid, 'old_customer_type' => $old, 'customer_type' => $type];
+        return ['uid' => $uid, 'old_customer_type' => $old, 'customer_type' => $type, 'shop_bind' => $shopBindActivation];
     }
 
     // ---------------------------------------------------------------- helpers

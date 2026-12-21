@@ -91,6 +91,11 @@ class AuditCodes
 
     /** ==== 商户/入驻 ==== */
     const MERCHANT_STATUS_UPDATE = 'merchant.status.update';
+    // 2026-12-21（B1 商户停用功能）：平台超管停用/启用商户，拆成两个码。
+    // 拆码原因：列表/详情要判定「平台停用中」（= 最近一条启停审计是 disable），
+    // 一个 status.update 码分不出方向；同时让操作日志能按「停用」「启用」筛选。
+    const MERCHANT_DISABLE       = 'merchant.disable';
+    const MERCHANT_ENABLE        = 'merchant.enable';
     const JOIN_AUDIT_APPROVE     = 'join.audit.approve';
     const JOIN_AUDIT_REJECT      = 'join.audit.reject';
 
@@ -284,6 +289,31 @@ class AuditCodes
                 'domain' => 'merchant', 'module' => 'merchant', 'action' => 'status.update',
                 'label' => '商户启用/暂停/关闭', 'target_type' => 'merchant',
                 'fields' => ['status', 'is_del', 'mer_name', 'contact_phone'],
+                'sensitive' => ['contact_phone', 'phone'], 'priority' => 'P0',
+            ],
+            // 2026-12-21（B1）：平台超管停用/启用商户。
+            // fields 是 after_json/before_json 的白名单：status(营业位) / mer_state(商户自开关) /
+            // platform_disabled(平台停用标记) / prev_status(停用前营业位) / off_shelf_count(本次下架件数) /
+            // product_total / on_shelf_count_total / mer_status_normal_count / reason(停用原因) / mer_name。
+            // 不含手机号等 PII；sensitive 保留兜底擦除。
+            self::MERCHANT_DISABLE => [
+                'domain' => 'merchant', 'module' => 'merchant', 'action' => 'disable',
+                'label' => '平台停用商户（仅超管）', 'target_type' => 'merchant',
+                'fields' => [
+                    'status', 'status_text', 'mer_state', 'state', 'mer_name',
+                    'platform_disabled', 'prev_status', 'off_shelf_count',
+                    'product_total', 'on_shelf_count_total', 'mer_status_normal_count', 'reason',
+                ],
+                'sensitive' => ['contact_phone', 'phone'], 'priority' => 'P0',
+            ],
+            self::MERCHANT_ENABLE => [
+                'domain' => 'merchant', 'module' => 'merchant', 'action' => 'enable',
+                'label' => '平台启用商户（仅超管）', 'target_type' => 'merchant',
+                'fields' => [
+                    'status', 'status_text', 'mer_state', 'state', 'mer_name',
+                    'platform_disabled', 'prev_status', 'off_shelf_count',
+                    'product_total', 'on_shelf_count_total', 'mer_status_normal_count', 'reason',
+                ],
                 'sensitive' => ['contact_phone', 'phone'], 'priority' => 'P0',
             ],
             self::JOIN_AUDIT_APPROVE => [

@@ -170,8 +170,96 @@ class ImMessageService
         }
     }
 
+    /**
+     * AI 自动回复（2026-12-22「自动回复全开放」）。
+     * 与 serviceReply 的差别（买家端能看出是 AI 回的）：
+     *   ① 站内消息类型用 kefu_ai、标题固定「AI 自动回复」；
+     *   ② WS 推送数据带 sender_type=ai / ai_label=AI 自动回复 / ai_intent；
+     *   ③ 不触发「客服回复」订阅模板（AI 是即时答复，避免与人工回复模板重复打扰）。
+     * 入参由 V6KefuAutoReplyService 传入（已经过三道闸）；本方法只负责落库 + 推送。
+     */
+    public function aiReply(int $merId, int $uid, string $text, string $intentKey = '', string $intentText = '', string $traceId = ''): array
+    {
+        if ($merId < 0 || $uid <= 0) return ['sent' => false, 'reason' => 'invalid_args'];
+        $text = trim(strip_tags($text));
+        if ($text === '') return ['sent' => false, 'reason' => 'empty'];
+        if (mb_strlen($text) > 180) $text = mb_substr($text, 0, 180);
+
+        $service = Db::name(self::SERVICE)->where('mer_id', $merId)
+            ->where('is_open', 1)->where('status', 1)->where('is_del', 0)
+            ->order('sort DESC, service_id ASC')->find();
+        if (!$service) {
+            $service = Db::name(self::SERVICE)->where('mer_id', $merId)->where('is_del', 0)
+                ->order('status DESC, is_open DESC, service_id ASC')->find();
+        }
+        if (!$service) {
+            $merId === 0 ? $this->ensurePlatformService() : $this->ensureService($merId);
+            $service = Db::name(self::SERVICE)->where('mer_id', $merId)->where('is_del', 0)
+                ->order('status DESC, is_open DESC, service_id ASC')->find();
+        }
+        if (!$service) return ['sent' => false, 'reason' => 'no_service'];
+
+        try {
+            $now = time();
+            $logId = (int)Db::name(self::LOG)->insertGetId([
+                'mer_id' => $merId,
+                'msn' => $text,
+                'uid' => $uid,
+                'service_id' => (int)$service['service_id'],
+                'create_time' => date('Y-m-d H:i:s', $now),
+                'type' => 0,
+                'service_type' => 0,
+                'remind' => 0,
+                'send_type' => 1,
+                'msn_type' => self::MSG_TEXT,
+            ]);
+            $log = StoreServiceLog::find($logId);
+            if ($log) {
+                app()->make(StoreServiceUserRepository::class)->updateInfo($log, false);
+                $logRepo = app()->make(StoreServiceLogRepository::class);
+                $logRepo->getSendData($log);
+                $data = $log->toArray();
+                $data['send_time'] = $now;
+                $data['send_date'] = date('H:i', $now);
+                $data['sender_type'] = 'ai';
+                $data['ai_label'] = 'AI 自动回复';
+                $data['ai_intent'] = $intentKey;
+                $data['ai_intent_text'] = $intentText;
+                $data['ai_trace_id'] = $traceId;
+                $data['service'] = [
+                    'service_id' => (int)$service['service_id'],
+                    'avatar' => (string)$service['avatar'],
+                    'nickname' => (string)$service['nickname'],
+                ];
+                try {
+                    SwooleTaskService::chatToUser(['uid' => $uid, 'data' => $data, 'except' => []]);
+                } catch (\Throwable $e) {
+                    Log::warning('kefu ai reply push fail: ' . $e->getMessage());
+                }
+            }
+            // 站内消息：买家消息中心显示「AI 自动回复」（type=kefu_ai 由 NoticeRepository::TYPE_TEXT 映射）
+            try {
+                app()->make(NoticeCenterService::class)->push(
+                    $uid,
+                    'kefu_ai',
+                    'AI 自动回复',
+                    $text,
+                    '/pages/meishida-cate/kefu?mer_id=' . $merId,
+                    $merId
+                );
+            } catch (\Throwable $e) {
+                Log::warning('kefu ai notice fail: ' . $e->getMessage());
+            }
+            return ['sent' => true, 'log_id' => $logId, 'service_id' => (int)$service['service_id'], 'msn' => $text];
+        } catch (\Throwable $e) {
+            Log::warning('kefu ai reply fail: ' . $e->getMessage());
+            return ['sent' => false, 'reason' => 'exception'];
+        }
+    }
+
     /** 文本消息 */
     public function text(int $merId, int $uid, string $text): array
+
     {
         $text = trim(strip_tags($text));
         if ($text === '') return ['sent' => false, 'reason' => 'empty'];

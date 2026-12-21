@@ -2,6 +2,7 @@
 // +----------------------------------------------------------------------
 // | 每食达 V6 · GAP-2 · 商品分类控制器
 // |   GET  /v6/api/product/category/list      _perm product.manage.view
+// |   GET  /v6/api/product/category/tree      _perm product.manage.view（2026-12-21 别名：树 + 含子类件数）
 // |   POST /v6/api/product/category/save      _perm product.manage.edit
 // |   POST /v6/api/product/category/delete    _perm product.manage.edit
 // | W2-1（2026-12-19 分类软删与回收站）新增：
@@ -33,11 +34,32 @@ class Category extends BaseController
             'mer_id' => (int)$this->request->param('mer_id', V6CategoryService::PLATFORM_MER_ID),
             'is_show' => $this->request->param('is_show', ''),
             'pid' => $this->request->param('pid', ''),
+            // 2026-12-21 分类树件数（老板口径：父类 = 自己 + 全部后代）：
+            //   with_count=1（默认）返回 self_count/subtree_count/product_count(含子类)；
+            //   scope=all|on_sale|pending|draft|rejected|approved 与列表页签同源；
+            //   count_mer_id 可选：按某商户过滤件数（平台默认 0=全部商户）。
+            'with_count' => $this->request->param('with_count', '1'),
+            'scope' => (string)$this->request->param('scope', 'all'),
+            'count_mer_id' => (int)$this->request->param('count_mer_id', 0),
         ];
         /** @var V6CategoryService $svc */
         $svc = app()->make(V6CategoryService::class);
         $res = $svc->lst($params);
+        if (!empty($res['error'])) {
+            $e = (array)$res['error'];
+            return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
+        }
         return V6Support::ok($res['data'], (array)$res['degraded']);
+    }
+
+    /**
+     * GET /v6/api/product/category/tree
+     * 2026-12-21 新增：与 /product/category/list 同一份实现（list+tree+含子类件数+待归类）。
+     * 单独开一个路径是为了与前端契约「分类树」对齐；两个路径返回体完全一致，前端用哪个都行。
+     */
+    public function tree()
+    {
+        return $this->lst();
     }
 
     /** POST /v6/api/product/category/save */

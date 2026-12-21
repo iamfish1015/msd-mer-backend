@@ -98,13 +98,26 @@ class MerchantKefuController extends BaseController
             // 无置已读权限：打开历史不清商户侧未读（避免“待回”被非回复人清掉）
             $opts['readonly'] = true;
         }
-        return app('json')->success($this->repository->history(
+        return app('json')->success($this->decorate($this->repository->history(
             (int)$staff['mer_id'],
             (int)$this->request->param('uid', 0),
             $page,
             $limit,
             $opts
-        ));
+        )));
+    }
+
+    /** 2026-12-22：商户端也标出「AI 自动回复」消息（sender_type=ai + ai_label），与买家端口径一致 */
+    private function decorate(array $res): array
+    {
+        try {
+            if (!empty($res['list'])) {
+                $res['list'] = app()->make(\app\common\repositories\meishida\KefuAutoReplyRepository::class)
+                    ->decorateMessages((array)$res['list']);
+            }
+        } catch (\Throwable $e) {
+        }
+        return $res;
     }
 
     /** 显式置已读（kefu.read；无码 no-op，返回当前未读） */

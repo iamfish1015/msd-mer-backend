@@ -567,6 +567,8 @@ class KefuRepository
                 'last_message' => $this->preview($last) ?: ($mid === 0 ? '在线为您服务' : ''),
                 'last_time' => (string)($r['last_time'] ?? ''),
                 'unread' => (int)($r['user_unread'] ?? 0),
+                // 2026-12-22：消息中心最后一条用的消息 id（AI 自动回复标识回读用）
+                'last_log_id' => (int)($r['last_log_id'] ?? 0),
             ];
             if ($mid === 0) $platform = $item; else $out[] = $item;
         }
@@ -659,6 +661,20 @@ class KefuRepository
             Log::warning('V5 kefu merchant notify fail: ' . $e->getMessage());
         }
 
+        // 2026-12-22「AI 自动回复全开放」：买家消息落库后异步触发 AI 自动回复判定。
+        // 只投队列、不等结果：AI 生成/三道闸/发送全部在队列任务里做，买家发消息不卡顿；
+        // 队列不可用/任务异常都内吞，绝不影响买家发送与人工回复主流程。
+        try {
+            \think\facade\Queue::push(\crmeb\jobs\KefuAutoReplyJob::class, [
+                'mer_id' => $merId,
+                'uid' => $uid,
+                'buyer_log_id' => $logId,
+                'content' => $content,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning('kefu autoreply enqueue fail: ' . $e->getMessage());
+        }
+
         return [
             'service_log_id' => $logId,
             'mer_id' => $merId,
@@ -666,6 +682,7 @@ class KefuRepository
             'msn' => $content,
             'msn_type' => 1,
             'send_type' => 0,
+            'sender_type' => 'buyer',
             'service_id' => (int)$service['service_id'],
             'create_time' => date('Y-m-d H:i:s'),
         ];

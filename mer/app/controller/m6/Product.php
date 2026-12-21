@@ -4,6 +4,9 @@
 // +----------------------------------------------------------------------
 // | 权限码：product.view（路由声明）
 // | 成本可见性：product.cost.view（店主常开；员工缺码 → cost/gross_profit=null + degraded）
+// | 2026-12-21（只增不删）：
+// |   /m6/api/product/list      + cate_ids / cate_codes（多值、含子类）+ on_sale + with_sum（合计行）
+// |   /m6/api/product/category/list  分类树 + 本店件数（含子类；父类 = 自己 + 全部后代）
 // +----------------------------------------------------------------------
 
 namespace app\controller\m6;
@@ -47,6 +50,13 @@ class Product extends BaseController
             'sort' => [$sort, $dir],
             'keyword' => trim((string)$this->request->param('keyword', '')),
             'cate_id' => (int)$this->request->param('cate_id', 0),
+            // 2026-12-21 分类多值 + 含子类（与平台商品库同款参数名）
+            'cate_ids' => trim((string)$this->request->param('cate_ids', '')),
+            'cate_codes' => trim((string)$this->request->param('cate_codes', '')),
+            'with_children' => $this->request->param('with_children', ''),
+            // 在售口径（老板 2026-12-21 拍板）：on_sale=1 = 审核通过 + 已上架 + 有库存
+            'on_sale' => $this->request->param('on_sale', ''),
+            'with_sum' => $this->request->param('with_sum', '1'),
             'status' => $this->request->param('status', ''),
             'is_show' => $this->request->param('is_show', ''),
             'missing_cost' => (int)$this->request->param('missing_cost', 0),
@@ -68,5 +78,37 @@ class Product extends BaseController
             );
         }
         return V6Support::ok($res['data'], (array)$res['degraded']);
+    }
+
+    /**
+     * GET /m6/api/product/category/list（2026-12-21 新增）
+     * 商户端 PC 商品列表的「分类树筛选」：平台分类树（商品 cate_id 的真源）+ 本店件数（含子类）。
+     *   with_count=1（默认）/ 0；scope=all|on_sale|pending|draft|rejected|approved（与页签同源）。
+     *   mer_id 只从 token 取，绝不接受前端传（越权红线）。
+     */
+    public function cateTree()
+    {
+        $merId = (int)$this->request->merId();
+        if ($merId <= 0) {
+            return V6Support::unauthorized('未登录或登录已过期');
+        }
+        $withCount = $this->request->param('with_count', '1');
+        $withCount = !in_array(strtolower(trim((string)$withCount)), ['0', 'false', 'no', 'off'], true);
+        [$scope, $scopeErr] = \app\common\services\v6\V6CategoryFilter::normalizeScope($this->request->param('scope', ''), 'all');
+        if ($scopeErr !== null) {
+            return V6Support::err((int)$scopeErr['http'], (string)$scopeErr['code'], (string)$scopeErr['message'], $scopeErr['data'] ?? null);
+        }
+        try {
+            $res = \app\common\services\v6\V6CategoryFilter::platformTree([
+                'mer_id' => 0,          // 商品挂在平台分类树上（cate_id 真源）
+                'count_mer_id' => $merId, // 件数只算本店
+                'scope' => $scope,
+                'with_count' => $withCount,
+            ]);
+        } catch (\Throwable $e) {
+            return V6Support::ok(null, ['product.category.tree.unavailable']);
+        }
+        $res['caliber'] = \app\common\services\v6\V6ProductCaliber::lines();
+        return V6Support::ok($res);
     }
 }

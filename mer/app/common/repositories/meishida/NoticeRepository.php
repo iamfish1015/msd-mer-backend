@@ -56,6 +56,7 @@ class NoticeRepository
         'after_sale' => '售后',
         'audit' => '审核',
         'kefu' => '客服',
+        'kefu_ai' => 'AI 自动回复',
         'system' => '系统',
         'match' => '撮合',
         'rfq_quote' => '报价',

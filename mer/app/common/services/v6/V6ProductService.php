@@ -16,6 +16,13 @@
 // |     eb_store_product.status 只表示「上架销售状态」，不得再拿来当审核态。
 // |   · 审核队列 risk 条件全部下推 SQL（count 与 list 用同一条件，total 不再随 pageSize 变）。
 // |   · 商品库页签与审核队列同源：pending=1 / rejected=2 / draft=0 / on_sale=3且在售 / off_shelf=3且非在售。
+// |
+// | 2026-12-21（分类筛选 + 在售口径 + 合计行，老板「一步到位」要求）：
+// |   · 分类：cate_id/cate_ids（eb_store_category 树）+ cate_code/cate_codes（msd_cate_def 树），
+// |     默认含全部后代（with_children=0 可退回精确匹配）→ 实现收敛在 V6CategoryFilter。
+// |   · 在售：口径唯一真源 V6ProductCaliber（审核通过+已上架+有库存）；旧调用 status=1 自动同一口径，
+// |     修掉「页签 82 / 点进去 108」。页签计数、列表筛选、分类树件数、商户在售数全部同源。
+// |   · 合计：列表信封新增 summary（筛选后全量：库存/售价/货值/供货价/毛利，成本无权=null）。
 // +----------------------------------------------------------------------
 
 namespace app\common\services\v6;
@@ -111,7 +118,7 @@ class V6ProductService
      * 审核队列行字段（分页查询用；2026-12-21 三态 state 筛选/排序分支必须与主查询取同一组列，
      * 否则 formatRow 会读不到 image/is_price_negotiable 等判定字段）。
      */
-    private const AUDIT_ROW_FIELDS = 'p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.create_time,p.image,p.slider_image,p.refusal';
+    private const AUDIT_ROW_FIELDS = 'p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.cate_code,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.create_time,p.image,p.slider_image,p.refusal';
 
     // ==================================================================
     // 平台端：商品库列表
@@ -126,6 +133,15 @@ class V6ProductService
         $f = $this->normalizePlatformFilters($params);
         if ($f['error'] !== null) {
             return ['data' => null, 'degraded' => [], 'error' => $f['error']];
+        }
+
+        // ===== 2026-12-21 分类筛选归一（多值 + 含子类；非法值 400）=====
+        //   cate_id / cate_ids → eb_store_category（平台分类树，p.cate_id）
+        //   cate_code / cate_codes → msd_cate_def（采购分类码树，p.cate_code）
+        //   with_children 默认 1：传父级自动含全部后代；显式 0 = 精确匹配（兼容老行为）
+        $cateFilter = V6CategoryFilter::parseFilter($params);
+        if ($cateFilter['error'] !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $cateFilter['error']];
         }
 
         // 2026-12-20：一律 LEFT JOIN ext。ext.product_id 是主键（1:1，不会放大行数）；
@@ -145,9 +161,8 @@ class V6ProductService
         if (!empty($params['mer_id'])) {
             $q->where('p.mer_id', (int)$params['mer_id']);
         }
-        if (!empty($params['cate_id'])) {
-            $q->where('p.cate_id', (int)$params['cate_id']);
-        }
+        // 分类（含子类已展开为 IN 集合；一次查树 + 内存展开，见 V6CategoryFilter）
+        V6CategoryFilter::applyToQuery($q, $cateFilter);
 
         // ---- v2：商户名模糊（%kw%）。先查商户表拿 mer_id 集合再 whereIn，避免 JOIN 商户表放大行数 ----
         if ($f['mer_name'] !== '') {
@@ -178,15 +193,27 @@ class V6ProductService
                 $q->where('e.update_time', '>=', $cut);
             }
         }
+        // ===== 2026-12-21 页签计数同口径：先把「非页签维度」的筛选条件克隆一份 =====
+        //   否则分类/关键词/商户等筛选下去后，页签仍显示全站数 → 又变成「页签 86 / 点进去 5」。
+        //   页签维度 = status / audit_status / is_show / on_sale（下面才叠加，不进 clone）。
+        $tabBaseQuery = clone $q;
+
         // ---- 页签口径（审核态统一走 ext.audit_status，与 /product/audit/list、/workbench 同源）
         //   pending   status=0  → e.audit_status=1（待审核，= 审核队列）
         //   rejected  status=-1 → e.audit_status=2（已驳回）
         //   draft     audit_status=0（草稿；后端已支持，前端待接线）
-        //   on_sale   status=1 & is_show=1（在售：审核通过且上架展示，买家可下单）
-        //   off_shelf status=-2 → e.audit_status=3 且非在售（status<>1 或 is_show<>1）
+        //   on_sale   on_sale=1 或 status=1 → V6ProductCaliber::onSaleSql()（审核通过+已上架+有库存）
+        //   off_shelf status=-2 → audit_status=3 且非在售（status<>1 或 is_show<>1 或 stock<=0）
         //   其余 status 值仍按 p.status 原样过滤（兼容旧调用）
+        // 2026-12-21 修复：旧调用只传 status=1&is_show=1（漏 audit_status=3 / stock>0）→ 列表 108 而页签 82；
+        //   现在 status=1 直接走统一在售口径，页签与列表同一条件。
+        $onSaleParam = (int)($params['on_sale'] ?? 0) === 1;
         $statusRaw = $params['status'] ?? null;
         $statusFilter = ($statusRaw === '' || $statusRaw === null) ? null : (int)$statusRaw;
+        if ($onSaleParam) {
+            // on_sale=1 为显式在售请求：忽略互相矛盾的 status 维度
+            $statusFilter = null;
+        }
         $auditStatus = null;
         $auditTab = '';
         if (isset($params['audit_status']) && $params['audit_status'] !== '' && $params['audit_status'] !== null) {
@@ -202,29 +229,45 @@ class V6ProductService
             $auditStatus = 3;
             $auditTab = 'off_shelf';
         }
-        if ($auditStatus !== null) {
+        $onSaleApplied = false;
+        if ($onSaleParam || $statusFilter === 1) {
+            V6ProductCaliber::applyOnSale($q);
+            $onSaleApplied = true;
+        } elseif ($auditStatus !== null) {
             // 2026-12-20：ext 已在方法开头 LEFT JOIN，这里不再重复 join（同一别名二次 join 会 SQL 报错）
             $q->where('e.audit_status', $auditStatus);
         }
-        if ($auditTab === 'off_shelf') {
-            $q->where(function ($sub) {
-                $sub->where('p.status', '<>', 1)->whereOr('p.is_show', '<>', 1);
-            });
+        if ($onSaleApplied) {
+            // 在售口径已含 status=1 / is_show=1 / audit_status=3 / stock>0，不再叠加（避免自相矛盾得到 0）
+        } elseif ($auditTab === 'off_shelf') {
+            V6ProductCaliber::applyOffShelf($q);
         } elseif ($statusFilter !== null && $auditTab === '') {
             $q->where('p.status', $statusFilter);
         }
-        if (isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
+        if (!$onSaleApplied && isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
             $q->where('p.is_show', (int)$params['is_show']);
         }
 
         $total = (clone $q)->count();
+
+        // ===== 2026-12-21 合计行（筛选后全量，不是当前页；老板问的 4 个口径一次全给）=====
+        //   SUM(stock) / SUM(售价*stock) / SUM(成本*stock) / SUM(毛利) 全给，前端按需展示；
+        //   取不到只降级该项，不 0 兜底。with_sum=0 可显式不返回（省一次聚合）。
+        $summary = null;
+        if ((int)($params['with_sum'] ?? 1) !== 0) {
+            try {
+                $summary = V6ProductCaliber::querySummary($q, true);
+            } catch (\Throwable $e) {
+                $degraded[] = 'product.summary';
+            }
+        }
         [$sort, $dir] = $params['sort'];
         $sortCol = self::SORT_COLUMNS[$sort] ?? 'p.create_time';
         if (strpos($sortCol, 'e.') === 0) {
             // ext 维度排序：缺 ext 行 / 空值恒排最后（与前端「缺值恒排最后，不拿 0 冒充」口径一致）
             $q->orderRaw('CASE WHEN ' . $sortCol . ' IS NULL THEN 1 ELSE 0 END ASC');
         }
-        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
+        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.cate_code,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
             ->order($sortCol, $dir)
             // 稳定次序：排序字段大量并列时，缺省 ORDER 会让同一行在翻页间漂移/重复
             ->order('p.product_id', 'desc')
@@ -251,10 +294,10 @@ class V6ProductService
             $list[] = $this->formatRow($r, $ext[(int)$r['product_id']] ?? null, $merNames, $cates, true, $degraded);
         }
 
-        // 页签计数（与列表筛选同源；一次聚合查询；失败只降级该块）
+        // 页签计数（2026-12-21：与列表**同一批筛选条件**，只去掉页签维度 → 切页签不会出现数字漂移）
         $tabCounts = null;
         try {
-            $tabCounts = $this->productTabCounts();
+            $tabCounts = $this->productTabCounts($tabBaseQuery);
         } catch (\Throwable $e) {
             \think\facade\Log::error('[DW21-TABCOUNT] ' . get_class($e) . ': ' . $e->getMessage() . ' @' . $e->getFile() . ':' . $e->getLine());
             $degraded[] = 'product.tab_counts';
@@ -262,6 +305,9 @@ class V6ProductService
         $extra = ['caliber' => $this->caliber()];
         if ($tabCounts !== null) {
             $extra['tab_counts'] = $tabCounts;
+        }
+        if ($summary !== null) {
+            $extra['summary'] = $summary;
         }
 
         return [
@@ -617,6 +663,48 @@ class V6ProductService
         ];
     }
 
+    /**
+     * 审核台「分类树 + 件数」（2026-12-21 新增）：msd_cate_def 采购分类码树。
+     *   scope=pending（默认，待审）/approved/rejected/draft/all/on_sale
+     *   件数口径与审核列表**同源**（同一公共 where），父类件数 = 自己 + 全部后代（一条聚合 SQL 后内存汇总）。
+     *   注意：分类条件本身不参与树计数（否则树只剩已选分支）；关键词/商户/日期照常参与。
+     *   分类树接口不改变审核列表的默认行为（默认仍 status=1 待审）。
+     * @param array $params scope / keyword / mer_id / mer_name / date_from / date_to / date_field
+     * @return array
+     */
+    public function auditCategoryTree(array $params): array
+    {
+        [$scope, $scopeErr] = V6CategoryFilter::normalizeScope($params['scope'] ?? '', 'pending');
+        if ($scopeErr !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $scopeErr];
+        }
+        // 树计数不吃「分类」这个筛选维度本身（否则父类件数会被已选分类截断）
+        $treeParams = $params;
+        unset($treeParams['cate_id'], $treeParams['cate_ids'], $treeParams['cate_code'], $treeParams['cate_codes'], $treeParams['with_children']);
+        // 让日期筛选的「按状态推导字段」与本 scope 对齐：待审/草稿看提交时间，已通过/已驳回看审核时间
+        $statusMap = ['pending' => '1', 'draft' => '0', 'approved' => '3', 'rejected' => '2', 'all' => 'all', 'on_sale' => 'all'];
+        $treeParams['status'] = $statusMap[$scope] ?? 'all';
+        $f = $this->normalizeAuditQueueParams($treeParams);
+        if ($f['error'] !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $f['error']];
+        }
+        $degraded = [];
+        try {
+            $res = V6CategoryFilter::codeTree([
+                'scope' => $scope,
+                'with_count' => true,
+                'apply' => function ($q) use ($treeParams, $f) {
+                    $this->applyAuditCommonFilters($q, $treeParams, $f);
+                },
+            ]);
+        } catch (\Throwable $e) {
+            \think\facade\Log::error('[V6-AUDIT-CATE-TREE] ' . get_class($e) . ': ' . $e->getMessage());
+            return ['data' => null, 'degraded' => ['product.audit_category_tree']];
+        }
+        $res['caliber'] = V6ProductCaliber::lines();
+        return ['data' => $res, 'degraded' => $degraded];
+    }
+
     // ==================================================================
     // 平台端：审核详情（完整商品详情 + 缺失项清单）
     // ==================================================================
@@ -744,32 +832,48 @@ class V6ProductService
         [$page, $pageSize] = $params['page'];
         $degraded = [];
 
-        $q = Db::name('store_product')->alias('p')->where('p.is_del', 0)->where('p.mer_id', $merId);
+        // 2026-12-21：统一 LEFT JOIN ext（1:1 不放大行数）。在售口径 / 审核态筛选 / 合计都要读 ext，
+        //   过去只在带审核态筛选时 INNER JOIN，导致口径无法统一。
+        $q = Db::name('store_product')->alias('p')
+            ->leftJoin('meishida_product_ext e', 'e.product_id = p.product_id')
+            ->where('p.is_del', 0)->where('p.mer_id', $merId);
         if (!empty($params['keyword'])) {
             $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], (string)$params['keyword']) . '%';
             $q->where(function ($sub) use ($kw) {
                 $sub->whereLike('p.store_name', $kw)->whereOr('p.bar_code', 'like', $kw);
             });
         }
-        if (!empty($params['cate_id'])) {
-            $q->where('p.cate_id', (int)$params['cate_id']);
+
+        // 分类筛选（2026-12-21 新增：多值 + 含子类，与平台商品库同款实现）
+        $cateFilter = V6CategoryFilter::parseFilter($params);
+        if ($cateFilter['error'] !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $cateFilter['error']];
         }
-        if (isset($params['status']) && $params['status'] !== '' && $params['status'] !== null) {
-            $q->where('p.status', (int)$params['status']);
+        V6CategoryFilter::applyToQuery($q, $cateFilter);
+
+        // 在售口径（2026-12-21 统一）：on_sale=1 或旧调用 status=1 → V6ProductCaliber 同一口径
+        $onSale = (int)($params['on_sale'] ?? 0) === 1;
+        $statusFilter = (isset($params['status']) && $params['status'] !== '' && $params['status'] !== null)
+            ? (int)$params['status'] : null;
+        if ($onSale || $statusFilter === 1) {
+            V6ProductCaliber::applyOnSale($q);
+            $onSale = true;
+            $statusFilter = null;
         }
-        if (isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
+        if ($statusFilter !== null) {
+            $q->where('p.status', $statusFilter);
+        }
+        if (!$onSale && isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
             $q->where('p.is_show', (int)$params['is_show']);
         }
         // 审核态筛选（2026-12-19 修复：此前 m6/product/list 收到 audit_status 却被忽略）
-        //   真源 = eb_meishida_product_ext.audit_status；带筛选项时才 INNER JOIN，
-        //   无 ext 行的商品（历史遗留）不参与任何审核态页签 —— 与 /v6/product/list 页签口径一致。
+        //   真源 = eb_meishida_product_ext.audit_status；LEFT JOIN 后 NULL 不命中任何审核态 —— 与 /v6/product/list 同口径。
         $auditFilter = self::mapAuditStatus($params['audit_status'] ?? '');
         if ($auditFilter['error'] !== null) {
             return ['data' => null, 'degraded' => [], 'error' => $auditFilter['error']];
         }
-        if ($auditFilter['value'] !== null) {
-            $q->join('meishida_product_ext e', 'e.product_id = p.product_id')
-                ->where('e.audit_status', (int)$auditFilter['value']);
+        if ($auditFilter['value'] !== null && !$onSale) {
+            $q->where('e.audit_status', (int)$auditFilter['value']);
         }
         // 缺成本筛选（运营最常查）
         if (!empty($params['missing_cost'])) {
@@ -777,8 +881,18 @@ class V6ProductService
         }
 
         $total = (clone $q)->count();
+
+        // 合计行（2026-12-21）：与平台商品库同一实现；无成本权限时成本/毛利=null（不泄露基数）
+        $summary = null;
+        if ((int)($params['with_sum'] ?? 1) !== 0) {
+            try {
+                $summary = V6ProductCaliber::querySummary($q, $canViewCost);
+            } catch (\Throwable $e) {
+                $degraded[] = 'product.summary';
+            }
+        }
         [$sort, $dir] = $params['sort'];
-        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
+        $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.cate_code,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
             ->order('p.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
 
         $ids = array_map(static function ($r) {
@@ -832,11 +946,15 @@ class V6ProductService
             $list[] = $item;
         }
 
+        $extra = [
+            'caliber' => $this->caliber(),
+            'cost_visible' => $canViewCost ? 1 : 0,
+        ];
+        if ($summary !== null) {
+            $extra['summary'] = $summary;
+        }
         return [
-            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, [
-                'caliber' => $this->caliber(),
-                'cost_visible' => $canViewCost ? 1 : 0,
-            ]),
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, $extra),
             'degraded' => array_values(array_unique($degraded)),
         ];
     }
@@ -902,6 +1020,8 @@ class V6ProductService
             'mer_name' => $merNames[(int)$r['mer_id']] ?? null,
             'cate_id' => (int)$r['cate_id'],
             'cate_name' => $cates[(int)$r['cate_id']] ?? null,
+            // 2026-12-21 只增字段：采购分类码（审核台按 cate_code 筛，商品库列展示/回显同源）
+            'cate_code' => (string)($r['cate_code'] ?? '') !== '' ? (string)$r['cate_code'] : null,
             'unit_name' => (string)($r['unit_name'] ?? '') !== '' ? (string)$r['unit_name'] : null,
             'price' => $salePrice,
             'cost' => $cost,
@@ -979,6 +1099,26 @@ class V6ProductService
         if ($status >= 0) {
             $q->where('e.audit_status', $status);
         }
+        $this->applyAuditCommonFilters($q, $params, $f);
+        // 分类（2026-12-21 多值 + 含子类）：
+        //   cate_code/cate_codes → msd_cate_def 采购分类码树（审核台原口径）
+        //   cate_id/cate_ids     → eb_store_category 平台分类树（商品库同款，跨页一致）
+        if (!empty($f['cate_codes'])) {
+            $q->whereIn('p.cate_code', $f['cate_codes']);
+        }
+        if (!empty($f['cate_ids'])) {
+            $q->whereIn('p.cate_id', $f['cate_ids']);
+        }
+        return $q;
+    }
+
+    /**
+     * 审核台「非分类、非状态」公共条件（关键词/商户/日期），列表与分类树共用同一份，
+     * 保证树上的件数与点进去的列表 total 同源（2026-12-21）。
+     * @param mixed $q
+     */
+    private function applyAuditCommonFilters($q, array $params, array $f): void
+    {
         if (!empty($params['keyword'])) {
             $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], (string)$params['keyword']) . '%';
             $q->where(function ($sub) use ($kw) {
@@ -993,13 +1133,8 @@ class V6ProductService
             $merIds = $this->merIdsByName($f['mer_name']);
             $q->whereIn('p.mer_id', $merIds ?: [-1]);
         }
-        // 分类码（含子类）：msd_cate_def 里按 parent_code 展开成 code 集合，命中 idx_cate_code
-        if (!empty($f['cate_codes'])) {
-            $q->whereIn('p.cate_code', $f['cate_codes']);
-        }
         // 日期区间（按 submit_time 或 audit_time；默认按状态推导，见 normalizeAuditQueueParams）
         $this->applyAuditDateFilter($q, $f);
-        return $q;
     }
 
     /** 审核台日期区间下推：submit_time 缺失时回退 p.create_time；audit_time 缺失不命中 */
@@ -1036,7 +1171,7 @@ class V6ProductService
     /**
      * 审核队列新增筛选项归一 + 状态归一（2026-12-20）。
      * 不传/空串 → 不筛（status 缺省 1=待审，保持改造前行为）；非法 → error 400。
-     * @return array{status:int,mer_name:string,cate_codes:array,date_from:?string,date_to:?string,date_field:string,error:?array}
+     * @return array{status:int,mer_name:string,cate_codes:array,cate_ids:array,date_from:?string,date_to:?string,date_field:string,error:?array}
      */
     private function normalizeAuditQueueParams(array $params): array
     {
@@ -1044,6 +1179,7 @@ class V6ProductService
             'status' => 1,
             'mer_name' => trim((string)($params['mer_name'] ?? '')),
             'cate_codes' => [],
+            'cate_ids' => [],
             'date_from' => null,
             'date_to' => null,
             'date_field' => 'auto',
@@ -1066,19 +1202,23 @@ class V6ProductService
             $out['status'] = (int)self::AUDIT_QUEUE_STATUS_ALIAS[$s];
         }
 
-        // ---- cate_code（含子类）----
-        $cateCode = trim((string)($params['cate_code'] ?? ''));
-        if ($cateCode !== '') {
-            if (!preg_match('/^\d{2,8}$/', $cateCode)) {
-                $out['error'] = [
-                    'http' => 400,
-                    'code' => 'PARAM_INVALID',
-                    'message' => 'cate_code 需为 2–8 位数字分类码（如 11 或 1101）',
-                    'data' => ['field' => 'cate_code'],
-                ];
-                return $out;
-            }
-            $out['cate_codes'] = $this->cateCodesWithChildren($cateCode);
+        // ---- 分类（2026-12-21：多值 + 含子类，统一收敛到 V6CategoryFilter）----
+        //   cate_code（单值，兼容旧调用）/ cate_codes（多值，逗号分隔）
+        //   cate_id（单值）/ cate_ids（多值）—— 审核台也能按平台分类树筛，和商品库口径一致
+        $cateFilter = V6CategoryFilter::parseFilter($params);
+        if ($cateFilter['error'] !== null) {
+            $out['error'] = $cateFilter['error'];
+            return $out;
+        }
+        if (!empty($cateFilter['codes'])) {
+            $out['cate_codes'] = !empty($cateFilter['with_children'])
+                ? V6CategoryFilter::expandCodes($cateFilter['codes'])
+                : array_values(array_unique($cateFilter['codes']));
+        }
+        if (!empty($cateFilter['ids'])) {
+            $out['cate_ids'] = !empty($cateFilter['with_children'])
+                ? V6CategoryFilter::expandIds($cateFilter['ids'])
+                : array_values(array_unique($cateFilter['ids']));
         }
 
         // ---- date_field（可选；默认按状态推导）----
@@ -1159,33 +1299,17 @@ class V6ProductService
         return [date('Y-m-d H:i:s', $ts), null];
     }
 
-    /** 分类码展开成「自身 + 所有子孙」（msd_cate_def.parent_code 树，65 行；分类码表是独立前缀表） */
+    /**
+     * 分类码展开成「自身 + 所有子孙」（msd_cate_def.parent_code 树，65 行；分类码表是独立前缀表）。
+     * 2026-12-21 起实现收敛到 V6CategoryFilter::expandCodes（含单请求缓存，支持多值），本方法仅保留兼容入口。
+     */
     private function cateCodesWithChildren(string $code): array
     {
-        $out = [$code];
         try {
-            $rows = Db::table('msd_cate_def')->field('code,parent_code')->select()->toArray();
+            return V6CategoryFilter::expandCodes([(string)$code]);
         } catch (\Throwable $e) {
-            return $out;
+            return [(string)$code];
         }
-        $byParent = [];
-        foreach ($rows as $r) {
-            $byParent[(string)$r['parent_code']][] = (string)$r['code'];
-        }
-        $frontier = [$code];
-        for ($depth = 0; $depth < 6 && $frontier; $depth++) {
-            $next = [];
-            foreach ($frontier as $p) {
-                foreach ($byParent[$p] ?? [] as $child) {
-                    if (!in_array($child, $out, true)) {
-                        $out[] = $child;
-                        $next[] = $child;
-                    }
-                }
-            }
-            $frontier = $next;
-        }
-        return $out;
     }
 
     /** 商户名模糊 → mer_id 集合（商户表 23 行；仅按名称匹配，不看 is_del，避免删店后商品筛不到） */
@@ -1341,18 +1465,22 @@ class V6ProductService
 
     /**
      * 商品库页签计数：唯一真源 ext.audit_status（与审核队列同源）。
-     * 口径：
-     *   all       = 未删除商品总数
+     * 口径（2026-12-21：跟随当前筛选，只去掉页签维度）：
+     *   all       = 当前筛选下未删除商品总数
      *   draft     = audit_status=0（草稿）
      *   pending   = audit_status=1（待审核）← 必须等于 /product/audit/list 的 total
      *   rejected  = audit_status=2（已驳回）
-     *   on_sale   = audit_status=3 且 status=1 且 is_show=1（在售）
-     *   off_shelf = audit_status=3 且非在售（status<>1 或 is_show<>1）
-     *   approved  = audit_status=3（审核通过，与卖不卖无关；= on_sale + off_shelf）★2026-12-20 新增
+     *   on_sale   = V6ProductCaliber 在售（审核通过+已上架+有库存）
+     *   off_shelf = audit_status=3 且非在售（status<>1 或 is_show<>1 或 stock<=0）
+     *   approved  = audit_status=3（审核通过，与卖不卖无关；= on_sale + off_shelf）
      *   no_ext    = 没有 ext 行的商品（口径缺口，单列，不混入任何页签）
+     *   deleted   = 全站回收站数（回收站是独立列表，不受当前筛选影响，单独口径）
      * 校验：draft+pending+rejected+on_sale+off_shelf+no_ext = all；approved = on_sale + off_shelf
+     *
+     * @param mixed|null $base 已带「当前非页签筛选」的查询构造器（platformList 传入）；
+     *                          null = 全站口径（审计/演练/旧调用）
      */
-    private function productTabCounts(): array
+    private function productTabCounts($base = null): array
     {
         // 2026-12-21 修平台商品列表 10 个页签计数（DW21-D1/D2 后端部分）
         //   deleted  = 回收站（is_del=1）
@@ -1364,25 +1492,29 @@ class V6ProductService
         //   （Db::name(...)->field('COUNT(*) AS c')->find() === null，即使有数据），
         //   而 Db::query 原始 SQL 返回正常。本方法必须算全量（不能加 where 只算未删），
         //   所以固定走 Db::query；SQL 无外部输入拼接，无注入风险。
-        $sql = 'SELECT SUM(CASE WHEN p.is_del = 0 THEN 1 ELSE 0 END) AS all_c,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 1 THEN 1 ELSE 0 END) AS pending,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 2 THEN 1 ELSE 0 END) AS rejected,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 0 THEN 1 ELSE 0 END) AS draft,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 3 AND p.status = 1 AND p.is_show = 1 THEN 1 ELSE 0 END) AS on_sale,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 3 AND (p.status <> 1 OR p.is_show <> 1) THEN 1 ELSE 0 END) AS off_shelf,
-                SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 3 THEN 1 ELSE 0 END) AS approved,
-                SUM(CASE WHEN p.is_del = 0 AND e.product_id IS NULL THEN 1 ELSE 0 END) AS no_ext,
-                SUM(CASE WHEN p.is_del = 1 THEN 1 ELSE 0 END) AS deleted,
-                SUM(CASE WHEN p.is_del = 0 AND p.stock <= 0 AND p.is_show = 1 THEN 1 ELSE 0 END) AS sold_out,
-                SUM(CASE WHEN p.is_del = 0 AND p.stock <= 0 AND p.is_show = 0 THEN 1 ELSE 0 END) AS sold_off
-            FROM ' . Db::name('store_product')->getTable() . ' p
-            LEFT JOIN ' . Db::name('meishida_product_ext')->getTable() . ' e ON e.product_id = p.product_id';
-        $rows = Db::query($sql);
+        //
+        // 2026-12-21 口径统一：页签表达式**不再在本类手写**，一律取 V6ProductCaliber::tabSumExprs()。
+        //   与列表筛选（applyOnSale / applyOffShelf）、分类树计数（aggFields）、合计（summarySelect）
+        //   同一份定义 → 页签「在售 N」与点进去的 total 必然相等。
+        $sumExprs = V6ProductCaliber::tabSumExprs('p', 'e');
+        $sumSelect = [];
+        foreach ($sumExprs as $sumKey => $sumExpr) {
+            $sumSelect[] = $sumExpr . ' AS ' . $sumKey;
+        }
+        if ($base !== null) {
+            // 跟随筛选：克隆调用方的查询（已含 p + LEFT JOIN e + 全部非页签 where），只做一次聚合
+            $rows = (clone $base)->field(implode(',', $sumSelect))->select()->toArray();
+        } else {
+            $sql = 'SELECT ' . implode(",\n                ", $sumSelect) . '
+                FROM ' . Db::name('store_product')->getTable() . ' p
+                LEFT JOIN ' . Db::name('meishida_product_ext')->getTable() . ' e ON e.product_id = p.product_id';
+            $rows = Db::query($sql);
+        }
         $row = (is_array($rows) && isset($rows[0])) ? $rows[0] : null;
         if (!is_array($row)) {
             throw new \RuntimeException('tab_counts query failed');
         }
-        return [
+        $out = [
             'all' => (int)($row['all_c'] ?? 0),
             'draft' => (int)($row['draft'] ?? 0),
             'pending' => (int)($row['pending'] ?? 0),
@@ -1391,10 +1523,17 @@ class V6ProductService
             'on_sale' => (int)($row['on_sale'] ?? 0),
             'off_shelf' => (int)($row['off_shelf'] ?? 0),
             'no_ext' => (int)($row['no_ext'] ?? 0),
-            'deleted' => (int)($row['deleted'] ?? 0),
+            // 回收站独立列表：全站口径（不受当前筛选影响）
+            'deleted' => null,
             'sold_out' => (int)($row['sold_out'] ?? 0),
             'sold_off' => (int)($row['sold_off'] ?? 0),
         ];
+        try {
+            $out['deleted'] = (int)Db::name('store_product')->where('is_del', 1)->count();
+        } catch (\Throwable $e) {
+            $out['deleted'] = null; // 取不到就 null（不拿 0 冒充）
+        }
+        return $out;
     }
 
     // ==================================================================
@@ -1676,7 +1815,7 @@ class V6ProductService
 
     private function caliber(): array
     {
-        return [
+        $out = [
             'price' => '售价取 min_price（>0 时）否则 price；成本取 eb_store_product.cost',
             'gross_profit' => '毛利额 = 售价 - 成本；毛利率 = 毛利额/售价；成本<=0 视为未录 → null + degraded',
             'quality' => 'eb_meishida_product_ext.quality_score（0=未评分 → null）',
@@ -1686,13 +1825,14 @@ class V6ProductService
             'audit_queue' => 'eb_store_product.is_del=0 AND eb_meishida_product_ext.audit_status=1；默认等待时长降序（create_time 升序，product_id 次序稳定）',
             'audit_risk' => 'risk 条件已下推 SQL（missing_cert/missing_cost/negotiable/audit_timeout + quality/price 4 类），count 与 list 同一条件，total 不随 pageSize 变',
             'audit_timeout' => '超时 = 待审核且 create_time 早于当前时间 24 小时（字面值口径，不用 NOW()）',
-            'product_tabs' => '商品库页签与审核队列同源：draft=0 / pending=1 / rejected=2 / on_sale=3且在售(status=1&is_show=1) / off_shelf=3且非在售',
+            'product_tabs' => '商品库页签与列表筛选同源（同一方法生成，2026-12-21）：draft=0 / pending=1 / rejected=2 / approved=3 / on_sale=在售口径(审核通过+已上架+有库存) / off_shelf=已通过非在售(含缺货下架) / no_ext=无审核记录 / deleted / sold_out / sold_off',
+            'tab_counts' => 'tab_counts 跟随当前筛选（只去掉页签维度 status/audit_status/is_show/on_sale）：分类/关键词/商户/价格/库存/更新时间筛选后，每个页签数字 = 点该页签进去的 total；deleted 为全站回收站数（独立列表，不受筛选影响）',
             'product_filters' => '商品库筛选项（2026-12-20）：mer_name 为商户名模糊（先查 eb_merchant 拿 mer_id 集合再 whereIn）；min_price/max_price 按「售价」= min_price>0?min_price:price（与列表展示同口径）；stock_state：out=stock<=0 / low=1–10 / in=>10（stock 为 NULL 三种都不命中）；updated_within：d1/d7/d30/old，真源 eb_meishida_product_ext.update_time（无 ext 行不命中）',
             'product_sort' => '商品库排序白名单：create_time/price/min_price/stock/sales/sort/product_id + quality_score/audit_status/update_time（ext 维度，缺值恒排最后）；非法 sort/order 一律 400 PARAM_INVALID',
             'update_time' => '列表「最后更新时间」真源 = eb_meishida_product_ext.update_time（MySQL ON UPDATE 维护；eb_store_product 无该列）；无 ext 行 → null（显示「—」，不拿 create_time 冒充）',
             'compliance' => '9 项必填合规字段来自 eb_meishida_product_ext',
             'audit_status_dim' => '审核队列状态维度（2026-12-20）：status=1 待审（默认，保持改造前行为）/3 已通过/2 已驳回/0 草稿/all 全部；非法值 400；INNER JOIN ext：无 ext 行的商品进不了审核台',
-            'audit_filters' => '审核队列筛选项：mer_id 精确 / mer_name 模糊 / cate_code（msd_cate_def 按 parent_code 展开含子类，命中 eb_store_product.cate_code 索引）/ keyword（商品名+编码）/ date_from+date_to（默认按状态推导：待审与草稿用 submit_time，缺失回退 create_time；已通过/已驳回用 audit_time；all 用 COALESCE(audit_time, submit_time, create_time)；可用 date_field 显式指定）',
+            'audit_filters' => '审核队列筛选项：mer_id 精确 / mer_name 模糊 / cate_code+cate_codes（msd_cate_def 按 parent_code 展开含子类，多值逗号分隔）/ cate_id+cate_ids（eb_store_category 平台分类树，含子类）/ keyword（商品名+编码）/ date_from+date_to（默认按状态推导：待审与草稿用 submit_time，缺失回退 create_time；已通过/已驳回用 audit_time；all 用 COALESCE(audit_time, submit_time, create_time)；可用 date_field 显式指定）',
             'audit_sort' => '审核队列排序：submit_time/audit_time/wait_hours + 兼容旧 create_time；status=3/2 未显式传 sort 时默认 audit_time desc；wait_hours 待审=now-create_time、已审结=audit_time-submit_time（表达式排序，空值最后）',
             // 2026-12-21 P0-3：三态「可过 / 不可过 / 需确认」
             'approve_state' => '每行三态（2026-12-21 由旧版 ProductAuditPrecheckService 口径移植，真源=通过闸门 ProductAuditGuardService::assertApprovable）：approvable 可过 / reject 不可过 / confirm 需确认；只读、不落库；成本判断已含「待审的新供货价」覆盖',
@@ -1706,5 +1846,11 @@ class V6ProductService
             'timezone' => V6Support::TZ,
             'missing' => 'null + degraded[]，禁止 0 兜底',
         ];
+        // 2026-12-21：在售口径 / 分类筛选 / 分类树件数 / 合计行的口径声明收敛在 V6ProductCaliber，
+        //   这里直接合并下发（同一份文案，避免文档与实现再次漂移）。
+        foreach (V6ProductCaliber::lines() as $k => $v) {
+            $out[$k] = $v;
+        }
+        return $out;
     }
 }

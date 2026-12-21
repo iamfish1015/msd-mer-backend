@@ -32,6 +32,12 @@ Route::group('v6/api', function () {
         '_auth' => true,
         '_perm' => 'workbench.view',
     ]);
+    // 工作台「今日待办」聚合（2026-12-21 工作台改造）：8 类待办卡 + 三态细分 + 前 3 条明细 + 经营/健康 KPI
+    //   与上面 /workbench 同源同权限；内部再按各类别权限码逐类裁剪（没权限的类别不下发数字）
+    Route::get('workbench/summary', 'v6.Workbench/summary')->option([
+        '_auth' => true,
+        '_perm' => 'workbench.view',
+    ]);
 
     // 商品库列表（成本/毛利/质量分/风险标签）
     Route::get('product/list', 'v6.Product/lst')->option([
@@ -41,6 +47,11 @@ Route::group('v6/api', function () {
 
     // 商品审核队列 / 审核详情（完整商品详情）
     Route::get('product/audit/list', 'v6.Product/auditLst')->option([
+        '_auth' => true,
+        '_perm' => 'product.audit.view',
+    ]);
+    // 2026-12-21：审核台分类树（采购分类码树 + 含子类件数；scope=pending 默认）
+    Route::get('product/audit/category/tree', 'v6.Product/auditCateTree')->option([
         '_auth' => true,
         '_perm' => 'product.audit.view',
     ]);
@@ -126,6 +137,19 @@ Route::get('fulfill/board', 'v6.FulfillOps/board')->option([
     Route::post('merchant/buyer-auth/decide', 'v6.Merchant/buyerAuthDecide')->option([
         '_auth' => true,
         '_perm' => 'merchant.buyer.auth.audit',
+    ]);
+    // ---------------- 商户停用 / 启用（B1 · 2026-12-21） ----------------
+    // 停用商户：店铺 status=0 + 全部商品下架 + 审计 + 站内信（原因必填）
+    // 红线码 merchant.offline 在 V6PlatformPermService::RED_LINE_CODES 里 → 只有 level=0 超管可过；
+    // 非超管（哪怕角色里勾了该节点）一律 403 {code:'PERM_DENIED', missing:'merchant.offline'}。
+    Route::post('merchant/disable', 'v6.Merchant/disable')->option([
+        '_auth' => true,
+        '_perm' => 'merchant.offline',
+    ]);
+    // 启用商户：只撤销平台停用（status=1 / mer_status=1），商品不自动恢复上架
+    Route::post('merchant/enable', 'v6.Merchant/enable')->option([
+        '_auth' => true,
+        '_perm' => 'merchant.offline',
     ]);
 
     
@@ -267,6 +291,8 @@ Route::get('sys/config/list', 'v6.System/configList')->option([
     Route::post('refund/register/confirm', 'v6.RefundRegister/confirm')->option(['_auth' => true, '_perm' => 'order.refund.audit']);
     Route::get('refund/register/detail', 'v6.RefundRegister/detail')->option(['_auth' => true, '_perm' => 'order.refund.audit|order.view']);
     Route::get('product/category/list', 'v6.Category/lst')->option(['_auth' => true, '_perm' => 'product.manage.view']);
+    // 2026-12-21：分类树（= /product/category/list 同一实现，含含子类件数 / 待归类；前端契约用 /tree）
+    Route::get('product/category/tree', 'v6.Category/tree')->option(['_auth' => true, '_perm' => 'product.manage.view']);
     Route::post('product/category/save', 'v6.Category/save')->option(['_auth' => true, '_perm' => 'product.manage.edit']);
     Route::post('product/category/delete', 'v6.Category/delete')->option(['_auth' => true, '_perm' => 'product.manage.edit']);
     // W2-1 分类回收站（2026-12-19）：软删后可恢复；彻底删除仅超管（红线码 product.manage.purge）

@@ -56,10 +56,11 @@ class V6MerchantService
             'closed' => '停业 = is_del=0 且 status=0（营业开关关闭）',
             'pending' => '待开通 = is_del=0 且 mer_state=0（店铺未开启；含刚开通未配置）',
             'staff_count' => '员工数 = eb_meishida_merchant_staff 中 is_del=0 的行数；admin_count = eb_merchant_admin 中 is_del=0 的账号数',
-            'product_count' => '商品数 = eb_store_product 中 is_del=0 的行数；on_shelf_count = is_show=1 且 status=1',
+            'product_count' => '商品数 = eb_store_product 中 is_del=0 的行数；on_shelf_count = 在售（2026-12-21 统一口径：审核通过 audit_status=3 + 已上架 is_show=1 + 上架状态 status=1 + 有库存 stock>0，见 V6ProductCaliber）',
             'register_time' => '注册时间 = eb_merchant.create_time',
             'phone' => '手机号仅返回脱敏串与后 4 位（mer_phone_tail 为空时取 mer_phone 后 4 位）；不返回完整号码',
             'test_data' => '默认排除 eb_merchant 测试商户（13/46）与 is_del=1 行',
+            'platform_disabled' => '平台停用中 = 该商户最近一条启停审计是 merchant.disable（页面显示「已停用」并可「启用」）；读不到审计时为 null（显示「—」）',
         ];
     }
 
@@ -129,10 +130,13 @@ class V6MerchantService
         $staff = $this->staffCounts($merIds);
         $admins = $this->adminCounts($merIds);
         $products = $this->productCounts($merIds);
+        /* 2026-12-21（B1）：平台停用中判定（最近一条 disable/enable 审计）——一页一次查询，不 N+1。
+           读不到返回 null → 页面显示「—」+ degraded，不冒充「正常」。 */
+        $platformDisabled = $this->platformDisabledMap($merIds);
 
         foreach (['merchant.category' => $cats, 'merchant.type' => $types, 'merchant.region' => $regions,
                      'merchant.staff_count' => $staff, 'merchant.admin_count' => $admins,
-                     'merchant.product_count' => $products] as $code => $map) {
+                     'merchant.product_count' => $products, 'merchant.platform_disabled' => $platformDisabled] as $code => $map) {
             if ($map === null) {
                 $degraded[] = $code;
             }
@@ -142,6 +146,7 @@ class V6MerchantService
         foreach ($rows as $r) {
             $mid = (int)$r['mer_id'];
             $state = $this->stateOf($r);
+            $pd = $platformDisabled[$mid] ?? null;
             $list[] = [
                 'mer_id' => $mid,
                 'mer_name' => (string)($r['mer_name'] ?? ''),
@@ -150,7 +155,9 @@ class V6MerchantService
                 'phone_tail' => $this->phoneTail($r),
                 'phone_full_returned' => false,
                 'state' => $state,
-                'state_text' => self::STATE_TEXT[$state] ?? '',
+                /* 平台停用优先于「停业」：同样的 status=0，平台停用要能一眼看出来 */
+                'state_text' => $pd === true ? '已停用' : (self::STATE_TEXT[$state] ?? ''),
+                'platform_disabled' => $pd,
                 'status' => (int)($r['status'] ?? 0),
                 'mer_state' => (int)($r['mer_state'] ?? 0),
                 'mer_start' => (int)($r['mer_start'] ?? 0),
@@ -203,6 +210,14 @@ class V6MerchantService
         }
 
         $state = $this->stateOf($row);
+        /* 2026-12-21（B1）：平台停用状态（含停用时间/原因/操作人，来自最近一条启停审计） */
+        $pdState = ['disabled' => null, 'time' => '', 'reason' => '', 'operator' => ''];
+        try {
+            $pdState = app()->make(V6MerchantDisableService::class)->platformStateOf($merId);
+        } catch (\Throwable $e) {
+            $degraded[] = 'merchant.platform_disabled';
+        }
+        $pd = array_key_exists('disabled', $pdState) ? (bool)$pdState['disabled'] : null;
         $data = [
             'basic' => [
                 'mer_id' => (int)$row['mer_id'],
@@ -221,7 +236,11 @@ class V6MerchantService
                 'mer_start' => (int)$row['mer_start'],
                 'is_audit' => (int)$row['is_audit'],
                 'state' => $state,
-                'state_text' => self::STATE_TEXT[$state] ?? '',
+                'state_text' => $pd === true ? '已停用' : (self::STATE_TEXT[$state] ?? ''),
+                'platform_disabled' => $pd,
+                'platform_disabled_at' => (string)($pdState['time'] ?? ''),
+                'platform_disabled_reason' => (string)($pdState['reason'] ?? ''),
+                'platform_disabled_by' => (string)($pdState['operator'] ?? ''),
                 'register_time' => (string)($row['create_time'] ?? ''),
                 'update_time' => (string)($row['update_time'] ?? ''),
                 'reg_admin_id' => (int)($row['reg_admin_id'] ?? 0),
@@ -346,13 +365,19 @@ class V6MerchantService
 
         // 商品统计
         try {
-            $base = Db::name('store_product')->where('mer_id', $merId)->where('is_del', 0);
+            // 2026-12-21 口径统一：on_shelf（在售）走 V6ProductCaliber，不再是「is_show=1 且 status=1」半口径；
+            //   ext 一律 LEFT JOIN（1:1 不放大行数），否则算不出 audit_status。
+            $base = Db::name('store_product')->alias('p')
+                ->leftJoin('meishida_product_ext e', 'e.product_id = p.product_id')
+                ->where('p.mer_id', $merId)->where('p.is_del', 0);
             $total = (int)(clone $base)->count();
-            $onShelf = (int)(clone $base)->where('is_show', 1)->where('status', 1)->count();
-            $pendingAudit = (int)(clone $base)->where('status', 0)->count();
-            $rejected = (int)(clone $base)->where('status', -1)->count();
-            $offShelf = (int)(clone $base)->where('is_show', 0)->count();
-            $sales = (clone $base)->sum('sales');
+            $onShelfQ = clone $base;
+            V6ProductCaliber::applyOnSale($onShelfQ);
+            $onShelf = (int)$onShelfQ->count();
+            $pendingAudit = (int)(clone $base)->where('p.status', 0)->count();
+            $rejected = (int)(clone $base)->where('p.status', -1)->count();
+            $offShelf = (int)(clone $base)->where('p.is_show', 0)->count();
+            $sales = (clone $base)->sum('p.sales');
             $data['product_stats'] = [
                 'total' => $total,
                 'on_shelf' => $onShelf,
@@ -534,14 +559,41 @@ class V6MerchantService
         $merIds = array_values(array_filter($merIds));
         if (!$merIds) return [];
         try {
-            $rows = Db::name('store_product')->whereIn('mer_id', $merIds)->where('is_del', 0)
-                ->group('mer_id')
-                ->field('mer_id,COUNT(*) AS total,SUM(CASE WHEN is_show=1 AND status=1 THEN 1 ELSE 0 END) AS on_shelf')
+            // 2026-12-21 口径统一：on_shelf = 在售（V6ProductCaliber::onSaleSql，含审核通过+有库存）
+            $rows = Db::name('store_product')->alias('p')
+                ->leftJoin('meishida_product_ext e', 'e.product_id = p.product_id')
+                ->whereIn('p.mer_id', $merIds)->where('p.is_del', 0)
+                ->group('p.mer_id')
+                ->field('p.mer_id,COUNT(*) AS total,SUM(CASE WHEN ' . V6ProductCaliber::onSaleSql('p', 'e') . ' THEN 1 ELSE 0 END) AS on_shelf')
                 ->select()->toArray();
             $out = [];
             foreach ($merIds as $mid) $out[(int)$mid] = ['total' => 0, 'on_shelf' => 0];
             foreach ($rows as $r) {
                 $out[(int)$r['mer_id']] = ['total' => (int)$r['total'], 'on_shelf' => (int)$r['on_shelf']];
+            }
+            return $out;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * 2026-12-21（B1）：mer_id => 是否「平台停用中」
+     * 口径 = 该商户最近一条 eb_msd_operation_log 启停审计（op_code merchant.disable / merchant.enable）。
+     * 只在能确定时返回 true/false；审计表读不到 → null（调用方置 degraded，不冒充正常）。
+     * @return array<int,bool>|null
+     */
+    private function platformDisabledMap(array $merIds): ?array
+    {
+        $merIds = array_values(array_filter(array_map('intval', $merIds)));
+        if (!$merIds) return [];
+        try {
+            $states = app()->make(V6MerchantDisableService::class)->platformStateMap($merIds);
+            if (!is_array($states)) return null;
+            $out = [];
+            foreach ($merIds as $mid) {
+                /* 没有启停审计的商户 = 从未被平台停用（false，不是未知） */
+                $out[(int)$mid] = !empty($states[(int)$mid]['disabled']);
             }
             return $out;
         } catch (\Throwable $e) {

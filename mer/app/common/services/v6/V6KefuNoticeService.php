@@ -49,7 +49,10 @@ class V6KefuNoticeService
     // ⑥ 客服会话列表
     // ==================================================================
 
-    /** GET kefu/session/list?queue=platform|merchant|merchant_history&mer_id=&only_unread=&keyword=&overdue=&page=&pageSize= */
+    /** 超时阈值（分钟）：工作台卡 / 会话列表 / 顶栏三处必须同一口径（拍板 D3 附带的 B3） */
+    public const OVERDUE_MINUTES = 120;
+
+    /** GET kefu/session/list?queue=platform|merchant|merchant_history&mer_id=&only_unread=&keyword=&overdue=&need_reply=&state=&sort=wait&page=&pageSize= */
     public function sessionList(array $p, array $admin): array
     {
         $queue = (string)($p['queue'] ?? 'platform');
@@ -78,11 +81,34 @@ class V6KefuNoticeService
             $where['keyword'] = trim((string)$p['keyword']);
         }
 
+        /**
+         * 2026-12-22 客服体系 P0（Linf「采纳，客服体系采纳执行」）：
+         *   待回 need_reply = **最后一条消息是买家发的**（与「已读」解耦，拍板 D3），
+         *   overdue        = 待回 且 等待 > OVERDUE_MINUTES。
+         * 入参三选一（兼容旧链接，谁先给用谁）：
+         *   need_reply=1                 新口径（工作台左栏「待回复」分段 / 工作台卡片）
+         *   state=pending|overdue|all     语义参数（卡片深链 /kefu/workbench?state=pending）
+         *   overdue=1                     旧参数（超时未回）
+         * 注意：**不再**用 only_unread 冒充待回（淘-3：点开置读后就丢提醒）。
+         */
+        $state = strtolower(trim((string)($p['state'] ?? '')));
+        $needReply = (int)($p['need_reply'] ?? 0) === 1;
+        if ($state === 'pending') {
+            $needReply = true;
+            unset($where['overdue']);
+        } elseif ($state === 'overdue') {
+            $needReply = true;
+            $where['overdue'] = 1;
+        } elseif ($state === 'all') {
+            $needReply = false;
+            unset($where['overdue']);
+        }
+        $sortWait = strtolower(trim((string)($p['sort'] ?? ''))) === 'wait';
+
         $degraded = [];
         try {
             /** @var KefuRepository $repo */
             $repo = app()->make(KefuRepository::class);
-            $res = $repo->sessions($where, $page, $pageSize, 0, ['actor' => KefuRepository::ACTOR_PLATFORM]);
         } catch (\Throwable $e) {
             try {
                 Log::error('[v6w4.kefu] sessions fail: ' . $e->getMessage());
@@ -91,15 +117,76 @@ class V6KefuNoticeService
             return V6RestSupport::fail(503, 'DEPENDENCY_UNAVAILABLE', '客服会话数据暂不可用');
         }
 
+        if ($needReply) {
+            /**
+             * 待回必须按「最后一条消息的发送方」筛，而仓库层只按 unread/last_time 筛 →
+             * 先取整个队列（本业务量级 ≤ 数百条，翻页上限 5×100 足够），在服务端算好 need_reply 再分页。
+             * 这样 `total` 与列表严格一致，不会出现「卡片 13 条、点进去 3 条」的口径错位。
+             */
+            try {
+                $all = [];
+                /* 待回/超时都按「最后一条消息的发送方」在 PHP 侧算，**不把 overdue 传给仓库层**：
+                 * 仓库层的 overdue 是商户队列专用口径（还可能叠加 unread>0），传进去会把平台队列筛空。 */
+                $repoWhere = $where;
+                unset($repoWhere['overdue']);
+                for ($i = 1; $i <= 5; $i++) {
+                    $chunk = $repo->sessions($repoWhere, $i, 100, 0, ['actor' => KefuRepository::ACTOR_PLATFORM]);
+                    $chunkList = (array)($chunk['list'] ?? []);
+                    $all = array_merge($all, $chunkList);
+                    if (count($chunkList) < 100 || count($all) >= 500) {
+                        break;
+                    }
+                }
+            } catch (\Throwable $e) {
+                try {
+                    Log::error('[v6w4.kefu] sessions(need_reply) fail: ' . $e->getMessage());
+                } catch (\Throwable $ignore) {
+                }
+                return V6RestSupport::fail(503, 'DEPENDENCY_UNAVAILABLE', '客服会话数据暂不可用');
+            }
+            $this->decorateNeedReply($all, $queue);
+            $filtered = [];
+            foreach ($all as $r) {
+                if (($r['need_reply'] ?? false) !== true) {
+                    continue;
+                }
+                if (isset($where['overdue']) && ($r['overdue'] ?? false) !== true) {
+                    continue;
+                }
+                $filtered[] = $r;
+            }
+            if ($sortWait || isset($where['overdue'])) {
+                $this->sortByWait($filtered);
+            }
+            $count = count($filtered);
+            $rows = array_slice($filtered, max(0, ($page - 1) * $pageSize), $pageSize);
+        } else {
+            try {
+                $res = $repo->sessions($where, $page, $pageSize, 0, ['actor' => KefuRepository::ACTOR_PLATFORM]);
+            } catch (\Throwable $e) {
+                try {
+                    Log::error('[v6w4.kefu] sessions fail: ' . $e->getMessage());
+                } catch (\Throwable $ignore) {
+                }
+                return V6RestSupport::fail(503, 'DEPENDENCY_UNAVAILABLE', '客服会话数据暂不可用');
+            }
+            $rows = (array)($res['list'] ?? []);
+            $count = (int)($res['count'] ?? 0);
+            $this->decorateNeedReply($rows, $queue);
+            if ($sortWait) {
+                $this->sortByWait($rows);
+            }
+        }
+
         $list = [];
-        foreach ((array)($res['list'] ?? []) as $r) {
+        foreach ($rows as $r) {
             $list[] = [
                 'mer_id' => (int)($r['mer_id'] ?? 0),
                 'mer_name' => (string)($r['mer_name'] ?? ''),
-                'queue' => (string)($r['queue'] ?? ''),
-                'queue_text' => self::QUEUE_TEXT[(string)($r['queue'] ?? '')] ?? '',
+                'queue' => $queue,
+                'queue_text' => self::QUEUE_TEXT[$queue] ?? '',
                 'uid' => (int)($r['uid'] ?? 0),
-                'buyer_name' => (string)($r['buyer_name'] ?? ''),
+                'buyer_name' => (string)($r['buyer_name'] ?? $r['nickname'] ?? ''),
                 'avatar' => (string)($r['avatar'] ?? ''),
                 'unread' => V6RestSupport::intOrNull($r['unread'] ?? null),
                 'user_unread' => V6RestSupport::intOrNull($r['user_unread'] ?? null),
@@ -109,53 +196,173 @@ class V6KefuNoticeService
                 'overdue' => (bool)($r['overdue'] ?? false),
                 'valid' => (bool)($r['valid'] ?? true),
                 'can_reply' => (bool)($r['can_reply'] ?? false),
+                /* 2026-12-22 新增：最后一条消息的发送方 + 待回标记（与「已读」解耦） */
+                'last_sender' => $r['last_sender'] ?? null,
+                'need_reply' => ($r['need_reply'] ?? false) === true,
             ];
         }
         $summary = $this->sessionSummary($queue, $where, $degraded);
 
-        return V6RestSupport::ok(V6Support::pageEnvelope($list, (int)($res['count'] ?? 0), $page, $pageSize, [
+        return V6RestSupport::ok(V6Support::pageEnvelope($list, (int)$count, $page, $pageSize, [
             'queue' => $queue,
             'queue_text' => self::QUEUE_TEXT[$queue],
             'summary' => $summary,
         ]), $degraded);
     }
 
-    /** 队列级概览（不受 keyword/only_unread 影响；表不可用时 null） */
+    /**
+     * 队列级概览（**按队列分别返回**；不受 keyword / only_unread / 分段筛选影响）。
+     * ------------------------------------------------------------------
+     * 2026-12-22 客服 P0 修的两个问题：
+     *   ① 旧实现在商户队列会抛异常（whereRaw 里引用了**没有表前缀**的 `store_service_user`），
+     *      于是降级成 `kefu_summary_unavailable`，工作台 3 个 KPI 全是「—」（F4 真因）。
+     *      现在统一用 `Db::query` + `prefix()` 显式表名，platform / merchant / merchant_history 三队列都能算。
+     *   ② 旧实现只有 total/unread 两个维度，算不出「待回 / 超时 / 最久等待」。
+     *      现在按拍板口径（待回 = 最后一条是买家，超时 = 待回且 > 120 分钟）补齐，前端不再自己求和。
+     */
     private function sessionSummary(string $queue, array $where, array &$degraded): array
     {
-        $out = ['total_sessions' => null, 'unread_sessions' => null, 'unread_total' => null];
+        $out = [
+            'total_sessions' => null,
+            'unread_sessions' => null,
+            'unread_total' => null,
+            'need_reply_sessions' => null,
+            'overdue_sessions' => null,
+            'oldest_wait_minutes' => null,
+            'overdue_threshold_minutes' => self::OVERDUE_MINUTES,
+        ];
         try {
-            $q = Db::name('store_service_user');
-            if ($queue === 'platform') {
-                $q->where('mer_id', 0);
-            } elseif ($queue === 'merchant') {
-                $q->where('mer_id', '>', 0)
-                    ->whereRaw('EXISTS (SELECT 1 FROM ' . $this->prefix() . 'merchant m WHERE m.mer_id = store_service_user.mer_id AND m.is_del = 0)');
+            $p = $this->prefix();
+            $conds = $this->queueConds($queue, $where);
+            $whereSql = implode(' AND ', $conds);
+            $cutoff = date('Y-m-d H:i:s', time() - self::OVERDUE_MINUTES * 60);
+            $sql = "SELECT COUNT(*) total,"
+                . " IFNULL(SUM(CASE WHEN t.unread > 0 THEN 1 ELSE 0 END), 0) unread_sessions,"
+                . " IFNULL(SUM(t.unread), 0) unread_total,"
+                . " IFNULL(SUM(CASE WHEN l.send_type = 0 THEN 1 ELSE 0 END), 0) need_reply_sessions,"
+                . " IFNULL(SUM(CASE WHEN l.send_type = 0 AND t.last_time < ? THEN 1 ELSE 0 END), 0) overdue_sessions,"
+                . " MIN(CASE WHEN l.send_type = 0 THEN TIMESTAMPDIFF(MINUTE, t.last_time, NOW()) END) oldest_wait_minutes"
+                . " FROM (SELECT su.mer_id, su.uid, SUM(su.service_unread) unread,"
+                . " MAX(su.last_log_id) last_log_id, MAX(su.last_time) last_time"
+                . " FROM {$p}store_service_user su WHERE {$whereSql} GROUP BY su.mer_id, su.uid) t"
+                . " LEFT JOIN {$p}store_service_log l ON l.service_log_id = t.last_log_id";
+            $rows = Db::query($sql, [$cutoff]);
+            $r = (array)($rows[0] ?? []);
+            $out['total_sessions'] = (int)($r['total'] ?? 0);
+            $out['unread_sessions'] = (int)($r['unread_sessions'] ?? 0);
+            $out['unread_total'] = (int)($r['unread_total'] ?? 0);
+            /* 只读队列（商户已下线）不参与待回/超时统计（方案 §3.3 状态机） */
+            if ($queue === 'merchant_history') {
+                $out['need_reply_sessions'] = 0;
+                $out['overdue_sessions'] = 0;
+                $out['oldest_wait_minutes'] = null;
             } else {
-                $q->where('mer_id', '>', 0)
-                    ->whereRaw('NOT EXISTS (SELECT 1 FROM ' . $this->prefix() . 'merchant m WHERE m.mer_id = store_service_user.mer_id AND m.is_del = 0)');
+                $out['need_reply_sessions'] = (int)($r['need_reply_sessions'] ?? 0);
+                $out['overdue_sessions'] = (int)($r['overdue_sessions'] ?? 0);
+                $out['oldest_wait_minutes'] = V6RestSupport::intOrNull($r['oldest_wait_minutes'] ?? null);
             }
-            if (isset($where['mer_id'])) {
-                $q->where('mer_id', (int)$where['mer_id']);
-            }
-            $rows = $q->field('mer_id,uid,SUM(service_unread) unread')
-                ->group('mer_id,uid')->select()->toArray();
-            $out['total_sessions'] = count($rows);
-            $unreadSessions = 0;
-            $unreadTotal = 0;
-            foreach ($rows as $r) {
-                $u = (int)($r['unread'] ?? 0);
-                if ($u > 0) {
-                    $unreadSessions++;
-                    $unreadTotal += $u;
-                }
-            }
-            $out['unread_sessions'] = $unreadSessions;
-            $out['unread_total'] = $unreadTotal;
         } catch (\Throwable $e) {
             $degraded[] = 'kefu_summary_unavailable';
         }
         return $out;
+    }
+
+    /** 队列条件（列表/概览共用同一套，禁止两处各写一份 → 口径必然漂移） */
+    private function queueConds(string $queue, array $where): array
+    {
+        $p = $this->prefix();
+        $conds = ['1=1'];
+        if ($queue === 'platform') {
+            $conds[] = 'su.mer_id = 0';
+        } elseif ($queue === 'merchant') {
+            $conds[] = 'su.mer_id > 0';
+            $conds[] = "EXISTS (SELECT 1 FROM {$p}merchant m WHERE m.mer_id = su.mer_id AND m.is_del = 0)";
+        } else {
+            $conds[] = 'su.mer_id > 0';
+            $conds[] = "NOT EXISTS (SELECT 1 FROM {$p}merchant m WHERE m.mer_id = su.mer_id AND m.is_del = 0)";
+        }
+        if (isset($where['mer_id']) && $where['mer_id'] !== '' && $where['mer_id'] !== null) {
+            $conds[] = 'su.mer_id = ' . (int)$where['mer_id'];
+        }
+        return $conds;
+    }
+
+    /**
+     * 给一页会话补 `last_sender` / `need_reply` / `wait_minutes` / `overdue`（一次批量查询，不 N+1）。
+     * ------------------------------------------------------------------
+     * `eb_store_service_log.send_type`：0=买家 1=客服（见 KefuRepository 注释）。
+     * wait_minutes 以**最后一条消息的 create_time** 为准重算（不依赖仓库层怎么算的），
+     * overdue 只在「非只读队列 + 待回 + 超过阈值」时为 true。
+     */
+    private function decorateNeedReply(array &$rows, string $queue): void
+    {
+        if (!$rows) {
+            return;
+        }
+        $p = $this->prefix();
+        $conds = [];
+        foreach ($rows as $r) {
+            $conds[] = '((mer_id = ' . (int)($r['mer_id'] ?? 0) . ') AND (uid = ' . (int)($r['uid'] ?? 0) . '))';
+        }
+        $map = [];
+        try {
+            $sql = "SELECT su.mer_id, su.uid, l.send_type last_send_type, l.create_time last_create_time"
+                . " FROM (SELECT mer_id, uid, MAX(last_log_id) last_log_id FROM {$p}store_service_user"
+                . " WHERE " . implode(' OR ', $conds) . " GROUP BY mer_id, uid) su"
+                . " LEFT JOIN {$p}store_service_log l ON l.service_log_id = su.last_log_id";
+            foreach ((array)Db::query($sql) as $r) {
+                $map[(int)$r['mer_id'] . '-' . (int)$r['uid']] = [
+                    'last_send_type' => $r['last_send_type'] === null ? null : (int)$r['last_send_type'],
+                    'last_create_time' => $r['last_create_time'] ?? null,
+                ];
+            }
+        } catch (\Throwable $e) {
+            /* 查不到就按 unknown 下发（last_sender=null / need_reply=false），前端会显示「—」而不是瞎猜 */
+        }
+        $cutoffTs = time() - self::OVERDUE_MINUTES * 60;
+        foreach ($rows as &$row) {
+            $key = (int)($row['mer_id'] ?? 0) . '-' . (int)($row['uid'] ?? 0);
+            $meta = $map[$key] ?? null;
+            $sendType = $meta['last_send_type'] ?? null;
+            $row['last_sender'] = $sendType === 0 ? 'buyer' : ($sendType === 1 ? 'staff' : null);
+            $row['need_reply'] = $sendType === 0;
+            $lastTs = null;
+            $rawTime = $meta['last_create_time'] ?? ($row['last_time'] ?? null);
+            if (is_string($rawTime) && $rawTime !== '') {
+                $parsed = strtotime($rawTime);
+                if ($parsed !== false) {
+                    $lastTs = $parsed;
+                }
+            }
+            if ($lastTs !== null) {
+                $row['wait_minutes'] = max(0, (int)floor((time() - $lastTs) / 60));
+            } elseif (!isset($row['wait_minutes'])) {
+                $row['wait_minutes'] = null;
+            }
+            $row['overdue'] = $queue !== 'merchant_history'
+                && $row['need_reply'] === true
+                && $row['wait_minutes'] !== null
+                && (int)$row['wait_minutes'] > self::OVERDUE_MINUTES;
+        }
+        unset($row);
+    }
+
+    /** 排序硬规则：超时 > 待回 > 其他，组内按等待时长降序（抖店口径：等最久的排第一） */
+    private function sortByWait(array &$rows): void
+    {
+        usort($rows, function ($a, $b) {
+            $rank = function ($r) {
+                if (($r['overdue'] ?? false) === true) {
+                    return 2;
+                }
+                return (($r['need_reply'] ?? false) === true) ? 1 : 0;
+            };
+            $d = $rank($b) - $rank($a);
+            if ($d !== 0) {
+                return $d;
+            }
+            return (int)($b['wait_minutes'] ?? 0) - (int)($a['wait_minutes'] ?? 0);
+        });
     }
 
     // ==================================================================

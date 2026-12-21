@@ -13,6 +13,7 @@
 // | 控制台配置
 // +----------------------------------------------------------------------
 return [
+    'msd:settle-bill-monthly' => \app\command\MeishidaSettleBillMonthly::class,
     // 指令定义
     'commands' => [
         //自动同步路由权限

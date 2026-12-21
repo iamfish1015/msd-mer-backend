@@ -8,6 +8,8 @@
 // |   POST /v6/api/merchant/apply/decide      通过 / 驳回 / 退回补件
 // |   GET  /v6/api/merchant/buyer-auth/list   买家认证审核列表
 // |   POST /v6/api/merchant/buyer-auth/decide 买家认证通过 / 驳回
+// |   POST /v6/api/merchant/disable           停用商户（红线：仅平台超管；原因必填）
+// |   POST /v6/api/merchant/enable            启用商户（仅平台超管；商品不自动恢复）
 // +----------------------------------------------------------------------
 // | 鉴权：统一走 V6PlatformAuthMiddleware（未登录 401 / 无权限 403 带 missing），
 // |       权限码由 route/v6.php 的 ->option(['_perm'=>...]) 声明，本控制器不重复判权。
@@ -18,6 +20,7 @@
 namespace app\controller\v6;
 
 use app\common\services\v6\V6BuyerAuthService;
+use app\common\services\v6\V6MerchantDisableService;
 use app\common\services\v6\V6MerchantApplyService;
 use app\common\services\v6\V6MerchantService;
 use app\common\services\v6\V6Support;
@@ -208,6 +211,47 @@ class Merchant extends BaseController
     }
 
     // ==================================================================
+    // 停用 / 启用（B1 · 2026-12-21；红线 merchant.offline，仅超管）
+    // ==================================================================
+
+    /**
+     * POST /v6/api/merchant/disable
+     * body: { mer_id:int, reason:string(必填 ≥4 字), request_id?:string }
+     *
+     * 停用 = ① eb_merchant.status=0 ② 全部商品下架(is_show=0/mer_status=0)
+     *        ③ 审计（eb_msd_operation_log）④ 站内信通知商户
+     */
+    public function disable()
+    {
+        return $this->run(function () {
+            $merId = (int)$this->request->param('mer_id', 0);
+            $reason = (string)$this->request->param('reason', '');
+            /** @var V6MerchantDisableService $svc */
+            $svc = app()->make(V6MerchantDisableService::class);
+            $res = $svc->disable($merId, $reason, $this->admin(), $this->requestId());
+            return json($res['body'], (int)$res['http']);
+        });
+    }
+
+    /**
+     * POST /v6/api/merchant/enable
+     * body: { mer_id:int, reason?:string, request_id?:string }
+     *
+     * 启用只撤销「平台停用」：status=1、mer_status=1；**商品 is_show 保持 0（不自动恢复）**。
+     */
+    public function enable()
+    {
+        return $this->run(function () {
+            $merId = (int)$this->request->param('mer_id', 0);
+            $reason = (string)$this->request->param('reason', '');
+            /** @var V6MerchantDisableService $svc */
+            $svc = app()->make(V6MerchantDisableService::class);
+            $res = $svc->enable($merId, $reason, $this->admin(), $this->requestId());
+            return json($res['body'], (int)$res['http']);
+        });
+    }
+
+    // ==================================================================
     // 内部
     // ==================================================================
 
@@ -226,6 +270,14 @@ class Merchant extends BaseController
     private function applyIdParam(): int
     {
         return (int)$this->request->param('apply_id', $this->request->param('id', 0));
+    }
+
+    /** 写操作幂等键：X-Request-Id 头优先，其次 body.request_id（与 V6WriteSupport 同口径） */
+    private function requestId(): string
+    {
+        $rid = trim((string)$this->request->header('x-request-id', ''));
+        if ($rid === '') $rid = trim((string)$this->request->param('request_id', ''));
+        return $rid;
     }
 
     /** 统一异常收敛：ValidateException → 400；其余 → 500（不外泄堆栈） */

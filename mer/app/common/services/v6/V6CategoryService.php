@@ -69,7 +69,7 @@ class V6CategoryService
     // ==================================================================
 
     /**
-     * @param array $params keyword / mer_id / is_show / pid
+     * @param array $params keyword / mer_id / is_show / pid / with_count / scope
      * @return array{data:array,degraded:array}
      */
     public function lst(array $params): array
@@ -81,65 +81,53 @@ class V6CategoryService
         }
         $keyword = trim((string)($params['keyword'] ?? ''));
 
-        $rows = [];
+        // ===== 2026-12-21 分类树件数（老板口径）=====
+        //   product_count = subtree_count = 本级 + 全部后代（父类件数不再是 0）
+        //   实现收敛在 V6CategoryFilter::platformTree：2 次查询（分类节点 + 一次 GROUP BY 聚合）
+        //   + 内存汇总，无 N+1；scope 与列表页签同源（all / on_sale / pending / draft / rejected / approved）
+        $withCount = true;
+        if (isset($params['with_count']) && $params['with_count'] !== '' && $params['with_count'] !== null) {
+            $withCount = !in_array(strtolower(trim((string)$params['with_count'])), ['0', 'false', 'no', 'off'], true);
+        }
+        [$scope, $scopeErr] = V6CategoryFilter::normalizeScope($params['scope'] ?? '', 'all');
+        if ($scopeErr !== null) {
+            return ['data' => null, 'degraded' => [], 'error' => $scopeErr];
+        }
+
         try {
-            // W2-1：一律只取 is_del=0（回收站/墓碑不进业务列表）
-            $q = Db::name(self::TABLE)->where('mer_id', $merId)->where('is_del', self::ST_NORMAL);
-            if ($keyword !== '') {
-                $kw = '%' . str_replace(['%', '_'], ['\%', '\_'], $keyword) . '%';
-                $q->whereLike('cate_name', $kw);
-            }
-            if (isset($params['is_show']) && $params['is_show'] !== '' && $params['is_show'] !== null) {
-                $q->where('is_show', (int)$params['is_show']);
-            }
-            if (isset($params['pid']) && $params['pid'] !== '' && $params['pid'] !== null) {
-                $q->where('pid', (int)$params['pid']);
-            }
-            $rows = $q->field('store_category_id,pid,cate_name,path,sort,is_show,level,mer_id,is_del,create_time')
-                ->order('level', 'asc')
-                ->order('sort', 'asc')
-                ->order('store_category_id', 'asc')
-                ->select()->toArray();
+            $res = V6CategoryFilter::platformTree([
+                'mer_id' => $merId,
+                'count_mer_id' => (int)($params['count_mer_id'] ?? 0),
+                'scope' => $scope,
+                'with_count' => $withCount,
+                'keyword' => $keyword,
+                'is_show' => $params['is_show'] ?? '',
+                'pid' => $params['pid'] ?? '',
+            ]);
         } catch (\Throwable $e) {
             $degraded[] = 'product.category.source.unavailable';
             return ['data' => ['list' => [], 'tree' => [], 'total' => null], 'degraded' => $degraded];
         }
 
-        $counts = $this->productCounts(array_map(static function ($r) {
-            return (int)$r['store_category_id'];
-        }, $rows), $degraded, true);
-
-        $list = [];
-        foreach ($rows as $r) {
-            $cid = (int)$r['store_category_id'];
-            $list[] = [
-                'cate_id' => $cid,
-                'id' => $cid,
-                'pid' => (int)$r['pid'],
-                'cate_name' => (string)$r['cate_name'],
-                'name' => (string)$r['cate_name'],
-                'path' => (string)$r['path'],
-                'level' => (int)$r['level'],
-                'sort' => (int)$r['sort'],
-                'is_show' => (int)$r['is_show'],
-                'mer_id' => (int)$r['mer_id'],
-                'create_time' => (string)($r['create_time'] ?? '') ?: null,
-                'product_count' => $counts[$cid] ?? null,
-            ];
-        }
-
         return [
             'data' => [
-                'list' => $list,
-                'tree' => $this->buildTree($list),
-                'total' => count($list),
+                'list' => $res['list'],
+                'tree' => $res['tree'],
+                'total' => count($res['list']),
                 'mer_id' => $merId,
                 'recycle_total' => $this->recycleTotal($merId),
+                // 2026-12-21 只增字段：件数口径/待归类/时点，供前端显示「含子类 N」与「未归类 N」
+                'scope' => $res['scope'],
+                'product_total' => $res['total'],
+                'uncategorized' => $res['uncategorized'],
+                'as_of' => $res['as_of'],
                 'caliber' => [
                     'source' => 'eb_store_category（平台目录 mer_id=0）',
                     'level_rule' => 'level 0 一级 / 1 二级 / 2 三级；path 形如 /、/59/、/59/1/',
-                    'product_count_rule' => 'cate_id 精确匹配 eb_store_product（is_del=0）条数；跨商户合计',
-                    'missing' => 'product_count 取不到 → null，不写 0',
+                    'product_count_rule' => '2026-12-21 起 product_count = 含子类件数（本级 + 全部后代），与商品库「选父类筛出多少」同口径；self_count=本级',
+                    'scope_rule' => 'scope 与商品库页签同源：all / on_sale（审核通过+已上架+有库存）/ pending / draft / rejected / approved',
+                    'uncategorized_rule' => '不在本分类树上的商品数（如 cate_id=0），单独下发便于核对总数',
+                    'missing' => 'product_count 取不到 → null，不写 0（with_count=0 时全部为 null）',
                     'soft_delete' => '列表只含 is_del=0；已删分类在回收站（/v6/api/product/category/recycle/list）',
                 ],
             ],
@@ -190,41 +178,6 @@ class V6CategoryService
             $degraded[] = 'product.category.product_count.unavailable';
             return [];
         }
-    }
-
-    /** 平铺 → 树（父不在结果集时提到顶层，不丢节点；递归构造，不用引用避免环） */
-    private function buildTree(array $flat): array
-    {
-        $byParent = [];
-        foreach ($flat as $one) {
-            $one['children'] = [];
-            $byParent[(int)$one['pid']][] = $one;
-        }
-        $ids = array_map(static function ($n) {
-            return (int)$n['cate_id'];
-        }, $flat);
-        $ids = array_flip($ids);
-
-        $build = function (int $pid) use (&$build, $byParent): array {
-            $out = [];
-            foreach ($byParent[$pid] ?? [] as $node) {
-                $node['children'] = $build((int)$node['cate_id']);
-                $out[] = $node;
-            }
-            return $out;
-        };
-
-        $roots = [];
-        foreach ($byParent as $pid => $nodes) {
-            if ($pid !== 0 && isset($ids[$pid])) {
-                continue; // 有父节点的走递归，不重复挂到顶层
-            }
-            foreach ($nodes as $node) {
-                $node['children'] = $build((int)$node['cate_id']);
-                $roots[] = $node;
-            }
-        }
-        return $roots;
     }
 
     // ==================================================================

@@ -36,6 +36,12 @@ Route::group('m6/api', function () {
         '_auth' => true,
         '_perm' => 'product.view',
     ]);
+    // 2026-12-21：商品列表「分类树筛选」——平台分类树 + 本店件数（含子类；父类 = 自己 + 全部后代）
+    //   注意与 product/category/tree（商品发布的采购类目树）不是同一棵树，故单独用 /list 路径。
+    Route::get('product/category/list', 'm6.Product/cateTree')->option([
+        '_auth' => true,
+        '_perm' => 'product.view',
+    ]);
 
     // 本商户订单列表（含剩余发货时长）
     Route::get('order/list', 'm6.Order/lst')->option([

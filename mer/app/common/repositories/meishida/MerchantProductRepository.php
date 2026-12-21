@@ -742,7 +742,8 @@ class MerchantProductRepository
         // 改为 fail-closed 解析：显式 mer_id > 唯一绑定 > 唯一店主店 > 400 MERCHANT_AMBIGUOUS，绝不静默挑一家。
         $merId = $this->resolveMerchantScope($uid, (int)($params['mer_id'] ?? 0));
         $page = max(1, (int)($params['page'] ?? 1));
-        $limit = min(50, max(1, (int)($params['limit'] ?? 20)));
+        // 2026-12-21 分页：单次上限 50 -> 100（商户 400+ 件，小程序上拉按页加载；只改上限）
+        $limit = min(100, max(1, (int)($params['limit'] ?? 20)));
         $keyword = trim((string)($params['keyword'] ?? ''));
 
         $build = function () use ($merId, $keyword) {
@@ -756,7 +757,63 @@ class MerchantProductRepository
             ->order('p.product_id desc')->page($page, $limit)->field(
             'p.product_id,p.store_name,p.image,p.price,p.ot_price,p.stock,p.sales,p.is_show,p.status,p.spec_type,p.create_time,e.audit_status,e.reject_reason,e.audit_time'
         )->select()->toArray();
-        return ['count' => $count, 'list' => $list, 'mer_id' => $merId];
+        // 2026-12-21 统计口径修复：概览 4 格 + 页面总数改用服务端全量聚合（tab_counts），
+        // 不再让小程序拿「当前已加载的 50 件」逐条数（那是 42x 件里的 1/9，数字必然错）。
+        // count = 服务端全量件数（与 tab_counts.all 同源；keyword 只影响列表行，见 tabCounts 注释）
+        return ['count' => $count, 'list' => $list, 'mer_id' => $merId, 'tab_counts' => $this->tabCounts($merId)];
+    }
+
+    /**
+     * 商户端商品管理「页签计数」（tab_counts）—— 概览 4 格 + 页面总数口径的唯一真源
+     *
+     * 2026-12-21 修：原商户端概览（在售 / 待审核 / 已驳回 / 库存预警）由小程序对
+     * 「当前已加载的 50 件」逐条数出来，不是全量（mer40 实测页面显示 7 在售 / 32 待审，
+     * 与数据库真实全量对不上）。现改为服务端一次聚合全量，商户端只负责展示。
+     *
+     * 口径（全部以当前商户 $merId 为范围，未删除 is_del=0）：
+     *   on_sale   在售      = is_show=1 AND e.audit_status=3
+     *   pending   待审核    = e.audit_status=1
+     *   rejected  已驳回    = e.audit_status=2
+     *   draft     草稿      = e.audit_status=0
+     *   off_shelf 已下架    = e.audit_status=3 AND is_show=0
+     *   all       全部      = is_del=0
+     *   low_stock 库存预警  = stock <= 10（与小程序库存预警阈值 LOW_STOCK=10 一致）
+     *
+     * 四点必须写清的口径细节：
+     *   1) 计数是「该商户全量」，**不做 keyword 过滤**：keyword 只是列表行的检索条件，
+     *      概览数字不能跟着搜索词变（否则商户一搜就看到「全店只剩 1 件」）。
+     *   2) 一次查询算完：单条 SELECT + SUM(CASE WHEN)，不按 tab 查 N 次。
+     *   3) 固定走 Db::query() 原生 SQL：think-orm 在「无 where 条件的聚合」上 find() 会返回 null
+     *      （平台端 V6ProductService::productTabCounts() 同坑同解）。表名用 Db::name()->getTable()
+     *      取带前缀真表名，mer_id 走参数绑定，无外部输入拼接。
+     *   4) 没有 ext 行的商品（历史脏数据）只计入 all，不混入任何审核态页签；
+     *      生产 mer40 当前 no_ext = 0，因此 all = on_sale + pending + rejected + draft + off_shelf 可对账。
+     */
+    private function tabCounts(int $merId): array
+    {
+        $sql = 'SELECT
+                    SUM(CASE WHEN p.is_del = 0 THEN 1 ELSE 0 END) AS all_c,
+                    SUM(CASE WHEN p.is_del = 0 AND p.is_show = 1 AND e.audit_status = 3 THEN 1 ELSE 0 END) AS on_sale,
+                    SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 1 THEN 1 ELSE 0 END) AS pending,
+                    SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 2 THEN 1 ELSE 0 END) AS rejected,
+                    SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 0 THEN 1 ELSE 0 END) AS draft,
+                    SUM(CASE WHEN p.is_del = 0 AND e.audit_status = 3 AND p.is_show = 0 THEN 1 ELSE 0 END) AS off_shelf,
+                    SUM(CASE WHEN p.is_del = 0 AND p.stock <= 10 THEN 1 ELSE 0 END) AS low_stock
+                FROM ' . Db::name('store_product')->getTable() . ' p
+                LEFT JOIN ' . Db::name('meishida_product_ext')->getTable() . ' e ON e.product_id = p.product_id
+                WHERE p.mer_id = ?';
+        $rows = Db::query($sql, [$merId]);
+        $row = (is_array($rows) && isset($rows[0]) && is_array($rows[0])) ? $rows[0] : [];
+        // 聚合查询一定返回 1 行；异常拿不到行时返回全 0（不抛错：列表页照常打开，前端也有本地兜底）
+        return [
+            'on_sale' => (int)($row['on_sale'] ?? 0),
+            'pending' => (int)($row['pending'] ?? 0),
+            'rejected' => (int)($row['rejected'] ?? 0),
+            'draft' => (int)($row['draft'] ?? 0),
+            'off_shelf' => (int)($row['off_shelf'] ?? 0),
+            'all' => (int)($row['all_c'] ?? 0),
+            'low_stock' => (int)($row['low_stock'] ?? 0),
+        ];
     }
 
     /**

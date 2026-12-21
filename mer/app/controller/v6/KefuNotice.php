@@ -34,7 +34,9 @@ class KefuNotice extends BaseController
     public function sessionList()
     {
         [$page, $pageSize] = V6RestSupport::pageParams($this->request);
-        $params = $this->params(['queue', 'mer_id', 'only_unread', 'keyword', 'overdue']);
+        /* 2026-12-22 客服 P0：新增 need_reply（待回=最后一条是买家）、state（pending|overdue|all 语义别名）、
+         * sort=wait（按等待时长降序）。只加白名单，不改既有参数行为。 */
+        $params = $this->params(['queue', 'mer_id', 'only_unread', 'keyword', 'overdue', 'need_reply', 'state', 'sort']);
         $params['page'] = $page;
         $params['pageSize'] = $pageSize;
         $res = $this->svc->sessionList($params, $this->adminInfo());
