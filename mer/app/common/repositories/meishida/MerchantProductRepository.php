@@ -32,6 +32,12 @@ class MerchantProductRepository
     const CUSTOMER_TYPES = ['wholesale', 'chain', 'restaurant', 'canteen'];
     /** 2026-12-16 按件数档位价：内部沿用 restaurant 作为通用档存储键，界面不再出现客户类型 */
     const TIER_UNIVERSAL_TYPE = 'restaurant';
+    /**
+     * 2026-12-22 B1：saveTiers 跳过空价/0 价档位行时记下的说明（哪几档没落库）。
+     * 调用方用 pullTierWarnings() 取走后拼进响应 warnings，商家能看到「这几档被忽略了」。
+     * 之所以不是直接抛错：老板点名的 bug 就是「留空第二档 → 整单提交失败 + 已填内容丢失」。
+     */
+    private array $tierWarnings = [];
     const CONTENT_MAX = 2000;
     const FROZEN_FIELDS = [
         'variety' => 64,
@@ -1288,7 +1294,11 @@ class MerchantProductRepository
                 $q = (int)($tier['min_qty'] ?? 1);
                 $p = round((float)($tier['price'] ?? 0), 2);
                 if ($q < 1) throw new ValidateException('起订量必须大于 0');
-                if ($p <= 0) throw new ValidateException('档位价必须大于 0');
+                // 2026-12-22 B1：空价/0 价档位行跳过（不落库），不整单抛错
+                if ($p <= 0) {
+                    $this->tierWarnings[] = 'SKU ' . ($unique !== '' ? $unique : '-') . ' 第 ' . $q . ' 件档';
+                    continue;
+                }
                 $key = $unique . '|' . $ct . '|' . $q;
                 if (isset($legacySeen[$key])) throw new ValidateException('档位重复');
                 $legacySeen[$key] = true;
@@ -1354,7 +1364,13 @@ class MerchantProductRepository
             foreach ($opt as $q => $p) {
                 if ($q < 2) throw new ValidateException('更多件数档的起订量必须大于 1 件');
                 $p = round((float)$p, 2);
-                if ($p <= 0) throw new ValidateException('档位价必须大于 0');
+                // 2026-12-22 B1：空价/0 价档位行跳过（不落库），只记 warning。
+                //   1 件档由 SKU 对外批发价自动生成（见上方 $skuPrice > 0 分支），所以跳过一档可选档
+                //   不会让这个 SKU 变成「没有档位价」——那件事由提交校验的 1 件档硬校验兜住。
+                if ($p <= 0) {
+                    $this->tierWarnings[] = 'SKU ' . ($unique !== '' ? $unique : '-') . ' 第 ' . (int)$q . ' 件档';
+                    continue;
+                }
                 if ($p > self::ADMIN_PRICE_MAX) throw new ValidateException('档位价超出上限');
                 // 2026-12-16 老板口径：低于成本（负毛利）不硬拦，改为报警 + 平台人工审核确认。
                 // 这里只保留防倒挂（≤起订1件价）与价格上限校验。
@@ -1377,6 +1393,17 @@ class MerchantProductRepository
 
         Db::name(self::TIER_TABLE)->where('product_id', $productId)->delete();
         if ($rows) Db::name(self::TIER_TABLE)->insertAll($rows);
+    }
+
+    /**
+     * 取走 saveTiers 期间累积的「已忽略档位」说明（取一次即清空，避免串到下一次保存）。
+     * @return string[]
+     */
+    public function pullTierWarnings(): array
+    {
+        $out = array_values(array_unique($this->tierWarnings));
+        $this->tierWarnings = [];
+        return $out;
     }
 
     /**
@@ -2808,6 +2835,8 @@ class MerchantProductRepository
         $tiersProvided = is_array($parts['tiers']);
         $tiersFinal = [];
         $tierErr = [];
+        // 2026-12-22 B1：空价/0 价档位行「跳过不报错」，但要记下来告诉商家哪几档被忽略。
+        $tierSkipped = [];
         $pidForUnique = $isUpdate ? (int)($state['product']['product_id'] ?? 0) : 0;
         if ($tiersProvided) {
             $legacyTypes = ['wholesale', 'chain', 'canteen'];
@@ -2861,8 +2890,11 @@ class MerchantProductRepository
                     if ($x['q'] <= 1) continue; // 1 件档 = 对外批发价，由 saveTiers 自动生成
                     $q = (int)$x['q'];
                     $tprice = (float)$x['p'];
+                    // 2026-12-22 B1（Linf 点名 bug）：默认两个档位价，第二档没删/留空时以前整单抛
+                    //   「档位价必须大于 0」→ 提交失败、已填内容全丢。现在改成：空价/0 价档位行**跳过不落库**，
+                    //   只记一条 warning 告诉商家哪几档被忽略。1 件档仍硬校验（见下方 rawBySku 收尾）。
                     if ($tprice <= 0) {
-                        $tierErr[] = '档位价必须大于 0';
+                        $tierSkipped[] = 'SKU ' . ((int)$skuIndex + 1) . ' 第 ' . (int)$q . ' 件档';
                         continue;
                     }
                     if ($tprice > self::ADMIN_PRICE_MAX) {
@@ -2895,6 +2927,19 @@ class MerchantProductRepository
             }
                 if (count($seenQty[$skuIndex] ?? []) > 2) {
                     $tierErr[] = 'SKU ' . ($skuIndex + 1) . ' 最多 3 档（起订 1 件 + 最多 2 个更多件数档）';
+                }
+            }
+
+            // 2026-12-22 B1：放宽空档位行之后，仍然硬校验「每个 SKU 都有自己的 1 件档」。
+            //   1 件档 = 该 SKU 的对外批发价（saveTiers 自动生成，不接受前端传值）；
+            //   批发价 <= 0 就等于这个 SKU 没有任何有效档位价 → 拦下来，不能因为放宽就存出没价格的商品。
+            if (!$rawBySku) {
+                $tierErr[] = '档位价至少保留 1 个有效档位（起订 1 件档）';
+            } else {
+                foreach (array_keys($rawBySku) as $si) {
+                    if ((float)($skus[$si]['price'] ?? 0) <= 0) {
+                        $tierErr[] = 'SKU ' . ((int)$si + 1) . ' 的对外批发价必须大于 0（1 件档按批发价自动生成）';
+                    }
                 }
             }
         }
@@ -3466,6 +3511,10 @@ class MerchantProductRepository
             }
             if ($zeroPrice) {
                 $warnings[] = '未设置售价：SKU ' . implode('、', $zeroPrice);
+            }
+            // 2026-12-22 B1：空价/0 价档位行不再拦提交，但要明确告诉商家「这几档没保存」。
+            if ($tierSkipped) {
+                $warnings[] = '已忽略空价格的档位：' . implode('、', array_values(array_unique($tierSkipped))) . '（未保存，如需启用请填大于 0 的价格）';
             }
             if ($noCost) {
                 $warnings[] = '未设置红线价（供货价）：SKU ' . implode('、', $noCost);

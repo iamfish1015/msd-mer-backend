@@ -304,13 +304,51 @@ class LicenseConsistencyService
         }
         $addC('license_period', '营业期限/有效期', '', $ocr['period'] !== '' ? $ocr['period'] : ($ocrOk ? '未识别' : ''), $periodMatch, $periodSeverity, $periodDetail);
 
-        // 2.9 开户名称 ↔ 执照名称（填了就必须一致；不一致=硬失败）
+        // 2.9 开户名称 ↔ 户名主体（2026-12-22 Linf 口径）：
+        //   企业：对公账户开户名 = 执照全称（严格一致，不一致=硬失败）；
+        //   个体户：开户名 = **经营者姓名**，本来就与字号（执照名称）不同 → 只做核对提示，绝不硬失败。
+        //   判主体用 subject_type（权威枚举 SUBJECT_TYPE_INDIVIDUAL），mer_type 含「个体/个人」作兜底。
+        $isIndividual = self::isIndividualSubject($detail, $profile);
+        $legalPerson = trim((string)($detail['legal_person'] ?? ($profile['legal_person'] ?? '')));
         $bankTarget = $ocrOk && $ocrName !== '' ? $ocrName : $companyName;
         $bankMatch = null;
         $bankDetail = '';
         $bankCmp = null;
+        $bankSeverity = null;
+        $bankLabel = $isIndividual ? '开户名称↔经营者/执照' : '开户名称↔公司名称';
         if ($bankName === '') {
-            $bankDetail = '未填写开户名称（选填；如填写须与执照名称一致）';
+            $bankDetail = $isIndividual
+                ? '未填写开户名称（选填；个体户开户名一般为经营者姓名，可与字号不同）'
+                : '未填写开户名称（选填；如填写须与执照名称一致）';
+        } elseif ($isIndividual) {
+            // 个体户：开户名匹配到「经营者姓名」或「执照/字号名称」任意一个即算通过；
+            //   都对不上也不判失败 —— 只标「需人工核对经营者身份」（可能用了经营者曾用名/缩写）。
+            $cands = [];
+            if ($legalPerson !== '') $cands[] = ['name' => $legalPerson, 'why' => '经营者姓名'];
+            if ($contactName !== '')  $cands[] = ['name' => $contactName,  'why' => '联系人姓名'];
+            if ($bankTarget !== '')   $cands[] = ['name' => $bankTarget,   'why' => '执照/字号名称'];
+            $hit = null;
+            foreach ($cands as $c) {
+                $cmp = self::compareNames($bankName, $c['name']);
+                if ($cmp['match'] === true && $hit === null) {
+                    $hit = $c;
+                    $bankCmp = $cmp;
+                }
+            }
+            if ($hit !== null) {
+                $bankMatch = true;
+                $bankDetail = '个体户开户名称与「' . $hit['name'] . '」（' . $hit['why'] . '）一致';
+            } else {
+                $bankMatch = null;
+                $bankSeverity = 'medium';
+                $lack = [];
+                if ($legalPerson === '') $lack[] = '未填经营者姓名（可补填后自动核对）';
+                $bankDetail = '个体户开户名称「' . $bankName . '」未匹配到'
+                    . ($legalPerson !== '' ? '经营者姓名「' . $legalPerson . '」' : '经营者姓名')
+                    . ($bankTarget !== '' ? '或执照名称「' . $bankTarget . '」' : '')
+                    . '；个体户允许开户名=经营者姓名（可与字号不同），请人工核对经营者身份证'
+                    . ($lack ? '；' . implode('；', $lack) : '');
+            }
         } elseif ($bankTarget === '') {
             $bankDetail = '缺少执照名称，无法核对开户名称';
         } else {
@@ -330,8 +368,8 @@ class LicenseConsistencyService
                 $bankDetail = '开户名称与公司名称一致（归一化后严格相等）';
             }
         }
-        $addC('bank_name', '开户名称↔公司名称', $bankName, $bankTarget, $bankMatch,
-            $bankMatch === false ? 'high' : ($bankMatch === null ? 'low' : 'low'), $bankDetail, !empty($bankCmp['similar']));
+        $addC('bank_name', $bankLabel, $bankName, $bankTarget, $bankMatch,
+            $bankSeverity !== null ? $bankSeverity : ($bankMatch === false ? 'high' : 'low'), $bankDetail, !empty($bankCmp['similar']));
 
         // 2.10 图片复用（执照图与其它资质/图集 URL 重复=warn）
         $otherHashes = [];
@@ -672,6 +710,43 @@ class LicenseConsistencyService
         $na = mb_strtolower((string)$na);
         $nb = mb_strtolower((string)$nb);
         return $na !== '' && $nb !== '' && ($na === $nb || mb_strpos($na, $nb) !== false || mb_strpos($nb, $na) !== false);
+    }
+
+    /**
+     * 2026-12-22 Linf：「个体户」判定（收款户名规则的唯一开关）。
+     *
+     * 权威口径 = 主体类型枚举 subject_type（SUBJECT_TYPE_INDIVIDUAL，见 MerchantApplymentsRepository 常量）；
+     * mer_type 含「个体/个人/individual」作为兜底（早期表单没有 subject_type，只填了中文类型）。
+     *
+     * 之所以做成可变参：不同调用方拿到的数组形状不一样
+     * （申请详情是 detail['subject_info']['subject_type']，预审是 profile['mer_type']），
+     * 与其让每个调用方各自拼一份，不如这里统一扫。
+     */
+    public static function isIndividualSubject(array ...$bags): bool
+    {
+        foreach ($bags as $bag) {
+            if (!is_array($bag)) continue;
+            if (self::subjectTypeIsIndividual((string)($bag['subject_type'] ?? ''))) {
+                return true;
+            }
+            if (isset($bag['subject_info']) && is_array($bag['subject_info'])
+                && self::subjectTypeIsIndividual((string)($bag['subject_info']['subject_type'] ?? ''))) {
+                return true;
+            }
+            foreach (['mer_type', 'mer_type_normalized'] as $k) {
+                $v = trim((string)($bag[$k] ?? ''));
+                if ($v === '') continue;
+                if (mb_strpos($v, '个体') !== false || mb_strpos($v, '个人') !== false) return true;
+                if (stripos($v, 'individual') !== false) return true;
+            }
+        }
+        return false;
+    }
+
+    private static function subjectTypeIsIndividual(string $type): bool
+    {
+        $t = strtoupper(trim($type));
+        return $t !== '' && strpos($t, 'INDIVIDUAL') !== false;
     }
 
     public static function normalizeMerType(string $type): string

@@ -37,4 +37,17 @@ class KefuAutoReplyJob implements JobInterface
         } catch (\Throwable $e) {
         }
     }
+
+    /**
+     * 2026-12-22 补：JobInterface 要求实现 failed()，缺它会导致类未实现抽象方法
+     *   （16:01/16:02 生产报错「KefuAutoReplyJob contains 1 abstract method」）。
+     * 队列任务最终失败时回调：只记录，不重试（重试可能重复回复买家）。
+     */
+    public function failed($data)
+    {
+        try {
+            Log::error('[kefu.autoreply.job.failed] ' . json_encode($data, JSON_UNESCAPED_UNICODE));
+        } catch (\Throwable $ignore) {
+        }
+    }
 }

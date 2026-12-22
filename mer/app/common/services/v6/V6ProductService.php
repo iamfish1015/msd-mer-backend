@@ -193,6 +193,13 @@ class V6ProductService
                 $q->where('e.update_time', '>=', $cut);
             }
         }
+        // ---- 2026-12-22 B1：显式更新时间区间（updated_from / updated_to），同样读 ext.update_time ----
+        if ($f['updated_from'] !== null) {
+            $q->where('e.update_time', '>=', $f['updated_from']);
+        }
+        if ($f['updated_to'] !== null) {
+            $q->where('e.update_time', '<=', $f['updated_to']);
+        }
         // ===== 2026-12-21 页签计数同口径：先把「非页签维度」的筛选条件克隆一份 =====
         //   否则分类/关键词/商户等筛选下去后，页签仍显示全站数 → 又变成「页签 86 / 点进去 5」。
         //   页签维度 = status / audit_status / is_show / on_sale（下面才叠加，不进 clone）。
@@ -331,6 +338,8 @@ class V6ProductService
             'max_price' => null,
             'stock_state' => '',
             'updated_within' => null,
+            'updated_from' => null,
+            'updated_to' => null,
             'error' => null,
         ];
 
@@ -391,7 +400,44 @@ class V6ProductService
                 return $out;
             }
         }
+
+        // 2026-12-22 B1：更新时间区间 updated_from / updated_to（与 updated_within 并存，区间优先）
+        [$uf, $ut, $uerr] = $this->normalizeUpdatedRange($params);
+        if ($uerr !== null) {
+            $out['error'] = $uerr;
+            return $out;
+        }
+        $out['updated_from'] = $uf;
+        $out['updated_to'] = $ut;
+
         return $out;
+    }
+
+    /**
+     * 2026-12-22 B1：商品库「更新时间」区间（updated_from / updated_to）。
+     * 与 updated_within（d1/d7/d30/old）并存：显式区间优先，两者都传时以区间为准。
+     * 值已在控制器用 ListFilter 归一成 Y-m-d H:i:s；这里再走一遍 parseDateParam 兜底（直接调 service 的演练路径）。
+     * @return array{0:?string,1:?string,2:?array}
+     */
+    private function normalizeUpdatedRange(array $params): array
+    {
+        [$from, $errFrom] = self::parseDateParam($params['updated_from'] ?? '', false);
+        if ($errFrom !== null) {
+            return [null, null, $errFrom];
+        }
+        [$to, $errTo] = self::parseDateParam($params['updated_to'] ?? '', true);
+        if ($errTo !== null) {
+            return [null, null, $errTo];
+        }
+        if ($from !== null && $to !== null && $from > $to) {
+            return [null, null, [
+                'http' => 400,
+                'code' => 'PARAM_INVALID',
+                'message' => 'updated_from 不能晚于 updated_to',
+                'data' => ['field' => 'updated_from'],
+            ]];
+        }
+        return [$from, $to, null];
     }
 
     // ==================================================================
@@ -1020,6 +1066,9 @@ class V6ProductService
             'mer_name' => $merNames[(int)$r['mer_id']] ?? null,
             'cate_id' => (int)$r['cate_id'],
             'cate_name' => $cates[(int)$r['cate_id']] ?? null,
+            // 2026-12-22：前端「所属分类」两行显示用（大类=pX / 子类=cate_name）
+            'cate_main' => $cates['p' . (int)$r['cate_id']] ?? null,
+            'cate_sub' => $cates[(int)$r['cate_id']] ?? null,
             // 2026-12-21 只增字段：采购分类码（审核台按 cate_code 筛，商品库列展示/回显同源）
             'cate_code' => (string)($r['cate_code'] ?? '') !== '' ? (string)$r['cate_code'] : null,
             'unit_name' => (string)($r['unit_name'] ?? '') !== '' ? (string)$r['unit_name'] : null,
@@ -1096,7 +1145,10 @@ class V6ProductService
         $q = Db::name('store_product')->alias('p')
             ->join('meishida_product_ext e', 'e.product_id = p.product_id')
             ->where('p.is_del', 0);
-        if ($status >= 0) {
+        if (!empty($f['status_list'])) {
+            // 2026-12-22 B1：状态多选（status[]=1,3）→ IN；单值走下面的等值分支
+            $q->whereIn('e.audit_status', array_map('intval', $f['status_list']));
+        } elseif ($status >= 0) {
             $q->where('e.audit_status', $status);
         }
         $this->applyAuditCommonFilters($q, $params, $f);
@@ -1177,6 +1229,7 @@ class V6ProductService
     {
         $out = [
             'status' => 1,
+            'status_list' => [],
             'mer_name' => trim((string)($params['mer_name'] ?? '')),
             'cate_codes' => [],
             'cate_ids' => [],
@@ -1200,6 +1253,36 @@ class V6ProductService
                 return $out;
             }
             $out['status'] = (int)self::AUDIT_QUEUE_STATUS_ALIAS[$s];
+        }
+
+        // ---- 2026-12-22 B1：状态多选 status[]=1,3（审核台状态天然多选：0 草稿/1 待审/2 驳回/3 通过）----
+        //   多选优先于单值：status 置 -1 表示「不走单值等值过滤」，改由 auditBaseQuery 做 whereIn。
+        //   非法项整条 400（不静默丢一项，否则「选了 3 个只筛到 2 个」查不出来）。
+        $statusListRaw = $params['status_list'] ?? [];
+        if (is_array($statusListRaw) && $statusListRaw) {
+            $list = [];
+            foreach ($statusListRaw as $one) {
+                $s = strtolower(trim((string)$one));
+                if (!array_key_exists($s, self::AUDIT_QUEUE_STATUS_ALIAS)) {
+                    $out['error'] = [
+                        'http' => 400,
+                        'code' => 'PARAM_INVALID',
+                        'message' => 'status[] 仅支持 0/1/2/3 或 all（0=草稿 1=待审 2=已驳回 3=已通过）',
+                        'data' => ['field' => 'status[]', 'accepted' => array_keys(self::AUDIT_QUEUE_STATUS_ALIAS)],
+                    ];
+                    return $out;
+                }
+                $list[] = (int)self::AUDIT_QUEUE_STATUS_ALIAS[$s];
+            }
+            $list = array_values(array_unique($list));
+            if (in_array(-1, $list, true)) {
+                // all（别名→-1）= 不加状态条件
+                $out['status'] = -1;
+                $out['status_list'] = [];
+            } else {
+                $out['status'] = -1;
+                $out['status_list'] = $list;
+            }
         }
 
         // ---- 分类（2026-12-21：多值 + 含子类，统一收敛到 V6CategoryFilter）----
@@ -1715,15 +1798,30 @@ class V6ProductService
         $cateIds = array_values(array_filter(array_unique(array_map('intval', $cateIds))));
         if (!$cateIds) return [];
         try {
-            $rows = Db::name('store_category')->whereIn('store_category_id', $cateIds)->field('store_category_id,cate_name')->select()->toArray();
+            $rows = Db::name('store_category')->whereIn('store_category_id', $cateIds)->field('store_category_id,cate_name,pid')->select()->toArray();
         } catch (\Throwable $e) {
             return [];
         }
         $map = [];
+        $pids = [];
         foreach ($rows as $r) {
-            $map[(int)$r['store_category_id']] = (string)$r['cate_name'];
+            $map[(int)$r['store_category_id']] = ['name' => (string)$r['cate_name'], 'pid' => (int)($r['pid'] ?? 0)];
+            if ((int)($r['pid'] ?? 0) > 0) $pids[] = (int)$r['pid'];
         }
-        return $map;
+        // 2026-12-22 补父类名（前端「所属分类」要两行：大类 + 子类）
+        $parentNames = [];
+        if ($pids) {
+            try {
+                $prows = Db::name('store_category')->whereIn('store_category_id', array_values(array_unique($pids)))->field('store_category_id,cate_name')->select()->toArray();
+                foreach ($prows as $pr) $parentNames[(int)$pr['store_category_id']] = (string)$pr['cate_name'];
+            } catch (\Throwable $e) {}
+        }
+        $out = [];
+        foreach ($map as $id => $info) {
+            $out[$id] = $info['name'];
+            $out['p' . $id] = $parentNames[$info['pid']] ?? '';
+        }
+        return $out;
     }
 
     private function waitText(int $seconds): string

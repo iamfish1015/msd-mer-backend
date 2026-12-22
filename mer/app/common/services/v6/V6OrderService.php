@@ -53,6 +53,18 @@ class V6OrderService
         $this->applyFilters($q, $params);
 
         $total = (clone $q)->count();
+
+        // 2026-12-22 B1：全量合计（筛选后全量，不是当前页）。必须在 page/order 之前算（clone 会带上分页）。
+        $summary = null;
+        if ((int)($params['with_sum'] ?? 1) !== 0) {
+            try {
+                $summary = $this->buildSummary($q);
+            } catch (\Throwable $e) {
+                $summary = null;
+                $degraded[] = 'order.summary';
+            }
+        }
+
         [$sort, $dir] = $params['sort'];
         $rows = $q->field($this->fields())->order('o.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
 
@@ -62,12 +74,46 @@ class V6OrderService
 
         $list = $this->formatRows($rows, $merNames, $degraded);
 
+        $extra = [
+            'caliber' => $this->caliber($includeTest),
+            'include_test' => $includeTest ? 1 : 0,
+        ];
+        if ($summary !== null) {
+            $extra['summary'] = $summary;
+        }
+
         return [
-            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, [
-                'caliber' => $this->caliber($includeTest),
-                'include_test' => $includeTest ? 1 : 0,
-            ]),
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, $extra),
             'degraded' => array_values(array_unique($degraded)),
+        ];
+    }
+
+    /**
+     * 全量合计（与列表同一组 where，不带 limit）。
+     * 口径：金额两位小数字符串；件数/单数整数。
+     * 不做 0 兜底之外的花活——COALESCE 只把「没有任何行」变成 0（这是真实统计值，不是缺数据）。
+     */
+    private function buildSummary($q): array
+    {
+        $rows = (clone $q)->field(
+            'COUNT(*) AS order_count,'
+            . ' COALESCE(SUM(o.total_num), 0) AS total_num,'
+            . ' COALESCE(SUM(o.total_price), 0) AS total_price,'
+            . ' COALESCE(SUM(o.pay_price), 0) AS pay_price,'
+            . ' COALESCE(SUM(o.pay_postage), 0) AS pay_postage'
+        )->select()->toArray();
+        $row = (is_array($rows) && isset($rows[0])) ? $rows[0] : null;
+        if (!is_array($row)) {
+            throw new \RuntimeException('order summary failed');
+        }
+        return [
+            'order_count' => (int)($row['order_count'] ?? 0),
+            'total_num' => (int)($row['total_num'] ?? 0),
+            'total_price' => V6Support::moneyOrNull($row['total_price'] ?? null),
+            'pay_price' => V6Support::moneyOrNull($row['pay_price'] ?? null),
+            'pay_postage' => V6Support::moneyOrNull($row['pay_postage'] ?? null),
+            'scope' => 'full',
+            'note' => '筛选后全量合计（不受分页影响）',
         ];
     }
 
@@ -84,16 +130,33 @@ class V6OrderService
         $this->applyFilters($q, $params, true);
 
         $total = (clone $q)->count();
+
+        // 2026-12-22 B1：商户端同样给全量合计（同一组 where，不带分页）
+        $summary = null;
+        if ((int)($params['with_sum'] ?? 1) !== 0) {
+            try {
+                $summary = $this->buildSummary($q);
+            } catch (\Throwable $e) {
+                $summary = null;
+                $degraded[] = 'order.summary';
+            }
+        }
+
         [$sort, $dir] = $params['sort'];
         $rows = $q->field($this->fields())->order('o.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
 
         $list = $this->formatRows($rows, [], $degraded);
 
+        $extra = [
+            'caliber' => $this->caliber(false),
+            'mer_id' => $merId,
+        ];
+        if ($summary !== null) {
+            $extra['summary'] = $summary;
+        }
+
         return [
-            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, [
-                'caliber' => $this->caliber(false),
-                'mer_id' => $merId,
-            ]),
+            'data' => V6Support::pageEnvelope($list, (int)$total, $page, $pageSize, $extra),
             'degraded' => array_values(array_unique($degraded)),
         ];
     }
@@ -120,20 +183,79 @@ class V6OrderService
 
     private function applyFilters($q, array $params, bool $merchant = false): void
     {
-        $status = $params['status'] ?? '';
-        if ($status !== '' && $status !== null) {
-            if ((string)$status === '-2') {
-                // -2 = 待付款（paid=0 未退款）
-                $q->where('o.paid', 0)->where('o.status', '<>', -1);
-            } elseif ((string)$status === '0') {
-                // 0 = 待发货 = 已付款且未发货（口径补丁 2026-12-19 · G-DATA 契约 5）
-                // CRMEB 的 eb_store_order.status 在「从未付款」时也是 0（下单即 status=0，付款不写 status），
-                // 只按 status=0 筛会把「待付款」混进「待发货」：生产实证订单 553（paid=0，¥660）被算成待发货。
-                $q->where('o.status', 0)->where('o.paid', 1);
-            } else {
-                $q->where('o.status', (int)$status);
+        // 2026-12-22 B1：多选 status[]（/v6/api/order/list）。与单值 status 互斥，多选优先。
+        //   -2 / 0 两个特殊口径必须逐项保留（见下面单值分支的注释），否则「待发货」会把未付款单混进来。
+        $statusList = $params['status_list'] ?? [];
+        if (is_array($statusList) && $statusList) {
+            $plain = [];
+            $hasUnpaid = false;
+            $hasShipPending = false;
+            foreach ($statusList as $s) {
+                $s = (int)$s;
+                if ($s === -2) {
+                    $hasUnpaid = true;
+                } elseif ($s === 0) {
+                    $hasShipPending = true;
+                } else {
+                    $plain[] = $s;
+                }
+            }
+            $q->where(function ($sub) use ($hasUnpaid, $hasShipPending, $plain) {
+                $first = true;
+                if ($hasUnpaid) {
+                    $sub->whereOr(function ($x) {
+                        $x->where('o.paid', 0)->where('o.status', '<>', -1);
+                    });
+                    $first = false;
+                }
+                if ($hasShipPending) {
+                    $sub->whereOr(function ($x) {
+                        $x->where('o.status', 0)->where('o.paid', 1);
+                    });
+                    $first = false;
+                }
+                if ($plain) {
+                    $sub->whereOr(function ($x) use ($plain) {
+                        $x->whereIn('o.status', $plain);
+                    });
+                    $first = false;
+                }
+                if ($first) {
+                    // 全是非法组合时给个恒假条件，避免退化成「不筛 = 全部」
+                    $sub->whereRaw('1 = 0');
+                }
+            });
+        } else {
+            $status = $params['status'] ?? '';
+            if ($status !== '' && $status !== null) {
+                if ((string)$status === '-2') {
+                    // -2 = 待付款（paid=0 未退款）
+                    $q->where('o.paid', 0)->where('o.status', '<>', -1);
+                } elseif ((string)$status === '0') {
+                    // 0 = 待发货 = 已付款且未发货（口径补丁 2026-12-19 · G-DATA 契约 5）
+                    // CRMEB 的 eb_store_order.status 在「从未付款」时也是 0（下单即 status=0，付款不写 status），
+                    // 只按 status=0 筛会把「待付款」混进「待发货」：生产实证订单 553（paid=0，¥660）被算成待发货。
+                    $q->where('o.status', 0)->where('o.paid', 1);
+                } else {
+                    $q->where('o.status', (int)$status);
+                }
             }
         }
+
+        // 2026-12-22 B1：支付方式多选 pay_type[]=1,2
+        $payTypeList = $params['pay_type_list'] ?? [];
+        if (is_array($payTypeList) && $payTypeList) {
+            $q->whereIn('o.pay_type', array_map('intval', $payTypeList));
+        }
+
+        // 2026-12-22 B1：实付金额区间 pay_amount_min / pay_amount_max（口径 = pay_price，含运费）
+        if (isset($params['pay_amount_min']) && $params['pay_amount_min'] !== null) {
+            $q->where('o.pay_price', '>=', (float)$params['pay_amount_min']);
+        }
+        if (isset($params['pay_amount_max']) && $params['pay_amount_max'] !== null) {
+            $q->where('o.pay_price', '<=', (float)$params['pay_amount_max']);
+        }
+
         if (isset($params['paid']) && $params['paid'] !== '' && $params['paid'] !== null) {
             $q->where('o.paid', (int)$params['paid']);
         }

@@ -379,13 +379,26 @@ class AiAssistFactsBuilder
         $bankC = $lcByKey['bank_name'] ?? null;
         $bankMatch = is_array($bankC) ? ($bankC['match'] ?? null) : null;
         $bankFilled = trim((string)($profile['finance']['bank_name'] ?? '')) !== '';
-        if ($bankMatch === false) {
+        // 2026-12-22 Linf：个体户的收款账户开户名 = 经营者姓名，本来就与字号（执照名称）不同 ——
+        //   个体户不一致只作「需人工核对」，不判 fail；企业才要求严格一致。
+        // 2026-12-22 B1 修：原来只看 $profile['mer_type'] 里有没有「个体/个人」两个字，
+        //   但主体的权威判定是 subject_type 枚举（SUBJECT_TYPE_INDIVIDUAL）—— 提交流程走微信进件的单子
+        //   mer_type 是「品牌方/工厂/批发商」这类经营角色，根本不含「个体」→ 个体户被误判成企业 → 判 fail。
+        //   现统一走 LicenseConsistencyService::isIndividualSubject()（subject_type 权威 + mer_type 兜底）。
+        $isIndividual = LicenseConsistencyService::isIndividualSubject($detail, $profile);
+        if ($bankMatch === false && $isIndividual) {
+            $add('bank_name', 'A 主体与店铺', '开户名称↔执照名称', 'warn', '个体户允许不同（需人工核对）', false, 'medium',
+                (string)($bankC['detail'] ?? '个体户收款账户开户名通常为经营者姓名，可与字号不同；请人工核对经营者身份'),
+                [$ev('field', 'field:profile.finance.bank_name', '字段·开户名称'), $ev('manual', 'manual:license_ocr', '人工·执照/经营者核对')]);
+        } elseif ($bankMatch === false) {
             $add('bank_name', 'A 主体与店铺', '开户名称↔执照名称', 'fail', '不一致', false, 'high',
                 (string)($bankC['detail'] ?? '开户名称与执照名称不一致，请统一后重新提交'),
                 [$ev('field', 'field:profile.finance.bank_name', '字段·开户名称'), $ev('ocr', 'ocr:license.name', 'OCR·执照名称')]);
         } elseif (!$bankFilled) {
             $add('bank_name', 'A 主体与店铺', '开户名称↔执照名称', 'na', '未填写（选填）', false, 'low',
-                (string)($bankC['detail'] ?? '未填写开户名称（选填；如填写须与执照名称一致）'),
+                (string)($bankC['detail'] ?? ($isIndividual
+                    ? '未填写开户名称（选填；个体户开户名一般为经营者姓名，可与字号不同）'
+                    : '未填写开户名称（选填；如填写须与执照名称一致）')),
                 [$ev('field', 'field:profile.finance.bank_name', '字段·开户名称')]);
         } elseif ($bankMatch === true) {
             $add('bank_name', 'A 主体与店铺', '开户名称↔执照名称', 'ok', '一致', false, 'high',

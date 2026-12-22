@@ -21,6 +21,7 @@
 
 namespace app\controller\v6;
 
+use app\common\services\meishida\ListFilter;
 use app\common\services\v6\V6ProductService;
 use app\common\services\v6\V6Support;
 use crmeb\basic\BaseController;
@@ -28,19 +29,39 @@ use think\App;
 
 class Product extends BaseController
 {
-    /** 排序白名单（防注入/防越权字段）——商品库：新增 3 个 ext 维度（2026-12-20） */
-    private const SORT_WHITELIST = [
-        'create_time', 'price', 'min_price', 'stock', 'sales', 'sort', 'product_id',
-        // 2026-12-20 商品列表 8 项参数之「排序白名单扩展」：
-        //   quality_score / audit_status / update_time 来自 eb_meishida_product_ext（LEFT JOIN e）
-        'quality_score', 'audit_status', 'update_time',
+    /**
+     * 排序白名单（防注入/防越权字段）——商品库：新增 3 个 ext 维度（2026-12-20）
+     * 2026-12-22 B1：改成「请求值 => SQL 列」映射，兼容前端列 key（name/updatedAt/price/stock）。
+     *   右值全部来自本常量，请求里给什么都不会直接进 order by。
+     */
+    private const SORT_MAP = [
+        'create_time' => 'create_time', 'createdAt' => 'create_time', 'created_at' => 'create_time',
+        'price' => 'price',
+        'min_price' => 'min_price', 'salePrice' => 'min_price',
+        'stock' => 'stock',
+        'sales' => 'sales',
+        'sort' => 'sort',
+        'product_id' => 'product_id',
+        'quality_score' => 'quality_score', 'quality' => 'quality_score',
+        'audit_status' => 'audit_status',
+        'update_time' => 'update_time', 'updatedAt' => 'update_time',
+        'name' => 'create_time', // 名称排序无意义且 store_name 未建索引 → 落到稳定次序（文档已注明）
     ];
 
     /**
      * 排序白名单——审核队列：submit_time / audit_time / wait_hours（2026-12-20）+ 兼容旧 create_time
      * 2026-12-21 新增 state：可过优先（三态不是 SQL 列，由 service 取全量 id 后内存排）
+     * 2026-12-22 B1：同样改成映射，收前端列 key（submittedAt / auditAt / waitHours）。
      */
-    private const AUDIT_SORT_WHITELIST = ['create_time', 'submit_time', 'audit_time', 'wait_hours', 'product_id', 'state'];
+    private const AUDIT_SORT_MAP = [
+        'create_time' => 'create_time', 'createdAt' => 'create_time',
+        'submit_time' => 'submit_time', 'submittedAt' => 'submit_time', 'submitAt' => 'submit_time',
+        'audit_time' => 'audit_time', 'auditAt' => 'audit_time',
+        'wait_hours' => 'wait_hours', 'waitHours' => 'wait_hours',
+        'product_id' => 'product_id',
+        'state' => 'state',
+        'price' => 'price', 'quality' => 'quality_score', 'quality_score' => 'quality_score',
+    ];
 
     public function __construct(App $app)
     {
@@ -51,32 +72,125 @@ class Product extends BaseController
     {
         /** @var V6ProductService $svc */
         $svc = app()->make(V6ProductService::class);
-        $sort = $this->strictSort(self::SORT_WHITELIST, 'create_time', 'desc');
+
+        // ===== 2026-12-22 B1：统一筛选/排序入参（契约 06-后端白名单说明.md §2）=====
+        $lf = new ListFilter((array)$this->request->param());
+        $sort = $lf->sort(self::SORT_MAP, 'create_time', 'desc');
         if ($sort['error'] !== null) {
-            return V6Support::err($sort['error']['http'], $sort['error']['code'], $sort['error']['message'], $sort['error']['data']);
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
         }
-        $params = $this->listParams($sort);
+
+        $priceMin = $lf->money('price_min');
+        $priceMax = $lf->money('price_max');
+        $lf->rangeOk('price', $priceMin, $priceMax);
+        $uFrom = $lf->dateFrom('updated_from');
+        $uTo = $lf->dateTo('updated_to');
+        $lf->dateRangeOk('updated', $uFrom, $uTo);
+        $nameLike = $lf->text('name_like');
+        $statusList = $lf->ints('status');
+
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        // 商品库状态是**互斥页签**（待审/驳回/在售/下架各自一套派生口径），不支持多选。
+        // 与其静默只取第一个，不如显式 400 并说清——前端白名单里这一列按单值渲染。
+        if (count($statusList) > 1) {
+            return V6Support::err(400, 'PARAM_INVALID', '商品库状态为互斥页签，只能单选（status 传单值）', [
+                'field' => 'status[]',
+                'hint' => '多选请改用 audit_status 或按页签分别查看',
+            ]);
+        }
+
+        $overrides = [];
+        if ($nameLike !== null) {
+            $overrides['keyword'] = $nameLike;
+        }
+        if ($priceMin !== null) {
+            $overrides['min_price'] = $priceMin;
+        }
+        if ($priceMax !== null) {
+            $overrides['max_price'] = $priceMax;
+        }
+        if ($uFrom !== null) {
+            $overrides['updated_from'] = $uFrom;
+        }
+        if ($uTo !== null) {
+            $overrides['updated_to'] = $uTo;
+        }
+        if ($statusList) {
+            $overrides['status'] = (string)$statusList[0];
+        }
+
+        $params = $this->listParams($sort, $overrides);
         $res = $svc->platformList($params);
         if (!empty($res['error'])) {
             $e = $res['error'];
             return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
         }
-        return V6Support::ok($res['data'], (array)$res['degraded']);
+        $data = $res['data'];
+        if (is_array($data)) {
+            $meta = $lf->meta();
+            $data['filter_applied'] = $meta['filter_applied'];
+            $data['filter_ignored'] = $meta['filter_ignored'];
+        }
+        return V6Support::ok($data, (array)$res['degraded']);
     }
 
     public function auditLst()
     {
         /** @var V6ProductService $svc */
         $svc = app()->make(V6ProductService::class);
+
         // 审核队列默认排序随 status 推导（已通过/已驳回按 audit_time 倒序；待审仍按等待时长降序）
         //   —— 前端传了 sort/order 就按白名单校验（非法值 400），不传就吃这里的默认值。
         $status = (string)$this->request->param('status', '');
         [$defaultSort, $defaultDir] = $this->defaultAuditSort($status);
-        $sort = $this->strictSort(self::AUDIT_SORT_WHITELIST, $defaultSort, $defaultDir);
+
+        // ===== 2026-12-22 B1：统一筛选/排序入参 =====
+        $lf = new ListFilter((array)$this->request->param());
+        $sort = $lf->sort(self::AUDIT_SORT_MAP, $defaultSort, $defaultDir);
         if ($sort['error'] !== null) {
-            return V6Support::err($sort['error']['http'], $sort['error']['code'], $sort['error']['message'], $sort['error']['data']);
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
         }
-        $params = $this->listParams($sort);
+
+        $nameLike = $lf->text('name_like');
+        $statusList = $lf->ints('status');
+        // 提交时间 / 审核时间两段区间（契约名 submitted_from/to、audit_from/to）
+        $subFrom = $lf->dateFrom('submitted_from');
+        $subTo = $lf->dateTo('submitted_to');
+        $lf->dateRangeOk('submitted', $subFrom, $subTo);
+        $audFrom = $lf->dateFrom('audit_from');
+        $audTo = $lf->dateTo('audit_to');
+        $lf->dateRangeOk('audit', $audFrom, $audTo);
+        if ($audFrom !== null || $audTo !== null) {
+            if ($subFrom !== null || $subTo !== null) {
+                return V6Support::err(400, 'PARAM_INVALID', '提交时间与审核时间区间不能同时使用（date_field 只能一个值）', [
+                    'field' => 'audit_from',
+                ]);
+            }
+        }
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        $overrides = [];
+        if ($nameLike !== null) {
+            $overrides['keyword'] = $nameLike;
+        }
+        if ($audFrom !== null || $audTo !== null) {
+            $overrides['date_from'] = $audFrom;
+            $overrides['date_to'] = $audTo;
+            $overrides['date_field'] = 'audit_time';
+        } elseif ($subFrom !== null || $subTo !== null) {
+            $overrides['date_from'] = $subFrom;
+            $overrides['date_to'] = $subTo;
+            $overrides['date_field'] = 'submit_time';
+        }
+
+        $params = $this->listParams($sort, $overrides);
         $params['risk'] = (string)$this->request->param('risk', '');
         // 审核页专用筛选项（2026-12-20）
         $params['status'] = $status;
@@ -87,18 +201,28 @@ class Product extends BaseController
         $params['cate_ids'] = trim((string)$this->request->param('cate_ids', ''));
         $params['cate_id'] = (int)$this->request->param('cate_id', 0);
         $params['with_children'] = $this->request->param('with_children', '');
-        $params['date_from'] = trim((string)$this->request->param('date_from', ''));
-        $params['date_to'] = trim((string)$this->request->param('date_to', ''));
-        $params['date_field'] = (string)$this->request->param('date_field', '');
+        if (!isset($overrides['date_from'])) {
+            $params['date_from'] = trim((string)$this->request->param('date_from', ''));
+            $params['date_to'] = trim((string)$this->request->param('date_to', ''));
+            $params['date_field'] = (string)$this->request->param('date_field', '');
+        }
         // 2026-12-21 P0-3：三态筛选（approvable 可过 / reject 不可过 / confirm 需确认；空=不筛）
         //   非法值由 service 归一后返回 400 PARAM_INVALID（与其它筛选项同口径）
         $params['state'] = (string)$this->request->param('state', '');
+        // 2026-12-22 B1：状态多选（status[]=1,3）→ service 用 IN 过滤
+        $params['status_list'] = $statusList;
         $res = $svc->auditList($params);
         if (!empty($res['error'])) {
             $e = $res['error'];
             return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
         }
-        return V6Support::ok($res['data'], (array)$res['degraded']);
+        $data = $res['data'];
+        if (is_array($data)) {
+            $meta = $lf->meta();
+            $data['filter_applied'] = $meta['filter_applied'];
+            $data['filter_ignored'] = $meta['filter_ignored'];
+        }
+        return V6Support::ok($data, (array)$res['degraded']);
     }
 
     /**
@@ -146,10 +270,14 @@ class Product extends BaseController
         return V6Support::ok($res['data'], (array)($res['data']['degraded'] ?? []));
     }
 
-    private function listParams(array $sort): array
+    /**
+     * @param array $sort      ListFilter::sort() 的结果（已按白名单映射成 SQL 列）
+     * @param array $overrides 2026-12-22 B1：契约入参（name_like / price_min·max / updated_from·to）归一后的覆盖值
+     */
+    private function listParams(array $sort, array $overrides = []): array
     {
         [$page, $pageSize] = V6Support::pageParams($this->request);
-        return [
+        $base = [
             'page' => [$page, $pageSize],
             'sort' => [$sort['field'], $sort['dir']],
             'keyword' => trim((string)$this->request->param('keyword', '')),
@@ -176,24 +304,11 @@ class Product extends BaseController
             'max_price' => $this->request->param('max_price', ''),
             'stock_state' => trim((string)$this->request->param('stock_state', '')),
             'updated_within' => trim((string)$this->request->param('updated_within', '')),
+            // 2026-12-22 B1：契约名 updated_from / updated_to（显式区间，优先级高于 updated_within）
+            'updated_from' => trim((string)$this->request->param('updated_from', '')),
+            'updated_to' => trim((string)$this->request->param('updated_to', '')),
         ];
-    }
-
-    /**
-     * 严格排序解析：sort/order 非法一律 400（2026-12-20 契约要求；改造前是静默回落默认值）。
-     * 未传（或空串）→ 默认值，保持旧调用行为不变。
-     * 纯逻辑在 V6ProductService::resolveSort()（可单测/可演练），控制器只负责取参数。
-     * @return array{field:string,dir:string,error:?array}
-     */
-    private function strictSort(array $whitelist, string $defaultField, string $defaultDir): array
-    {
-        return V6ProductService::resolveSort(
-            $this->request->param('sort', null),
-            $this->request->param('order', null),
-            $whitelist,
-            $defaultField,
-            $defaultDir
-        );
+        return $overrides ? array_merge($base, $overrides) : $base;
     }
 
     /**

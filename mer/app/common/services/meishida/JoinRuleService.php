@@ -167,7 +167,10 @@ class JoinRuleService
         if (!self::FINANCE_OFFLINE) {
         $finance = is_array($profile['finance'] ?? null) ? $profile['finance'] : [];
         $bankName = trim((string)($finance['bank_name'] ?? ''));
-        if ($bankName !== '' && $licenseName !== ''
+        // 2026-12-22 Linf：个体户的开户名 = 经营者姓名，本来就 ≠ 字号（执照名称）→ 不能按「须与执照一致」阻断。
+        //   企业仍严格一致。判主体走 LicenseConsistencyService::isIndividualSubject（subject_type 权威 + mer_type 兜底）。
+        $isIndividualSubject = LicenseConsistencyService::isIndividualSubject($data, $profile);
+        if (!$isIndividualSubject && $bankName !== '' && $licenseName !== ''
             && self::normalizeCompanyName($bankName) !== self::normalizeCompanyName($licenseName)) {
             $add($blocking, 'finance.bank_name', 'mismatch',
                 '对公户开户名称须与营业执照名称一致：执照为「' . mb_substr($licenseName, 0, 30)
