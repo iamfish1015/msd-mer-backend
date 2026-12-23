@@ -91,7 +91,7 @@ class MerchantApplyPullService
         }
         $merName = mb_substr(trim((string)($row['mer_name'] ?? '')), 0, 32);
         if ($merName === '') {
-            return ['ok' => false, 'reason' => '商户名称为空'];
+            return ['ok' => false, 'reason' => '品牌名称为空'];
         }
         $contactName = trim((string)($row['contact_name'] ?? ''));
         if ($contactName === '') {

@@ -120,7 +120,7 @@ class MerchantReconciliationRepository extends BaseRepository
         $bank_number = merchantConfig($id, 'bank_number');
         $bank_address = merchantConfig($id, 'bank_address');
         if (!$bank || !$bank_name || !$bank_number || !$bank_address)
-            throw  new ValidateException('商户未填写银行卡信息');
+            throw  new ValidateException('品牌未填写银行卡信息');
 
         $order_ids = $data['order_ids'];
         $refund_order_ids = $data['refund_order_ids'];

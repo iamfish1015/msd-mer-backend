@@ -330,7 +330,7 @@ class SettleBillRepository
                 'page' => $page,
                 'pageSize' => $pageSize,
                 'summary' => $summary,
-                'note' => '金额口径：本店作为分润主体（绑定方/成交方）应得；已出账=待平台确认，已确认才可申请提现',
+                'note' => '金额口径：本品牌作为分润主体（绑定方/成交方）应得；已出账=待平台确认，已确认才可申请提现',
             ],
             'degraded' => $degraded,
             'degraded_detail' => $detail,
@@ -662,7 +662,7 @@ class SettleBillRepository
     public function withdrawable(int $merId): array
     {
         if ($merId <= 0) {
-            return $this->fail(400, 'PARAM_INVALID', '缺少商户身份');
+            return $this->fail(400, 'PARAM_INVALID', '缺少品牌身份');
         }
         $degraded = [];
         $detail = [];

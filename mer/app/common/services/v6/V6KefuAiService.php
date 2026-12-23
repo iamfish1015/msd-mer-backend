@@ -401,7 +401,7 @@ class V6KefuAiService
         if ($merId > 0) {
             $perm = app()->make(V6PlatformPermService::class);
             if (!$perm->can($admin, 'kefu.merchant.monitor')) {
-                return V6RestSupport::deny('kefu.merchant.monitor', '查看商户会话需要权限码：kefu.merchant.monitor');
+                return V6RestSupport::deny('kefu.merchant.monitor', '查看品牌会话需要权限码：kefu.merchant.monitor');
             }
         }
         return [

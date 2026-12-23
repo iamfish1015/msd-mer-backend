@@ -31,8 +31,8 @@ class MerchantStaffCommissionController extends BaseController
         // scope-batch（2026-12-20）：scoped 解析，多店账号不再串店
         $staff = app()->make(MerchantProductRepository::class)
             ->scopedStaffRow((int)$this->request->uid(), (int)$this->request->param('mer_id', 0), false);
-        if ((int)($staff['mer_id'] ?? 0) <= 0) throw new ValidateException('您不是商户员工');
-        if ((int)($staff['role'] ?? 0) !== 1) throw new ValidateException('仅商户管理员可管理销售员提成');
+        if ((int)($staff['mer_id'] ?? 0) <= 0) throw new ValidateException('您不是品牌员工');
+        if ((int)($staff['role'] ?? 0) !== 1) throw new ValidateException('仅品牌管理员可管理销售员提成');
         return $staff;
     }
 

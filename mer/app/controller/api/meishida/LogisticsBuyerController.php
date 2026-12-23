@@ -167,7 +167,7 @@ class LogisticsBuyerController extends BaseController
                     } else {
                         $anyStaff = (int)Db::name('meishida_merchant_staff')->where('uid', $uid)->where('is_del', 0)->count();
                         if ($anyStaff > 0) {
-                            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能查看本商户订单', ['orderSn' => $orderSn]);
+                            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能查看本品牌订单', ['orderSn' => $orderSn]);
                         }
                         throw new LogisticsException(LogisticsErrorCode::SIGN_NOT_OWNER, '只能查看本人订单', ['orderSn' => $orderSn]);
                     }

@@ -60,7 +60,7 @@ class MeishidaRegionFeeRepository
         if (mb_strlen($regionName) > 64) throw new ValidateException('区域名称过长');
         $merId = (int)($data['mer_id'] ?? 0);
         if ($merId > 0 && !Db::name('merchant')->where('mer_id', $merId)->count()) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
         $feeType = trim((string)($data['fee_type'] ?? 'ratio'));
         if (!in_array($feeType, self::TYPES, true)) throw new ValidateException('计费方式无效');
@@ -85,7 +85,7 @@ class MeishidaRegionFeeRepository
         }
         $dup = Db::name(self::TABLE)->where('level', $level)->where('region_name', $regionName)
             ->where('mer_id', $merId)->find();
-        if ($dup && (int)$dup['fee_id'] !== $feeId) throw new ValidateException('该区域/商户已有规则');
+        if ($dup && (int)$dup['fee_id'] !== $feeId) throw new ValidateException('该区域/品牌已有规则');
 
         $now = date('Y-m-d H:i:s');
         $save = [

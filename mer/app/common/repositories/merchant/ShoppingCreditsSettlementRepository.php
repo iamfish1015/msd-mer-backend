@@ -76,7 +76,7 @@ class ShoppingCreditsSettlementRepository extends BaseRepository
                 throw new ValidateException('请先加入该店铺会员');
             }
             if (!(int)$member->financial_status) {
-                throw new ValidateException('购物金已冻结，请联系商家');
+                throw new ValidateException('购物金已冻结，请联系品牌');
             }
 
             $asset = $this->shoppingCreditsDao->search()

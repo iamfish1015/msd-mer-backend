@@ -178,7 +178,7 @@ class StoreCoupon extends BaseController
     {
         $merId = (int)$this->request->param('mer_id', 0);
         if ($merId <= 0) {
-            return app('json')->fail('缺少商户参数');
+            return app('json')->fail('缺少品牌参数');
         }
         $ids = $this->request->param('ids', []);
         if (is_string($ids)) {

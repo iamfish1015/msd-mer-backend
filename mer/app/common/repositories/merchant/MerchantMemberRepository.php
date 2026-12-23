@@ -70,7 +70,7 @@ class MerchantMemberRepository extends BaseRepository
     public function ensureMerchantConfig(int $merId): void
     {
         if ($merId <= 0) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
 
         app()->make(LockService::class)->exec(
@@ -1128,7 +1128,7 @@ class MerchantMemberRepository extends BaseRepository
             ->order('level DESC')
             ->find();
         if (!$levels) {
-            throw new ValidateException('请联系商户先设置店铺会员等级');
+            throw new ValidateException('请联系品牌先设置店铺会员等级');
         }
         return $levels->toArray();
     }

@@ -360,7 +360,7 @@ class V6MerchantFinanceService
         $data = V6FinanceSupport::pageEnvelope($list, $total, $page, $pageSize, [
             'summary' => $summary,
             'filters' => ['status' => $statusRaw],
-            'note' => '提现金额在申请时即从商户余额扣减（与线上 /mer 提现页同一语义）；驳回时由平台审核链路退回余额。',
+            'note' => '提现金额在申请时即从品牌余额扣减（与线上 /mer 提现页同一语义）；驳回时由平台审核链路退回余额。',
             'caliber' => V6FinanceSupport::merchantCaliber([
                 'withdraw_source' => 'eb_financial（status 0 待审核 / 1 已通过 / -1 已驳回）',
             ]),
@@ -386,7 +386,7 @@ class V6MerchantFinanceService
             return $this->paramError('mer_id', '会话缺少 mer_id，已拒绝申请');
         }
         if (V6FinanceSupport::isTestMerchant($merId)) {
-            return $this->fail(403, 'TEST_MERCHANT', '测试商户不允许发起提现', ['missing' => 'merchant.live']);
+            return $this->fail(403, 'TEST_MERCHANT', '测试品牌不允许发起提现', ['missing' => 'merchant.live']);
         }
 
         // ---- 1) 入参校验（先做零成本校验，再开事务） ----
@@ -453,7 +453,7 @@ class V6MerchantFinanceService
         }
         $account = V6FinanceSupport::merchantAccount($merId, $type);
         if ($account['type'] === null) {
-            return $this->paramError('financial_type', '商户未设置默认收款方式');
+            return $this->paramError('financial_type', '品牌未设置默认收款方式');
         }
         $type = (int)$account['type'];
         if (!$account['configured']) {
@@ -507,14 +507,14 @@ class V6MerchantFinanceService
                     ->lock(true)
                     ->find();
                 if (!$mer) {
-                    return $this->fail(404, 'MERCHANT_NOT_FOUND', '商户不存在');
+                    return $this->fail(404, 'MERCHANT_NOT_FOUND', '品牌不存在');
                 }
                 if ((int)$mer['is_del'] === 1 || (int)$mer['status'] !== 1) {
                     return $this->fail(403, 'MERCHANT_DISABLED', '店铺已停用，不能发起提现');
                 }
                 $balance = V6FinanceSupport::toCents($mer['mer_money']);
                 if ($balance === null) {
-                    return $this->fail(503, 'BALANCE_UNAVAILABLE', '商户余额暂不可读，申请已拒绝');
+                    return $this->fail(503, 'BALANCE_UNAVAILABLE', '品牌余额暂不可读，申请已拒绝');
                 }
                 $available = $balance - (int)$policy['min_line_cents'];
                 if ($available < 0) {
@@ -588,7 +588,7 @@ class V6MerchantFinanceService
                 // 审计（失败不阻断，但会在出参 degraded 声明）
                 $auditOk = V6FinanceSupport::audit([
                     'mer_id' => $merId,
-                    'title' => '商户提现申请 ' . V6FinanceSupport::centsToYuan($cents) . ' 元',
+                    'title' => '品牌提现申请 ' . V6FinanceSupport::centsToYuan($cents) . ' 元',
                     'relevance_id' => (int)$financialId,
                     'relevance_title' => (string)$sn,
                     'relevance_type' => 'financial',
@@ -902,7 +902,7 @@ class V6MerchantFinanceService
             'diff_total' => $diffTotal,
             'total_available' => $totalAvailable,
             'filters' => ['diff_type' => $diffType],
-            'note' => '对账口径：账面=分润快照商户毛利；流水=提现单与实际支付。差异四类：漏结 / 金额不一致 / 退款未冲正 / 支付对账差异。',
+            'note' => '对账口径：账面=分润快照品牌毛利；流水=提现单与实际支付。差异四类：漏结 / 金额不一致 / 退款未冲正 / 支付对账差异。',
             'caliber' => V6FinanceSupport::merchantCaliber([
                 'reconcile_sources' => 'order_profit + store_order + financial + pay_recon_diff',
             ]),

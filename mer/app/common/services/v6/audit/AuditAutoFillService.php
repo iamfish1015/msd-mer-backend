@@ -109,7 +109,7 @@ class AuditAutoFillService
             return AuditSupport::fail(403, 'FIELD_NOT_FILLABLE', '价格、供货价、SC 许可证、证照图片属于禁填字段，平台不得代填', [
                 'forbidden_codes' => $forbiddenCodes,
                 'forbidden_fields' => ['price', 'cost', 'license_no', 'packaging_image'],
-                'hint' => '这类字段只能由商户填写或平台驳回让商户补，不允许平台代填',
+                'hint' => '这类字段只能由品牌填写或平台驳回让品牌补，不允许平台代填',
             ]);
         }
         if (count($codes) > self::MAX_FIELDS) {

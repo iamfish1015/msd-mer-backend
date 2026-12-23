@@ -13,7 +13,7 @@
 // |     │    ├─ price > 0
 // |     │    ├─ primaryImageIssue()：主图非空且为单张图片地址
 // |     │    ├─ visibleSkuUniques() 非空
-// |     │    ├─ 非议价商品：每个可见 unique 都有 min_qty=1 启用档位价（customer_type=restaurant）
+// |     │    ├─ 2026-12-23 取消多档位价：不再校验「每个可见 unique 都有 1 件档」
 // |     │    └─ assertCosts()：每个可见 SKU 成本 > 0（无 SKU 回退商品级 cost）
 // |     └─ negativeProfitIssues()：负毛利 → 不在本服务判「不可过」，判「需确认」
 // |
@@ -26,7 +26,7 @@
 // |   1) 本服务**只读**：不写库、不放行、不替代审核。
 // |   2) blocker.message 与闸门抛出的 ValidateException 文案**逐字一致**，前端可直接展示。
 // |   3) 成本判断必须带「待审的新供货价」覆盖（costOverride，2026-12-20 P0），否则会漏判负毛利/误判缺成本。
-// |   4) 批量：50 件 ≤ 6 次查询（商品/扩展(含待审载荷)/SKU/档位价 各 1 次；统一 whereIn）。
+// |   4) 批量：50 件 ≤ 5 次查询（商品/扩展(含待审载荷)/SKU 各 1 次；统一 whereIn）。
 // +----------------------------------------------------------------------
 
 namespace app\common\services\v6;
@@ -151,9 +151,8 @@ class V6ProductPrecheckService
             $extLoaded = self::loadExt($ids);
         }
         $ext = $extLoaded['map'];
-        // 3) 可见 SKU（1 次）  4) 启用档位价（1 次）
+        // 3) 可见 SKU（1 次）；2026-12-23 取消多档位价后不再读档位表
         $skus = self::loadSkuRows($ids);
-        $tiers = self::loadTierRows($ids);
 
         $out = [];
         foreach ($ids as $pid) {
@@ -164,7 +163,6 @@ class V6ProductPrecheckService
                 $product,
                 $extRow,
                 $skus[$pid] ?? [],
-                $tiers[$pid] ?? [],
                 $extLoaded['has_pending_payload']
             );
         }
@@ -258,7 +256,6 @@ class V6ProductPrecheckService
      * @param array|null $product     商品行（null=商品不存在/已删除）
      * @param array|null $ext         扩展行（null=无扩展行 → 非待审）
      * @param array      $skuRows     eb_store_product_attr_value（is_show=1）
-     * @param array      $tierRows    eb_product_tier_price（status=1, customer_type=restaurant）
      * @param bool       $pendingCols 扩展表是否带 pending_payload 列
      */
     private static function evaluate(
@@ -266,7 +263,6 @@ class V6ProductPrecheckService
         ?array $product,
         ?array $ext,
         array $skuRows,
-        array $tierRows,
         bool $pendingCols
     ): array {
         // ---- 商品不存在 / 已删除：decideOne 会先抛 NOT_FOUND（404），不可过 ----
@@ -341,7 +337,7 @@ class V6ProductPrecheckService
             $blockers[] = self::blocker(
                 'sku',
                 '无可见规格',
-                '商品未配置可售规格，不能通过审核；请驳回并让商户在小程序补全后重新提交',
+                '商品未配置可售规格，不能通过审核；请驳回并让品牌方在小程序补全后重新提交',
                 '当前没有可售规格明细',
                 'sku'
             );
@@ -352,25 +348,8 @@ class V6ProductPrecheckService
                 $blockers[] = self::costBlocker($missingCost);
             }
         } else {
-            // 4) 非议价商品：每个可见规格都必须有「起订 1 件」启用档位价（tierUniqueSet）
-            if (ProductPublishGuardService::isTierRequired($product)) {
-                $tierSet = self::tierUniqueSetFromRows($tierRows);
-                $missingTier = [];
-                foreach ($uniques as $u) {
-                    if (!isset($tierSet[(string)$u])) {
-                        $missingTier[] = ((string)$u !== '' ? (string)$u : '默认规格');
-                    }
-                }
-                if ($missingTier) {
-                    $blockers[] = self::blocker(
-                        'tier',
-                        '缺1件档',
-                        ProductPublishGuardService::SALEABLE_MESSAGES[ProductPublishGuardService::SCENE_APPROVE]['tier'],
-                        '1 件档未覆盖规格：' . implode('、', array_slice($missingTier, 0, 5)),
-                        'tier'
-                    );
-                }
-            }
+            // 2026-12-23 取消多档位价：不再校验「1 件档覆盖」
+
             // 5) 缺成本（每可见 SKU 成本>0；待审新价覆盖）
             $costIssues = self::costIssuesFromRows($skuRows, $product, $costOverride);
             if (!empty($costIssues['missing'])) {
@@ -380,7 +359,7 @@ class V6ProductPrecheckService
         }
 
         // ===== 6) 负毛利：不阻断，但需逐件确认（批量不带 confirm_below_cost → 批量不可过）=====
-        $neg = self::negativeProfitFromRows($skuRows, $tierRows, $product, $costOverride);
+        $neg = self::negativeProfitFromRows($skuRows, $product, $costOverride);
         $negative = !empty($neg['negative']);
 
         return self::buildResult($pid, $blockers, $negative, $missingCost, count((array)($neg['items'] ?? [])));
@@ -446,7 +425,7 @@ class V6ProductPrecheckService
             'cost',
             '缺成本',
             '商品成本价（供货价）不通过：未填成本价：' . implode('、', $missing)
-                . '；不能通过审核，请让商户补全/核对后再提交',
+                . '；不能通过审核，请让品牌补全/核对后再提交',
             '未填成本（成本价需 > 0）：' . implode('、', $missing),
             'cost'
         );
@@ -456,21 +435,6 @@ class V6ProductPrecheckService
     // 与 ProductPublishGuardService 逐行同源的纯内存实现
     // ==================================================================
 
-    /**
-     * 档位价覆盖集合：status=1 + customer_type=restaurant + min_qty=1（= tierUniqueSet）。
-     * 注意：单规格默认 SKU 的 unique 可能为空串，必须保留。
-     */
-    private static function tierUniqueSetFromRows(array $tierRows): array
-    {
-        $set = [];
-        foreach ($tierRows as $r) {
-            if ((int)($r['min_qty'] ?? 0) !== 1) {
-                continue;
-            }
-            $set[(string)($r['attr_unique'] ?? '')] = true;
-        }
-        return $set;
-    }
 
     /**
      * 成本问题（= ProductPublishGuardService::costIssues）。
@@ -512,23 +476,17 @@ class V6ProductPrecheckService
 
     /**
      * 负毛利（= ProductPublishGuardService::negativeProfitIssues）。
-     * 口径：可见 SKU 成本>0 且（对外批发价 < 成本 或 任一启用档位价 < 成本）；商品级兜底。
+     * 口径（2026-12-23 取消多档位价后）：可见 SKU 成本>0 且 对外批发价 < 成本；商品级兜底。
+
      * @return array{negative:bool,items:array,missing_cost:array}
      */
-    private static function negativeProfitFromRows(array $skuRows, array $tierRows, array $product, array $costOverride): array
+    private static function negativeProfitFromRows(array $skuRows, array $product, array $costOverride): array
     {
         $ovSku = is_array($costOverride['sku'] ?? null) ? $costOverride['sku'] : [];
         $ovProduct = isset($costOverride['product']) && is_numeric($costOverride['product'])
             ? (float)$costOverride['product'] : null;
         $productCost = $ovProduct !== null ? $ovProduct : (float)($product['cost'] ?? 0);
 
-        $tiersByUnique = [];
-        foreach ($tierRows as $tr) {
-            $tiersByUnique[(string)($tr['attr_unique'] ?? '')][] = [
-                'min_qty' => (int)($tr['min_qty'] ?? 0),
-                'price' => (float)($tr['price'] ?? 0),
-            ];
-        }
 
         $items = [];
         $missingCost = [];
@@ -551,27 +509,16 @@ class V6ProductPrecheckService
                     continue;
                 }
                 $skuPrice = (float)($row['price'] ?? 0);
-                $tiers = $tiersByUnique[$unique] ?? ($tiersByUnique[''] ?? []);
-                $tierBelow = [];
-                $maxPrice = $skuPrice;
-                foreach ($tiers as $t) {
-                    if ($t['price'] > $maxPrice) {
-                        $maxPrice = $t['price'];
-                    }
-                    if ($t['price'] > 0 && $t['price'] < $cost - 0.0001) {
-                        $tierBelow[] = $t;
-                    }
-                }
                 $priceBelow = $skuPrice > 0 && $skuPrice < $cost - 0.0001;
-                if ($priceBelow || $tierBelow) {
+                if ($priceBelow) {
                     $items[] = [
                         'sku_unique' => $unique,
                         'sku' => $label,
                         'price' => $skuPrice,
-                        'sale_price' => $maxPrice,
+                        'sale_price' => $skuPrice,
                         'cost' => $cost,
                         'price_below_cost' => $priceBelow,
-                        'tier_below_cost' => $tierBelow,
+                        'tier_below_cost' => [],
                     ];
                 }
             }
@@ -704,24 +651,5 @@ class V6ProductPrecheckService
         return $map;
     }
 
-    /**
-     * 启用档位价（status=1 + customer_type=restaurant）批量取。
-     * 一次查询同时服务「1 件档覆盖」与「负毛利档位价」两处判定（口径同 tierUniqueSet / negativeProfitIssues）。
-     * @return array<int,array> pid => rows[]
-     */
-    private static function loadTierRows(array $ids): array
-    {
-        $map = [];
-        foreach (array_chunk($ids, self::CHUNK) as $chunk) {
-            $rows = Db::name('product_tier_price')->whereIn('product_id', $chunk)
-                ->where('status', 1)
-                ->where('customer_type', 'restaurant')
-                ->field('product_id,attr_unique,min_qty,price')
-                ->select()->toArray();
-            foreach ($rows as $r) {
-                $map[(int)$r['product_id']][] = $r;
-            }
-        }
-        return $map;
-    }
+
 }

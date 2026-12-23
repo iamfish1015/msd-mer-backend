@@ -5,9 +5,9 @@
 // |       POST /api/meishida/ai/price-assist
 // | 硬边界（冻结契约 §2）：
 // |   - 只返回「站内同品类参考区间 + AI/模板说明」；不重算/不改建议价、不写商品/档位/审核/业务表；
-// |   - 参考只读 eb_product_tier_price JOIN eb_store_product（p.is_del=0（含已隐藏/未上架）AND t.status=1
-// |     AND t.customer_type=请求值 AND t.min_qty=1 AND t.price>=MIN_SAMPLE_PRICE(1.0)；cate_code 精确→不足 20 放宽到一级类目）；
-// |     1.0.269 整件口径：LEFT JOIN eb_store_product_attr_value（unique=attr_unique）排除半件 SKU（如「2.5kg×2包（半件）」）；
+// |   - 参考只读 eb_store_product.price（2026-12-23 取消多档位价后不再读 eb_product_tier_price；
+// |     p.is_del=0（含已隐藏/未上架）AND p.price>=MIN_SAMPLE_PRICE(1.0)；cate_code 精确→不足 20 放宽到一级类目）；
+// |     1.0.269 整件口径：按可见 SKU 标签排除半件商品（如「2.5kg×2包（半件）」）；
 // |     <¥1 仅拦 0.01 支付测试/脏价（508/514）；门槛 20/含隐藏/tier2→tier1/排除当前商品不变；
 // |     异常价剔除 price<=0 与 mean±3σ（样本标准差，单轮）；P25/P50/P75 线性插值（R-7）；
 // |     排除当前 product_id；不返回商家/商品名；不联网；
@@ -15,6 +15,7 @@
 // |   - 开关 msd_ai_price_assist_enabled 默认 '0'：关闭 → HTTP 200 enabled=false，不查参考/不调模型/不写日志；
 // |   - AI 超时 5s（connect 2s）；无 key/超时/5xx/坏 JSON/非法输出/预算尽/限流/模型关闭 → 规则模板（source=template）；
 // |   - 日志复用 eb_meishida_ai_prod_log（task=price_assist；只写摘要，不存原文/不存 PII/不存 AI 文案）；
+// |   - 建议价口径（2026-12-23）：一个规格一个建议售价，不再生成多档位价。
 // |   - 日预算/单价复用 W3 键 msd_ai_product_publish_budget/_price_in/_price_out；限流用独立 Redis 键。
 // | 版本：RULE price-1.0 / PROMPT price-assist-v1 / TEMPLATE price-tpl-20261215-v1
 // +----------------------------------------------------------------------
@@ -435,25 +436,19 @@ class AiPriceAssistService
 
     /**
      * 参考样本查询（只选 price/unit_name；不选商家名/商品名）。
-     * 口径（方案 A，2026-12-15）：平台同品类非删除商品挂价——含已隐藏/未上架（is_del=0 即可，不要求 is_show=1）。
-     * 口径（方案 C，1.0.269 整件参考）：在方案 A 基础上：
-     *  - LEFT JOIN eb_store_product_attr_value（product_id + unique=attr_unique）；SKU 标签为半件（isHalfSku）的行剔除；
-     *  - t.price >= MIN_SAMPLE_PRICE(1.0)：排除支付测试/脏价（生产 1101 的 508/514 ¥0.01），真实挂价不受影响；
-     *  - 门槛 20、含隐藏口径、异常价 3σ、tier2→tier1 放宽、排除当前 product_id 均不变。
-     * 一键退化 B：删除下方 `->where('t.price', '>=', ...)` 并将 MIN_SAMPLE_PRICE 改 0.0，即只排半件不排 <¥1。
+     * 口径（2026-12-23 取消多档位价后）：参考样本改读商品售价 eb_store_product.price（= 各规格售价最低值），
+     *   不再读已归档的 eb_product_tier_price。
+     *  - is_del=0 即可（含已隐藏/未上架），排除当前 product_id；
+     *  - price >= MIN_SAMPLE_PRICE(1.0)：排除支付测试/脏价（生产 1101 的 508/514 ¥0.01）；
+     *  - 半件 SKU 挂价：该商品可见 SKU 标签含半件词的一律剔除（另一次查询取集合，不 join 放大行数）；
+     *  - 门槛 20、异常价 3σ、tier2→tier1 放宽均不变。
      */
     private function sampleRows(string $code, string $customerType, int $productId, bool $prefix): array
     {
-        $q = Db::name('product_tier_price')->alias('t')
-            ->join('store_product p', 'p.product_id = t.product_id')
-            ->join('store_product_attr_value av', 'av.product_id = t.product_id AND av.`unique` = t.attr_unique', 'left')
+        $q = Db::name('store_product')->alias('p')
             ->where('p.is_del', 0)
-            ->where('t.status', 1)
-            ->where('t.customer_type', $customerType)
-            ->where('t.min_qty', AiPriceAssistRules::MIN_QTY_BASIS)
-            // 口径 C：<¥1 视为支付测试/脏价，不计入参考（退化 B 时删本行 + MIN_SAMPLE_PRICE=0.0）
-            ->where('t.price', '>=', AiPriceAssistRules::MIN_SAMPLE_PRICE)
-            ->where('t.price', '<=', AiPriceAssistRules::MAX_PRICE);
+            ->where('p.price', '>=', AiPriceAssistRules::MIN_SAMPLE_PRICE)
+            ->where('p.price', '<=', AiPriceAssistRules::MAX_PRICE);
         if ($prefix) {
             $q->where('p.cate_code', 'like', $code . '%');
         } else {
@@ -462,15 +457,25 @@ class AiPriceAssistService
         if ($productId > 0) {
             $q->where('p.product_id', '<>', $productId);
         }
-        $rows = $q->field('t.price,p.unit_name,av.sku')->select()->toArray();
-        if (!is_array($rows)) {
+        $rows = $q->field('p.product_id,p.price,p.unit_name')->select()->toArray();
+        if (!is_array($rows) || !$rows) {
             return [];
         }
-        // 口径 C：整件参考——排除半件 SKU 挂价（SKU 标签含半件词）；无 SKU 标签（单规格）按整件保留。
+        // 口径 C：整件参考——排除「可见 SKU 标签含半件词」的商品；无 SKU 标签（单规格）按整件保留。
+        $halfIds = [];
+        $ids = array_map('intval', array_column($rows, 'product_id'));
+        foreach (array_chunk($ids, 500) as $chunk) {
+            foreach (Db::name('store_product_attr_value')->whereIn('product_id', $chunk)
+                         ->where('is_show', 1)->field('product_id,sku')->select()->toArray() as $av) {
+                if (AiPriceAssistRules::isHalfSku((string)($av['sku'] ?? ''))) {
+                    $halfIds[(int)$av['product_id']] = true;
+                }
+            }
+        }
         // 只回传 price/unit_name 给统计，SKU 标签不进入响应/日志（隐私边界不变）。
         $out = [];
         foreach ($rows as $r) {
-            if (AiPriceAssistRules::isHalfSku((string)($r['sku'] ?? ''))) {
+            if (isset($halfIds[(int)$r['product_id']])) {
                 continue;
             }
             $out[] = ['price' => $r['price'] ?? 0, 'unit_name' => $r['unit_name'] ?? ''];

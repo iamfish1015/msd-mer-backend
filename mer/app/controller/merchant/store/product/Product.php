@@ -497,7 +497,7 @@ class Product extends BaseController
         // 判断商户分类是否存在
         if (!empty($data['mer_cate_id'])) {
             $count = app()->make(StoreCategoryRepository::class)->getWhereCount(['store_category_id' => $data['mer_cate_id'], 'is_show' => 1, 'mer_id' => $this->request->merId()]);
-            if (!$count) throw new ValidateException('商户分类不存在或不可用');
+            if (!$count) throw new ValidateException('品牌分类不存在或不可用');
         }
         // 设置状态为1
         $data['status'] = 1;

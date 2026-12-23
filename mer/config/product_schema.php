@@ -49,22 +49,24 @@ return [
         'once_min_count'  => ['name' => '起批量', 'type' => 'int', 'grp' => 'spec', 'required' => 1, 'default' => 1,
             'column' => 1, 'default_col' => 0],
         'tier2_value'     => ['name' => '第二档加价点数', 'type' => 'number', 'grp' => 'spec', 'required' => 0, 'hint' => '小程序价格分润用'],
-        'tier_price_json' => ['name' => '阶梯价', 'type' => 'json', 'grp' => 'spec', 'required' => 0, 'hint' => '客户类型 × 起批量/价格'],
+        // 2026-12-23 老板拍板取消多档位价：'tier_price_json'（阶梯价）字段下线，不再出现在商品 schema / 导入列。
 
-        // ---------------- 合规与仓储（第 1 层，必填 3 项 + 选填 5 项 + 进口条件项） ----------------
-        // P0-2 预包装合规（2026-12-13 上线；2026-12-20 老板拍板口径 3+）：
-        //   提交审核（publish/submit=1）必填 3 项：净含量/保质期/贮存条件；
-        //   选填（建议填写）5 项：产地、生产商、生产许可证号(SC)、执行标准、包装图
-        //   （包装图保留「建议上传」语义：缺失不拦提交，审核端可要求补图；字段仍落库/回显/展示）；
+        // ---------------- 合规与仓储（第 1 层，必填 2 项 + 选填若干 + 进口条件项） ----------------
+        // P0-2 预包装合规（2026-12-13 上线；2026-12-23 老板最终口径）：
+        //   提交审核（publish/submit=1）必填 2 项：保质期 / 储存温度（贮存条件）；
+        //   其余全部选填：包装图、净含量、产地、生产商、生产许可证号(SC)、执行标准（含产品标准证号）、品种、品牌、箱规、包冰率
+        //   （缺失不拦提交、不进缺项统计、不出现「缺资质」类问责文案；字段仍落库/回显/展示）；
         //   条件必填：进口单证（is_import=1 时必填）。存草稿不拦。
         //   映射：外部合规 key `storage` → ext 列 `storage_temp`；`exec_standard`/`box_spec` → 同名 ext 列。
+        //   同义合并：`exec_standard`（执行标准）与 `standard_no`（产品标准证号）是同一件事，任一有值即算已填。
         'box_spec'     => ['name' => '箱规', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'hint' => '每件内装数/箱规：如 20包/件、1箱=10包（选填）'],
-        'net_content'  => ['name' => '净含量', 'type' => 'text', 'grp' => 'compliance', 'required' => 1, 'rule' => 'required', 'hint' => '预包装食品必填：如 10kg / 2.5kg×4包'],
+        'net_content'  => ['name' => '净含量', 'type' => 'text', 'grp' => 'compliance', 'required' => 0,
+            'hint' => '选填：如 10kg / 2.5kg×4包（填了买家更好判断份量，不阻断提交）'],
         'bar_code'     => ['name' => '69 码', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'hint' => '13 位数字（选填；没有条码可留空，资料完整度会少 6 分）'],
-        'shelf_life'   => ['name' => '保质期', 'type' => 'text', 'grp' => 'compliance', 'required' => 1, 'rule' => 'required', 'hint' => '预包装食品必填：如 12个月'],
+        'shelf_life'   => ['name' => '保质期', 'type' => 'text', 'grp' => 'compliance', 'required' => 1, 'rule' => 'required', 'hint' => '必填：如 12个月'],
         'storage'      => ['name' => '贮存条件', 'type' => 'enum', 'grp' => 'compliance', 'required' => 1, 'rule' => 'required',
             'options' => ['-18℃冷冻', '-25℃冷冻', '冷藏 0-4℃', '冰鲜', '常温'], 'default' => '-18℃冷冻', 'column' => 'storage_temp',
-            'hint' => '预包装食品必填：如 -18℃冷冻（映射 ext.storage_temp）'],
+            'hint' => '必填：如 -18℃冷冻（映射 ext.storage_temp）'],
         // 旧字段兼容：PC/旧接口仍可能读写 storage_temp；新口径统一用 storage（映射 storage_temp）
         'storage_temp' => ['name' => '储存方式/温度（旧字段兼容）', 'type' => 'enum', 'grp' => 'compliance', 'required' => 0,
             'options' => ['-18℃冷冻', '-25℃冷冻', '冷藏 0-4℃', '冰鲜', '常温'], 'default' => '-18℃冷冻',
@@ -75,10 +77,12 @@ return [
             'hint' => '选填（建议填写）：包装标签上的生产者名称，不阻断提交'],
         'license_no'   => ['name' => '生产许可证号(SC)', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'max' => 64,
             'hint' => '选填：包装上有就填 SC 编号（如 SC10445010200123），缺失不阻断提交'],
-        'exec_standard' => ['name' => '执行标准', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'max' => 64,
-            'hint' => '选填：包装标签上的执行标准，如 SB/T 10379、GB 2707'],
+        'exec_standard' => ['name' => '执行标准 / 产品标准号', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'max' => 64,
+            'hint' => '选填：执行标准与产品标准号是同一件事，填一个即可（如 SB/T 10379、GB 2707、Q/MTJ0001S）'],
+        'standard_no'  => ['name' => '产品标准证号（同「执行标准」，已合并显示）', 'type' => 'text', 'grp' => 'compliance', 'required' => 0, 'max' => 64,
+            'hint' => '选填：与「执行标准」同义，任一有值即算已填；界面合并成一行显示，不再单独出现'],
         'packaging_image' => ['name' => '包装图', 'type' => 'text', 'grp' => 'compliance', 'required' => 0,
-            'hint' => '选填（建议上传）：包装正面标签图（图片地址，小程序端可上传）；缺失不阻断提交，审核可能要求补图'],
+            'hint' => '选填（建议上传含标签的正面图，通过率更高）：图片地址，小程序端可上传'],
         'import_docs'  => ['name' => '报关单/检疫证明', 'type' => 'text', 'grp' => 'compliance', 'required' => 2,
             'trigger' => ['is_import' => 1], 'max' => 500,
             'hint' => '进口=是时必传：报关单 + 入境货物检验检疫证明（多个地址用逗号分隔）'],

@@ -45,7 +45,7 @@ class PostalExportService
         ['key' => 'weight_kg', 'title' => '重量（kg，标准件）', 'width' => 14],
         ['key' => 'remark', 'title' => '备注', 'width' => 26],
         ['key' => 'logistics_no', 'title' => '物流单号', 'width' => 18],
-        ['key' => 'mer_name', 'title' => '商户名称', 'width' => 28],
+        ['key' => 'mer_name', 'title' => '品牌名称', 'width' => 28],
         ['key' => 'product_name', 'title' => '品名', 'width' => 28],
         ['key' => 'spec', 'title' => '规格', 'width' => 28],
         ['key' => 'handover_temp', 'title' => '交接温度（℃）', 'width' => 13],

@@ -69,10 +69,10 @@ class JoinImportController extends BaseController
         if ($id > 0) {
             $row = Db::name('meishida_beta_apply')->where('id', $id)->field('id,mer_name,phone,profile_json,status')->find();
             if (!$row) {
-                throw new ValidateException('归属商户不存在，请刷新后重新选择');
+                throw new ValidateException('归属品牌不存在，请刷新后重新选择');
             }
             if ((int)$row['status'] === 2) {
-                throw new ValidateException('该商户已审核完成，不能并入新资料；请取消归属后新建草稿，或联系审核处理');
+                throw new ValidateException('该品牌已审核完成，不能并入新资料；请取消归属后新建草稿，或联系审核处理');
             }
             $profile = json_decode((string)($row['profile_json'] ?? '{}'), true) ?: [];
             $name = trim((string)($profile['license_name'] ?? ''));

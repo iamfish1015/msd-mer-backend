@@ -190,7 +190,7 @@ class Service extends BaseController
         if ($id) {
             $merchant = app()->make(MerchantRepository::class)->get((int)$id);
             if (!$merchant)
-                return app('json')->fail('商户不存在');
+                return app('json')->fail('品牌不存在');
             $data = [
                 'mer_id' => $merchant['mer_id'],
                 'avatar' => $merchant['mer_avatar'],

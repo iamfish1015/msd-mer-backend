@@ -161,5 +161,7 @@ return [
         'msd:ai-balance-check' => 'app\command\MeishidaAiBalanceCheck',
         //每食达（ai-content-inspector 20261220）：AI 内容巡检（规则打分 + 逐段改写建议 + 通知）
         'msd:ai-content-inspect' => 'app\command\MeishidaAiContentInspect',
+        //每食达（品牌榜 20261223）：品牌榜排行缓存刷新（每小时；--dry-run 只算不写）
+        'msd:brand-rank' => 'app\command\MeishidaBrandRank',
     ],
 ];

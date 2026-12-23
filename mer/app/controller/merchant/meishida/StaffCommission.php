@@ -29,7 +29,7 @@ class StaffCommission extends BaseController
     {
         $admin = $this->request->adminInfo();
         if ((int)($admin['level'] ?? 0) !== 0) {
-            throw new ValidateException('仅商户管理员可管理销售员提成');
+            throw new ValidateException('仅品牌管理员可管理销售员提成');
         }
     }
 

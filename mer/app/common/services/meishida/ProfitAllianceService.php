@@ -597,7 +597,7 @@ class ProfitAllianceService
                 'members' => $members,
                 'rate' => $rate,
                 'readonly' => true,
-                'note' => '联盟与比例由平台设置，商户端只读；如需调整请联系平台',
+                'note' => '联盟与比例由平台设置，品牌端只读；如需调整请联系平台',
             ],
             'degraded' => $degraded,
         ];

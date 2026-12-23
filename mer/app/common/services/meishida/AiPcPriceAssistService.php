@@ -8,7 +8,7 @@
 // |   - 只返回「站内同品类参考区间 + AI/模板说明」；不重算/不改建议价；不写商品/价格/审核/业务表；
 // |   - 开关 msd_ai_pc_price_assist_enabled 默认 '0'（独立于 268 小程序开关 msd_ai_price_assist_enabled）；
 // |     关闭 → HTTP 200 enabled=false，不查参考/不调模型/不写日志/不占限流；
-// |   - 参考统计复用 268 AiPriceAssistService::fetchReference（eb_product_tier_price + 平台同品类非删除商品（含已隐藏/未上架）+ 1 件 +
+// |   - 参考统计复用 268 AiPriceAssistService::fetchReference（2026-12-23 起改读 eb_store_product.price + 平台同品类非删除商品（含已隐藏/未上架）+
 // |     restaurant 基准；1.0.269 整件参考：排除半件 SKU 与 <¥1 测试/脏价；样本≥20、不足放宽一级类目、仍不足 available=false）；
 // |     PC 商品类目取 eb_store_product.cate_code；268 与 PC 共用 fetchReference，口径/文案天然同源；
 // |   - AI 复用现有 AiAssistModelClient（AIOKK/DeepSeek；超时/重试/降级/usage）；失败 → 规则模板（source=template）；
@@ -50,7 +50,7 @@ class AiPcPriceAssistService
     const MODEL_TEMPERATURE = 0.2;
 
     const TASK = 'pc_price_assist';
-    /** PC 参考基准：餐饮门店（对外统一销售价/档位一）1 件档 */
+    /** PC 参考基准：餐饮门店（对外统一销售价）1 件档 */
     const REFERENCE_CUSTOMER_TYPE = 'restaurant';
 
     /** @var AiAssistModelClient */
@@ -190,11 +190,11 @@ class AiPcPriceAssistService
                 'target_margin' => AiPcPriceAssistRules::TARGET_MARGIN_DEFAULT,
                 'target_margin_slider' => [0.10, 0.40],
                 'target_margin_input' => [AiPcPriceAssistRules::TARGET_MARGIN_MIN, AiPcPriceAssistRules::TARGET_MARGIN_MAX],
-                'tier2' => ['mode' => 1, 'points' => -3.0, 'amount' => -5.0],
+                // 2026-12-23 取消多档位价：不再向 UI 暴露「第二档加价」能力
                 'near_cost_margin_pct' => AiPcPriceAssistRules::NEAR_COST_MARGIN_PCT,
             ],
             'reference' => [
-                'source' => 'eb_product_tier_price（站内同品类整件挂价，含已隐藏/未上架；餐饮门店 1 件档；排除半件SKU与<¥1测试价）',
+                'source' => 'eb_store_product.price（站内同品类整件挂价，含已隐藏/未上架；排除半件商品与<¥1测试价）',
                 'customer_type' => self::REFERENCE_CUSTOMER_TYPE,
                 'sample_min' => AiPriceAssistRules::SAMPLE_MIN,
                 'min_qty' => AiPriceAssistRules::MIN_QTY_BASIS,
@@ -387,7 +387,7 @@ class AiPcPriceAssistService
     // ================================================================ 参考区间（复用 268）
 
     /**
-     * 参考统计：复用 268 AiPriceAssistService::fetchReference（eb_product_tier_price + 平台同品类非删除商品（含已隐藏/未上架）+ 1 件 +
+     * 参考统计：复用 268 AiPriceAssistService::fetchReference（eb_store_product.price + 平台同品类非删除商品（含已隐藏/未上架）+
      * restaurant 基准；样本≥20 / 一级类目放宽 / 不足 available=false）。PC 商品类目取 eb_store_product.cate_code。
      */
     public function fetchReference(string $cateCode, int $productId = 0): array

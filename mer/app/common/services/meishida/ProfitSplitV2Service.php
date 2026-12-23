@@ -502,7 +502,7 @@ class ProfitSplitV2Service
                 'branch'        => self::BRANCH_SELF_STORE,
                 'split_type'    => self::TYPE_SELF,
                 'attrib_mer_id' => $bindMerId,
-                'reason'        => '成交商户=绑定商户',
+                'reason'        => '成交品牌=绑定品牌',
             ]);
         }
 
@@ -514,7 +514,7 @@ class ProfitSplitV2Service
                 'split_type'    => self::TYPE_ALLIANCE,
                 'attrib_mer_id' => $bindMerId,
                 'alliance_id'   => (int)$al['alliance_id'],
-                'reason'        => '同联盟不同商户 alliance_id=' . (int)$al['alliance_id'],
+                'reason'        => '同联盟不同品牌 alliance_id=' . (int)$al['alliance_id'],
             ]);
         }
 

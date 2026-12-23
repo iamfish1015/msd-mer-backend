@@ -158,7 +158,7 @@ class MerchantApplymentsRepository extends BaseRepository
     public function create(array $data, $merId, $type)
     {
         $count = $this->dao->getSearch(['mer_id' => $merId,'type' => $type])->count('*');
-        if($count) throw new ValidateException('此商户已存在申请信息');
+        if($count) throw new ValidateException('此品牌已存在申请信息');
         $out_request_no = $this->getOutRequestNo($merId);
         $ret['out_request_no'] = $out_request_no;
         if ($type){
@@ -1086,7 +1086,7 @@ class MerchantApplymentsRepository extends BaseRepository
     {
         $data = app()->make(MerchantRepository::class)->get($merId);
         if(!$data) throw new ValidateException('数据不存在');
-        if(!$data['sub_mchid']) throw new ValidateException('该商户不是分账商户');
+        if(!$data['sub_mchid']) throw new ValidateException('该品牌不是分账品牌');
         $ret = $this->merchantService()->querySettlement($data['sub_mchid']);
 
         return $ret;

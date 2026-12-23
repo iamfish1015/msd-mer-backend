@@ -292,7 +292,7 @@ class MeishidaPurchaseLimitRepository
             : null;
         if (!$product) throw new ValidateException('商品不存在');
         if ($source === 'merchant' && (int)$product['mer_id'] !== $merId) {
-            throw new ValidateException('只能配置本店商品');
+            throw new ValidateException('只能配置本品牌商品');
         }
         $sku = trim((string)($data['sku'] ?? ''));
         if ($sku !== '') {

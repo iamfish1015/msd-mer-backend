@@ -233,7 +233,7 @@ class PrinterService
         $actor = $this->normalizeActor($actor);
         $merId = (int)$actor['mer_id'];
         if ($merId > 0 && (int)$task['mer_id'] !== $merId) {
-            throw new PrintException(PrintErrorCode::TASK_NOT_FOUND, '只能操作本商家的打印任务');
+            throw new PrintException(PrintErrorCode::TASK_NOT_FOUND, '只能操作本品牌的打印任务');
         }
 
         $mode = strtolower(trim((string)($opt['mode'] ?? '')));
@@ -625,7 +625,7 @@ class PrinterService
             $device = $this->devices->byId((int)$in['device_id']);
             if (!$device) throw new PrintException(PrintErrorCode::DEVICE_NOT_FOUND, '打印机不存在：' . (int)$in['device_id']);
             if ($merId > 0 && (int)$device['mer_id'] !== $merId) {
-                throw new PrintException(PrintErrorCode::DEVICE_NOT_FOUND, '不能使用其他商户/平台的打印机');
+                throw new PrintException(PrintErrorCode::DEVICE_NOT_FOUND, '不能使用其他品牌/平台的打印机');
             }
             $this->assertDeviceUsable($device);
             return $device;
@@ -641,7 +641,7 @@ class PrinterService
         if (!$list) {
             throw new PrintException(
                 PrintErrorCode::DEVICE_NOT_FOUND,
-                '没有可用打印机：商户 ' . $merId . ' 用途=' . $docType . ' 纸型=' . $paper
+                '没有可用打印机：品牌 ' . $merId . ' 用途=' . $docType . ' 纸型=' . $paper
                     . '（请先在打印机管理里添加并启用）'
             );
         }
@@ -736,7 +736,7 @@ class PrinterService
         $task = $this->tasks->byId($taskId);
         if (!$task) throw new PrintException(PrintErrorCode::TASK_NOT_FOUND, '打印任务不存在');
         if ($merId > 0 && (int)$task['mer_id'] !== $merId) {
-            throw new PrintException(PrintErrorCode::TASK_NOT_FOUND, '只能查看本商家的打印任务');
+            throw new PrintException(PrintErrorCode::TASK_NOT_FOUND, '只能查看本品牌的打印任务');
         }
         $out = $this->presentTask($task);
         $out['logs'] = $this->logs->forTask($taskId);

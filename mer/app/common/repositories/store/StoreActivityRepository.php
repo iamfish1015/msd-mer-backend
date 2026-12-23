@@ -243,7 +243,7 @@ class StoreActivityRepository extends BaseRepository
                 break;
             case self::TYPE_MUST_STORE:
                 if (!isset($extend['mer_ids']) || empty($extend['mer_ids']))
-                    throw new ValidateException('请选择指定商户');
+                    throw new ValidateException('请选择指定品牌');
                 $res = app()->make(MerchantRepository::class)->getSearch(['mer_ids' => $extend['mer_ids']])->column('mer_id');
                 $type = RelevanceRepository::SCOPE_TYPE_STORE;
                 break;

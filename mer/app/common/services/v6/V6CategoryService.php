@@ -103,6 +103,11 @@ class V6CategoryService
                 'keyword' => $keyword,
                 'is_show' => $params['is_show'] ?? '',
                 'pid' => $params['pid'] ?? '',
+                // 2026-12-23 B1：多选上下架 / 指定节点 / 显式排序（三者不进 SQL 拼接，只进 whereIn 与白名单列）
+                'is_show_in' => (array)($params['is_show_in'] ?? []),
+                'cate_ids' => (array)($params['cate_ids'] ?? []),
+                'sort_field' => (string)($params['sort_field'] ?? ''),
+                'sort_dir' => (string)($params['sort_dir'] ?? 'asc'),
             ]);
         } catch (\Throwable $e) {
             $degraded[] = 'product.category.source.unavailable';

@@ -11,6 +11,7 @@
 
 namespace app\controller\v6;
 
+use app\common\services\meishida\ListFilter;
 use app\common\services\v6\V6RefundService;
 use app\common\services\v6\V6Support;
 use crmeb\basic\BaseController;
@@ -18,6 +19,22 @@ use think\App;
 
 class Refund extends BaseController
 {
+    /**
+     * 排序白名单：请求值 => V6RefundService::SORTABLE 的 key（服务里再映射成带表前缀的列）。
+     * 右值全部来自这里，请求里的 sort 只是一个查表 key。
+     */
+    private const SORT_MAP = [
+        'create_time' => 'create_time',
+        'createdAt' => 'create_time',
+        'created_at' => 'create_time',
+        'audit_time' => 'audit_time',
+        'auditAt' => 'audit_time',
+        'amount' => 'amount',
+        'status' => 'status',
+        'after_sale_id' => 'after_sale_id',
+        'ticket_sn' => 'after_sale_id',
+    ];
+
     public function __construct(App $app)
     {
         parent::__construct($app);
@@ -26,25 +43,52 @@ class Refund extends BaseController
     public function lst()
     {
         [$page, $pageSize] = V6Support::pageParams($this->request);
-        [$sort, $dir] = V6Support::sortField(
-            $this->request,
-            ['create_time', 'audit_time', 'amount', 'status', 'after_sale_id'],
-            'create_time',
-            'desc'
-        );
+
+        // ===== 2026-12-23 B1：统一筛选/排序入参 =====
+        $lf = new ListFilter((array)$this->request->param());
+
+        $sort = $lf->sort(self::SORT_MAP, 'create_time', 'desc');
+        if ($sort['error'] !== null) {
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        $nameLike = $lf->text('name_like');
+        $amountMin = $lf->money('amount_min');
+        $amountMax = $lf->money('amount_max');
+        $lf->rangeOk('amount', $amountMin, $amountMax);
+
+        $from = $lf->dateFrom('created_from');
+        $to = $lf->dateTo('created_to');
+        $lf->dateRangeOk('created', $from, $to);
+
+        $statusList = $lf->ints('status');
+        foreach ($statusList as $s) {
+            if ($s < 1 || $s > 4) {
+                return V6Support::err(400, 'PARAM_INVALID', 'status 仅支持 1（待审核）/ 2（已同意）/ 3（已拒绝）/ 4（已撤销）', ['field' => 'status']);
+            }
+        }
+
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
         $params = [
             'page' => $page,
             'pageSize' => $pageSize,
-            'sort' => $sort,
-            'order' => $dir,
-            'status' => $this->request->param('status', 'all'),
+            'sort' => $sort['field'],
+            'order' => $sort['dir'],
+            'status' => $statusList ? 'all' : $this->request->param('status', 'all'),
+            'status_list' => $statusList,
             'refund_status' => trim((string)$this->request->param('refund_status', '')),
             'type' => trim((string)$this->request->param('type', '')),
-            'keyword' => trim((string)$this->request->param('keyword', '')),
+            'keyword' => $nameLike !== null ? $nameLike : trim((string)$this->request->param('keyword', '')),
             'order_sn' => trim((string)$this->request->param('order_sn', '')),
             'mer_id' => (int)$this->request->param('mer_id', 0),
-            'start_time' => trim((string)$this->request->param('start_time', '')),
-            'end_time' => trim((string)$this->request->param('end_time', '')),
+            'amount_min' => $amountMin,
+            'amount_max' => $amountMax,
+            'start_time' => $from !== null ? $from : trim((string)$this->request->param('start_time', '')),
+            'end_time' => $to !== null ? $to : trim((string)$this->request->param('end_time', '')),
         ];
 
         /** @var V6RefundService $svc */
@@ -58,6 +102,7 @@ class Refund extends BaseController
             ]);
         }
 
+        $meta = $lf->meta();
         return V6Support::ok([
             'list' => $res['list'],
             'total' => $res['total'],
@@ -65,6 +110,8 @@ class Refund extends BaseController
             'pageSize' => $res['pageSize'],
             'summary' => $res['summary'],
             'caliber' => $res['caliber'],
+            'filter_applied' => $meta['filter_applied'],
+            'filter_ignored' => $meta['filter_ignored'],
         ], (array)($res['degraded'] ?? []));
     }
 }

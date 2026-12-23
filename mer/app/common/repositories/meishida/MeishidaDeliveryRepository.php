@@ -38,7 +38,7 @@ class MeishidaDeliveryRepository
     /** 保存自配送设置（按 mer_id upsert） */
     public function saveSelfConfig(int $merId, array $data, int $operatorId = 0): array
     {
-        if ($merId <= 0) throw new ValidateException('商户信息缺失');
+        if ($merId <= 0) throw new ValidateException('品牌信息缺失');
 
         $cityNames = trim((string)($data['city_names'] ?? ''));
         $radius = (float)($data['radius_km'] ?? 0);

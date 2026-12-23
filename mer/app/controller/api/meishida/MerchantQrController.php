@@ -40,7 +40,7 @@ class MerchantQrController extends JoinAccountController
 
         $list = $this->identity->shopsOfUid($uid);
         if (!$list) {
-            return app('json')->fail('这个微信号还不是商户，请先用同一身份完成入驻', ['code' => 'NOT_MERCHANT']);
+            return app('json')->fail('这个微信号还不是品牌，请先用同一身份完成入驻', ['code' => 'NOT_MERCHANT']);
         }
         return app('json')->success('ok', [
             'key'   => $key,

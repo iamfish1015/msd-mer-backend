@@ -151,7 +151,7 @@ class MerchantCategory extends BaseController
         if (!$this->repository->exists($id))
             return app('json')->fail('数据不存在');
         if ($merchantRepository->fieldExists('category_id', $id))
-            return app('json')->fail('存在商户,无法删除');
+            return app('json')->fail('存在品牌,无法删除');
         $this->repository->delete($id);
         return app('json')->success('删除成功');
     }

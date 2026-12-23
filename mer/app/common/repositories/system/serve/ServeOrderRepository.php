@@ -99,7 +99,7 @@ class ServeOrderRepository extends BaseRepository
     {
         $ret = app()->make(MerchantRepository::class)->get($merId);
         if ($ret['is_margin'] !== 1 && $data['type'] == 10)
-            throw new ValidateException('此商户无需支付保证金');
+            throw new ValidateException('此品牌无需支付保证金');
         if ($data['type'] == self::TYPE_MARGIN_MAKE_UP) {
             $margin = bcsub($ret->ot_margin,$ret->margin,2);
         } else {

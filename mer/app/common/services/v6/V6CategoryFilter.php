@@ -37,6 +37,24 @@ class V6CategoryFilter
     /** 后代展开最大层数（现网 3 级；留余量防环） */
     private const MAX_DEPTH = 8;
 
+    /**
+     * 2026-12-23 B1：分类列表可排序的列（请求值 => 库列名）。
+     * 只有出现在这张表里的列名才会进 ORDER BY；请求里的其它值由控制器 400。
+     */
+    public const TREE_SORT = [
+        'sort' => 'sort',
+        'cate_id' => 'store_category_id',
+        'cateId' => 'store_category_id',
+        'id' => 'store_category_id',
+        'cate_name' => 'cate_name',
+        'name' => 'cate_name',
+        'is_show' => 'is_show',
+        'status' => 'is_show',
+        'level' => 'level',
+        'create_time' => 'create_time',
+        'createdAt' => 'create_time',
+    ];
+
     // ==================================================================
     // 1) 参数解析 + 条件下推
     // ==================================================================
@@ -355,13 +373,35 @@ class V6CategoryFilter
         if (isset($opt['is_show']) && $opt['is_show'] !== '' && $opt['is_show'] !== null) {
             $q->where('is_show', (int)$opt['is_show']);
         }
+        // 2026-12-23 B1：上下架多选（status[]=0,1 → is_show IN）
+        $isShowIn = array_values(array_unique(array_filter(array_map('intval', (array)($opt['is_show_in'] ?? [])), static function ($v) {
+            return $v === 0 || $v === 1;
+        })));
+        if ($isShowIn) {
+            $q->whereIn('is_show', $isShowIn);
+        }
         if (isset($opt['pid']) && $opt['pid'] !== '' && $opt['pid'] !== null) {
             $q->where('pid', (int)$opt['pid']);
         }
-        $rows = $q->field('store_category_id,pid,cate_name,path,sort,is_show,level,mer_id,create_time')
-            ->order('level', 'asc')->order('sort', 'asc')->order('store_category_id', 'asc')
-            ->limit(self::MAX_NODES)
-            ->select()->toArray();
+        // 2026-12-23 B1：指定分类节点（cate_id / cate_ids）——只出这些节点本身，不展开子树
+        $cateIn = array_values(array_unique(array_filter(array_map('intval', (array)($opt['cate_ids'] ?? [])), static function ($v) {
+            return $v > 0;
+        })));
+        if ($cateIn) {
+            $q->whereIn('store_category_id', $cateIn);
+        }
+        // 2026-12-23 B1：显式排序（白名单列）。默认仍是「层级 → 排序号 → id」，因为树要按层级读；
+        //   自定义排序只影响同层内的兄弟顺序（nest() 按 pid 归组，与顺序无关，不会把节点挂错层）。
+        $sortField = (string)($opt['sort_field'] ?? '');
+        $sortDir = strtolower((string)($opt['sort_dir'] ?? 'asc')) === 'asc' ? 'asc' : 'desc';
+        $sortCol = self::TREE_SORT[$sortField] ?? '';
+        $q->field('store_category_id,pid,cate_name,path,sort,is_show,level,mer_id,create_time');
+        if ($sortCol === '') {
+            $q->order('level', 'asc')->order('sort', 'asc')->order('store_category_id', 'asc');
+        } else {
+            $q->order($sortCol, $sortDir)->order('store_category_id', 'asc');
+        }
+        $rows = $q->limit(self::MAX_NODES)->select()->toArray();
 
         $selfCounts = [];
         $subtreeCounts = [];
@@ -371,6 +411,8 @@ class V6CategoryFilter
         // 宁可给 null（前端显示「—」）也不给一个会被误读成总量的数字。
         $treeFiltered = ($keyword !== ''
             || (isset($opt['is_show']) && $opt['is_show'] !== '' && $opt['is_show'] !== null)
+            || $isShowIn !== []
+            || $cateIn !== []
             || (isset($opt['pid']) && $opt['pid'] !== '' && $opt['pid'] !== null));
         if ($withCount && $rows) {
             $agg = self::platformAggregate($countMerId);

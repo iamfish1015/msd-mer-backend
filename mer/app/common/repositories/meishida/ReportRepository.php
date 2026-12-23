@@ -23,7 +23,7 @@ class ReportRepository
         $merName = '';
         if ($merId > 0) {
             $merName = (string)Db::name('merchant')->where('mer_id', $merId)->value('mer_name');
-            if ($merName === '') throw new ValidateException('商户不存在');
+            if ($merName === '') throw new ValidateException('品牌不存在');
         }
 
         return [

@@ -22,7 +22,7 @@ class MerchantMetricController extends BaseController
     public function show($mer_id)
     {
         $merId = (int)$mer_id;
-        if ($merId <= 0) return app('json')->fail('商户参数错误');
+        if ($merId <= 0) return app('json')->fail('品牌参数错误');
         return app('json')->success(
             app()->make(MerchantMetricRepository::class)->get($merId)
         );

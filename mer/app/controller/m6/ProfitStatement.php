@@ -32,7 +32,7 @@ class ProfitStatement extends BaseController
     {
         $merId = (int)$this->request->merId();
         if ($merId <= 0) {
-            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定商户');
+            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定品牌');
         }
         try {
             $res = app()->make(ProfitStatementService::class)->myStatement($merId, $this->query());
@@ -52,7 +52,7 @@ class ProfitStatement extends BaseController
     {
         $merId = (int)$this->request->merId();
         if ($merId <= 0) {
-            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定商户');
+            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定品牌');
         }
         try {
             $res = app()->make(ProfitStatementService::class)->exportCsv('mine', $this->query(), $merId);

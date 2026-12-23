@@ -492,11 +492,11 @@ class MeishidaStarRecruitRepository
             if (mb_strpos($e->getMessage(), 'MERCHANT_AMBIGUOUS') !== false) {
                 throw $e;
             }
-            throw new ValidateException('请先开通商户管理员');
+            throw new ValidateException('请先开通品牌管理员');
         }
         $row = Db::name(self::STAFF)->where('uid', $uid)->where('mer_id', $merId)->where('is_del', 0)->find();
-        if (!$row) throw new ValidateException('请先开通商户管理员');
-        if ((int)$row['role'] !== 1) throw new ValidateException('仅商户管理员可操作');
+        if (!$row) throw new ValidateException('请先开通品牌管理员');
+        if ((int)$row['role'] !== 1) throw new ValidateException('仅品牌管理员可操作');
         return $merId;
     }
 

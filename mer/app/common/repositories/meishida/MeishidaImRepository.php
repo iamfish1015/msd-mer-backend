@@ -29,7 +29,7 @@ class MeishidaImRepository
         $recruit = Db::name(self::RECRUIT)->where('id', $recruitId)->find();
         $merId = (int)$recruit['mer_id'];
         $merUid = $this->merchantOwnerUid($merId);
-        if ($merUid <= 0) throw new ValidateException('商户还没有管理员，暂不能私信');
+        if ($merUid <= 0) throw new ValidateException('品牌还没有管理员，暂不能私信');
         if ($merUid === $uid) throw new ValidateException('不能和自己私信');
         $a = min($uid, $merUid);
         $b = max($uid, $merUid);
@@ -158,7 +158,7 @@ class MeishidaImRepository
         if ($isStar) return;
         $isDeal = Db::name(self::DEAL)->where('recruit_id', $recruitId)->where('star_uid', $uid)->count() > 0;
         if ($isDeal) return;
-        throw new ValidateException('该招募还没报名，不能私信；先报名或等商户选中');
+        throw new ValidateException('该招募还没报名，不能私信；先报名或等品牌选中');
     }
 
     private function merchantOwnerUid(int $merId): int

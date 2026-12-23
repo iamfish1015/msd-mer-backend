@@ -119,7 +119,7 @@ class LogisticsExceptionController extends BaseController
                     } else {
                         $anyStaff = (int)Db::name('meishida_merchant_staff')->where('uid', $uid)->where('is_del', 0)->count();
                         if ($anyStaff > 0) {
-                            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能登记本商户订单异常', ['orderSn' => $orderSn]);
+                            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能登记本品牌订单异常', ['orderSn' => $orderSn]);
                         }
                         throw new LogisticsException(LogisticsErrorCode::SIGN_NOT_OWNER, '只能登记本人订单异常', ['orderSn' => $orderSn]);
                     }

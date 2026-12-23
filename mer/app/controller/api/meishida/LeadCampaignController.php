@@ -104,7 +104,7 @@ class LeadCampaignController extends BaseController
     private function merchantId(): int
     {
         $merId = $this->repository->merchantIdOf($this->loginUid());
-        if ($merId <= 0) throw new ValidateException('仅认证商家可批量触达');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可批量触达');
         return $merId;
     }
 

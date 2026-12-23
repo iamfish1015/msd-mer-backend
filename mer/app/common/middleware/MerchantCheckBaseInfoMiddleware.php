@@ -44,7 +44,7 @@ class MerchantCheckBaseInfoMiddleware extends BaseMiddleware
 
 
         if (!$merchant->mer_avatar || !$merchant->mer_banner || !$merchant->mer_info ||  !$merchant->mer_address) {
-            throw new ValidateException('您好，请前往左侧菜单【设置】-【商户基本信息】完善商户基本信息。');
+            throw new ValidateException('您好，请前往左侧菜单【设置】-【品牌基本信息】完善品牌基本信息。');
         }
         Cache::set('mer_valid_' . $merchant->mer_id, 1, 3600 * 8);
     }

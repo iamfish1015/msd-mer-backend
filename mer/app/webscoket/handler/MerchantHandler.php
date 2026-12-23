@@ -85,7 +85,7 @@ class MerchantHandler
         $merchant = $merchantRepository->get($admin['mer_id']);
 
         if (!$merchant || !$merchant['status'])
-            return app('json')->fail('商户已被锁定');
+            return app('json')->fail('品牌已被锁定');
 
         return app('json')->success(['uid' => $admin->merchant_admin_id, 'mer_id' => $admin['mer_id'], 'data' => $admin->toArray()]);
     }

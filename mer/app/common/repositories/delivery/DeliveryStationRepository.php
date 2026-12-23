@@ -80,7 +80,7 @@ class DeliveryStationRepository extends BaseRepository
                         'rule' => [
                             Elm::input('dada_app_key', 'AppKey (达达)：')->value($formData['dada_app_key'])->placeholder('请输入AppKey (达达)')->required('请输入AppKey (达达)'),
                             Elm::input('dada_app_sercret', 'AppSercret (达达)：')->value($formData['dada_app_sercret'])->placeholder('请输入AppSercret (达达)')->required('请输入AppSercret (达达)'),
-                            Elm::input('dada_source_id', '商户ID (达达)：')->value($formData['dada_source_id'])->placeholder('请输入商户ID (达达)')->required('请输入商户ID (达达)'),
+                            Elm::input('dada_source_id', '商户ID (达达)：')->value($formData['dada_source_id'])->placeholder('请输入品牌ID (达达)')->required('请输入品牌ID (达达)'),
                         ]
                     ],
                     // 配送类型为UU跑腿时的配置项：AppKey、AppId和OpenId

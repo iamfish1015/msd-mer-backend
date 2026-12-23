@@ -468,7 +468,7 @@ class CountRepository extends BaseRepository
             switch ($type) {
                 case 'count':
                     $data[] = [
-                        'title' => '待审核商户入驻',
+                        'title' => '待审核品牌入驻',
                         'icon' => 'icondaishenhe-shanghuruzhu',
                         'path' => $path,
                         'count' => $count,
@@ -478,7 +478,7 @@ class CountRepository extends BaseRepository
                 case 'todo':
                     if ($count > 0) {
                         $data[] = [
-                            'title' => '待审核商户入驻提醒',
+                            'title' => '待审核品牌入驻提醒',
                             'path' => $path,
                             'message' => '您有' . $count . '个商户入驻待审核'
                         ];

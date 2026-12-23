@@ -107,7 +107,7 @@ class ProfitDetailRepository
         // 商户范围：只允许「本店是绑定方/成交方」的单
         $merId = (int)($scope['mer_id'] ?? 0);
         if ($kind === self::ROLE_MERCHANT && $merId <= 0) {
-            return $this->fail(403, 'UNAUTHORIZED', '缺少商户身份');
+            return $this->fail(403, 'UNAUTHORIZED', '缺少品牌身份');
         }
 
         $order = $this->orderInfo($orderId);
@@ -546,7 +546,7 @@ class ProfitDetailRepository
             if (!$this->merchantRelated($p, $merId)) {
                 return ['error' => [
                     'http' => 403, 'code' => 'PROFIT_NOT_RELATED',
-                    'msg' => '本单分润与您无关（本店既不是绑定方也不是成交方）',
+                    'msg' => '本单分润与您无关（本品牌既不是绑定方也不是成交方）',
                     'data' => ['missing' => 'profit.merchant.related'],
                 ]];
             }
@@ -626,7 +626,7 @@ class ProfitDetailRepository
                 'role_text' => '成交方',
                 'rate' => $data['deal']['rate'] ?? null,
                 'amount' => $data['deal']['amount'],
-                'text' => '本单本店是成交方',
+                'text' => '本单本品牌是成交方',
             ];
         }
         if ($isBind && isset($data['bind']['amount'])) {
@@ -635,7 +635,7 @@ class ProfitDetailRepository
                 'role_text' => '绑定方',
                 'rate' => $data['bind']['rate'] ?? null,
                 'amount' => $data['bind']['amount'],
-                'text' => '本单本店是绑定方',
+                'text' => '本单本品牌是绑定方',
             ];
         }
         return [
@@ -643,7 +643,7 @@ class ProfitDetailRepository
             'role_text' => '商户',
             'rate' => $data['merchant']['rate'] ?? null,
             'amount' => $data['merchant']['amount'] ?? null,
-            'text' => '本单本店为成交商户',
+            'text' => '本单本品牌为成交品牌',
         ];
     }
 

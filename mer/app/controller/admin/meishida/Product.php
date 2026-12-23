@@ -251,11 +251,7 @@ class Product extends BaseController
             ->field('attr_name,attr_values')->select()->toArray();
         $skus = Db::name('store_product_attr_value')->where('product_id', $pid)
             ->field('sku,unique,price,cost,stock,image,is_show')->order('value_id', 'asc')->select()->toArray();
-        $tiers = Db::name('product_tier_price')->where('product_id', $pid)->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->field('attr_unique,customer_type,min_qty,price')
-            ->order('attr_unique', 'asc')->order('min_qty', 'asc')
-            ->select()->toArray();
+        // 2026-12-23 取消多档位价：不再读取档位表（历史 1043 行保留归档），审核页按各规格售价展示
         $neg = ProductPublishGuardService::negativeProfitIssues($pid, $p);
 
         $content = (string)Db::name('store_product_content')->where('product_id', $pid)->value('content');
@@ -278,7 +274,6 @@ class Product extends BaseController
         $ruleCheck = ProductAuditRuleService::evaluate(ProductAuditRuleService::buildFacts($pid, array_merge($p, ['cate_name' => $cateName]), $ext, [
             'images' => $images,
             'skus' => $skus,
-            'tiers' => $tiers,
             'negative_profit' => $neg,
             'below_cost_approved' => $belowApproved,
             'content_text' => $contentText,
@@ -342,7 +337,7 @@ class Product extends BaseController
             'ext' => $extOut,
             'specs' => $specs,
             'skus' => $skus,
-            'tiers' => $tiers,
+            'tiers' => [],
             'negative_profit' => $neg,
             'below_cost_approved' => $belowApproved,
             // 商品级成本是否已填（布尔，不含金额）：无可见规格时页面显示“商品供货价已填/待补录”，避免误判缺成本

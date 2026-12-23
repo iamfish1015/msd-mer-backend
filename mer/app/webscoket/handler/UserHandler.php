@@ -253,12 +253,12 @@ class UserHandler
         if (!in_array($data['msn_type'], [1, 2, 3, 4, 5, 6, 7, 8, 100]))
             return app('json')->message('err_tip', '消息类型有误');
         if ($data['mer_id'] && !app()->make(MerchantRepository::class)->exists(intval($data['mer_id'])))
-            return app('json')->message('err_tip', '商户不存在');
+            return app('json')->message('err_tip', '品牌不存在');
         //if (!$data['mer_id'] && systemConfig('is_open_service') != 1)
         //    return app('json')->message('err_tip', '功能未开启');
         $service = app()->make(StoreServiceRepository::class)->getChatService($data['mer_id'], $result['uid']);
         if (!$service)
-            return app('json')->message('err_tip', '该商户暂无有效客服');
+            return app('json')->message('err_tip', '该品牌暂无有效客服');
         $data['msn'] = trim(strip_tags(htmlspecialchars_decode($data['msn'])));
         if (!$data['msn'])
             return app('json')->message('err_tip', '内容字符无效');

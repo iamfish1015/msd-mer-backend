@@ -192,14 +192,14 @@ class V6MerchantStaffService
         }
         $exists = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $uid)->find();
         if ($exists && (int)$exists['is_del'] === 0) {
-            throw new V6WriteException(409, 'DUPLICATE_MOBILE', '这个手机号已经是本店员工了，请在列表里直接编辑', [
+            throw new V6WriteException(409, 'DUPLICATE_MOBILE', '这个手机号已经是本品牌员工了，请在列表里直接编辑', [
                 'field' => 'mobile',
                 'uid' => $uid,
             ]);
         }
         $other = Db::name(self::STAFF)->where('uid', $uid)->where('is_del', 0)->where('mer_id', '<>', $merId)->find();
         if ($other) {
-            throw new V6WriteException(409, 'USER_BOUND_OTHER_STORE', '这个手机号已经加入其它商户，一个账号只能属于一家店', [
+            throw new V6WriteException(409, 'USER_BOUND_OTHER_STORE', '这个手机号已经加入其它品牌，一个账号只能属于一家店', [
                 'field' => 'mobile',
             ]);
         }
@@ -443,7 +443,7 @@ class V6MerchantStaffService
             throw new V6WriteException(404, 'STAFF_NOT_FOUND', '该员工不存在或已被移除');
         }
         if ((int)$row['mer_id'] !== $merId) {
-            throw new V6WriteException(403, 'CROSS_MERCHANT', '无权操作其它商户的员工', ['missing' => 'mer.scope']);
+            throw new V6WriteException(403, 'CROSS_MERCHANT', '无权操作其它品牌的员工', ['missing' => 'mer.scope']);
         }
         if (!$withDeleted && (int)$row['is_del'] === 1) {
             throw new V6WriteException(404, 'STAFF_NOT_FOUND', '该员工已停用，如需恢复请在「已停用」中启用');

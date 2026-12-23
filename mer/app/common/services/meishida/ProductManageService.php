@@ -284,21 +284,10 @@ class ProductManageService
             ];
         }
 
-        // 启用档位价（2026-12-16：按件数档位价，覆盖=存在启用的起订 1 件通用档）
-        // B2：为计算负毛利读取全部启用档位价（原仅 min_qty=1）；覆盖集合仍只认 min_qty=1，语义不变。
-        $tierRows = Db::name('product_tier_price')->whereIn('product_id', $ids)->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->field('product_id,attr_unique,min_qty,price')->select()->toArray();
+        // 2026-12-23 取消多档位价：列表不再读 eb_product_tier_price（历史数据保留归档），
+        // 档位覆盖/档位数一律视为「不适用」，负毛利只按各规格售价计算。
         $tierMap = [];
         $tierPriceMap = [];
-        foreach ($tierRows as $tr) {
-            $pid = (int)$tr['product_id'];
-            $unique = (string)($tr['attr_unique'] ?? '');
-            if ((int)($tr['min_qty'] ?? 0) === 1) {
-                $tierMap[$pid][$unique] = true;
-            }
-            $tierPriceMap[$pid][$unique][] = ['price' => (float)($tr['price'] ?? 0)];
-        }
 
         // SPU 状态（product_type=0/activity_id=0；任一在售=1，否则 0；无行=-1）
         $spuRows = Db::name('store_spu')->whereIn('product_id', $ids)->where('product_type', 0)->where('activity_id', 0)
@@ -330,29 +319,20 @@ class ProductManageService
         $extExists = ($r['ext_pid'] ?? null) !== null;
         $auditStatus = $extExists ? (int)($r['audit_status'] ?? 0) : self::AUDIT_NONE;
 
-        $skuSet = $skuMap[$pid]['uniques'] ?? [];
         $skuCount = (int)($skuMap[$pid]['count'] ?? 0);
-        $tierSet = $tierMap[$pid] ?? [];
         $skuRowsForPid = $skuMap[$pid]['rows'] ?? [];
         $tierPriceSetForPid = $tierPriceMap[$pid] ?? [];
-        // B2：档位数（原型「N 档」；可见 SKU 维度的最大启用档位条数；无 SKU 取档位组最大值）
-        $tierCount = $this->tierCount($skuSet, $tierPriceSetForPid);
+        // B2：档位数（原型「N 档」）；2026-12-23 取消多档位价后恒为 0
+        $tierCount = 0;
 
         $price = (float)($r['price'] ?? 0);
         $cost = (float)($r['cost'] ?? 0);
         $minPrice = (float)($r['min_price'] ?? 0);
         $isShow = (int)($r['is_show'] ?? 0);
 
-        $isTierRequired = ProductPublishGuardService::isTierRequired($r);
+        // 2026-12-23 取消多档位价：不再有「1 件档覆盖」这一缺项（一个规格一个价）
         $covered = 0;
-        if ($isTierRequired && $skuCount > 0) {
-            foreach ($skuSet as $u => $_v) {
-                if (isset($tierSet[$u])) {
-                    $covered++;
-                }
-            }
-        }
-        $missingTier = $isTierRequired && $skuCount > 0 && $covered < count($skuSet);
+        $missingTier = false;
 
         $spuStatus = $spuMap[$pid] ?? self::AUDIT_NONE;
 
@@ -496,30 +476,6 @@ class ProductManageService
         return $productCost > 0 && $price > 0 && $price < $productCost - 0.0001;
     }
 
-    /**
-     * 启用档位数（B2 增量；原型「档位 N 档」口径）：
-     *  - 有可见 SKU：对每个可见 SKU unique 取启用档位条数（该 SKU 无专属档位时回退 attr_unique='' 通用档），取最大值；
-     *  - 无可见 SKU：返回 0（「无规格」商品不展示档位数；与原型 skuCount=0 → tierCount=0 一致；
-     *    生产 516/517 存在 attr_unique='' 的孤立档位行，仍按 0 档展示，缺项由 flags=no_sku 表达）。
-     * 只统计 status=1 且 customer_type='restaurant' 的档位行（与负毛利/缺档位价同源）。
-     *
-     * @param array $skuUniques  可见 SKU unique 集合（unique => true）
-     * @param array $tierPriceMap attr_unique => [['price'=>float], ...]
-     */
-    private function tierCount(array $skuUniques, array $tierPriceMap): int
-    {
-        $max = 0;
-        if ($skuUniques) {
-            foreach ($skuUniques as $u => $_v) {
-                $cnt = count($tierPriceMap[$u] ?? ($tierPriceMap[''] ?? []));
-                if ($cnt > $max) {
-                    $max = $cnt;
-                }
-            }
-            return $max;
-        }
-        return 0;
-    }
 
     /** 应用「除状态外」的筛选：missing / quality_lt / price_risk / odd_online */
     private function applyNonStatusFilters(array $rows, array $filters): array
@@ -897,11 +853,15 @@ class ProductManageService
         $specs = Db::name('store_product_attr')->where('product_id', $productId)
             ->field('attr_name,attr_values')->select()->toArray();
 
+        // 规格级售卖单位 / 包装规格（两列未上时不 SELECT，逐 SKU 回退商品级，不 500）
+        $unitColsReady = SkuUnitService::available();
         $skuRows = Db::name('store_product_attr_value')->where('product_id', $productId)
-            ->field('value_id,sku,`unique`,detail,price,cost,ot_price,stock,bar_code,image,weight,volume,is_default_select,is_show')
+            ->field('value_id,sku,`unique`,detail,price,cost,ot_price,stock,bar_code,image,weight,volume,is_default_select,is_show'
+                . ($unitColsReady ? ',unit,box_spec' : ''))
             ->order('value_id', 'asc')->select()->toArray();
+        $unitFallback = (string)($p['unit_name'] ?? '');
+        $boxSpecFallback = (string)($ext['box_spec'] ?? '');
         $skus = [];
-        $uniqueToIndex = [];
         foreach ($skuRows as $si => $s) {
             $skuDetail = [];
             $rawDetail = $s['detail'] ?? '';
@@ -925,7 +885,6 @@ class ProductManageService
                     }
                 }
             }
-            $uniqueToIndex[(string)($s['unique'] ?? '')] = $si;
             $skus[] = [
                 'value_id' => (int)$s['value_id'],
                 'sku_index' => $si,
@@ -942,28 +901,13 @@ class ProductManageService
                 'volume' => (float)($s['volume'] ?? 0),
                 'is_default_select' => (int)($s['is_default_select'] ?? 0),
                 'is_show' => (int)($s['is_show'] ?? 0),
+                'unit' => SkuUnitService::unitOf($s, $unitFallback),
+                'box_spec' => SkuUnitService::boxSpecOf($s, $boxSpecFallback),
             ];
         }
 
-        $tierRows = Db::name('product_tier_price')->where('product_id', $productId)->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->field('attr_unique,customer_type,min_qty,price')
-            ->order('attr_unique', 'asc')->order('min_qty', 'asc')
-            ->select()->toArray();
+        // 2026-12-23 取消多档位价：编辑页不再回显档位（历史数据保留归档）
         $tiers = [];
-        foreach ($tierRows as $t) {
-            $ct = (string)($t['customer_type'] ?? '');
-            $tu = (string)($t['attr_unique'] ?? '');
-            $tiers[] = [
-                'attr_unique' => $tu,
-                'sku_unique' => $tu,
-                'sku_index' => $uniqueToIndex[$tu] ?? -1,
-                'customer_type' => $ct,
-                'customer_type_text' => '按件数',
-                'min_qty' => (int)($t['min_qty'] ?? 1),
-                'price' => number_format((float)($t['price'] ?? 0), 2, '.', ''),
-            ];
-        }
 
         $content = (string)Db::name('store_product_content')->where('product_id', $productId)->value('content');
         $contentText = '';
@@ -1930,7 +1874,7 @@ class ProductManageService
             throw new ValidateException('商品已通过审核，无需提交；如需修改请编辑后处理');
         }
         if ($st === self::AUDIT_REJECTED) {
-            throw new ValidateException('仅草稿可提交审核；已驳回请商户在小程序修改后重提');
+            throw new ValidateException('仅草稿可提交审核；已驳回请品牌在小程序修改后重提');
         }
         if ($st !== self::AUDIT_DRAFT) {
             throw new ValidateException('仅草稿可提交审核');

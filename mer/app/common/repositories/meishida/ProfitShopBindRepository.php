@@ -176,8 +176,8 @@ class ProfitShopBindRepository
         if ($code === '') throw new ValidateException('缺少店铺码');
         $row = Db::name(self::CODE)->where('code', $code)
             ->where('create_type', self::CODE_CREATE_TYPE)->find();
-        if (!$row) throw new ValidateException('店铺码不存在或已失效，请向商户重新索取');
-        if ((int)$row['status'] !== 1) throw new ValidateException('店铺码已停用（商户可能已重新生成），请向商户重新索取');
+        if (!$row) throw new ValidateException('店铺码不存在或已失效，请向品牌重新索取');
+        if ((int)$row['status'] !== 1) throw new ValidateException('店铺码已停用（品牌可能已重新生成），请向品牌重新索取');
         $merId = (int)$row['mer_id'];
         $mer = $this->merchantRow($merId);
         return [
@@ -207,12 +207,12 @@ class ProfitShopBindRepository
                 'expire_months' => $expireMonths,
                 'bind_timing' => '认证通过时生效（不追溯扫码时刻）',
                 'one_merchant_only' => true,
-                'tip' => '绑定后你在本店联盟内的订单，按联盟分润口径计（买家侧无感，不影响成交价）',
+                'tip' => '绑定后你在本品牌联盟内的订单，按联盟分润口径计（买家侧无感，不影响成交价）',
             ],
             'buyer_state' => 'guest',
             'action' => 'login',
             'action_text' => '登录后绑定',
-            'tip' => '扫码已识别商户，登录并完成采购资质认证后自动绑定',
+            'tip' => '扫码已识别品牌，登录并完成采购资质认证后自动绑定',
             'bind' => null,
             'cert' => null,
         ];
@@ -312,12 +312,12 @@ class ProfitShopBindRepository
                             'expired_at' => (string)($row['expired_at'] ?? ''),
                             'idempotent' => true,
                             'need_cert' => false,
-                            'tip' => '你已绑定本店',
+                            'tip' => '你已绑定本品牌',
                         ];
                     }
                     $other = $this->merchantRow((int)$row['bind_mer_id']);
                     throw new ValidateException(
-                        'ALREADY_BOUND:你已绑定【' . (string)$other['mer_name'] . '】，一个买家同时只能绑定 1 个商户，需平台解绑后才能绑定本店'
+                        'ALREADY_BOUND:你已绑定【' . (string)$other['mer_name'] . '】，一个买家同时只能绑定 1 个品牌，需平台解绑后才能绑定本品牌'
                     );
                 }
 
@@ -438,7 +438,7 @@ class ProfitShopBindRepository
                 'state_text' => self::STATE_TEXT[self::STATE_NONE],
                 'bind' => null,
                 'expire_months' => $this->expireMonths(),
-                'tip' => '未绑定任何商户店铺码',
+                'tip' => '未绑定任何品牌店铺码',
             ];
         }
         $info = $this->formatBind($row);
@@ -839,10 +839,10 @@ class ProfitShopBindRepository
 
     private function merchantRow(int $merId): array
     {
-        if ($merId <= 0) throw new ValidateException('缺少商户ID');
+        if ($merId <= 0) throw new ValidateException('缺少品牌ID');
         $mer = Db::name(self::MERCHANT)->where('mer_id', $merId)->where('is_del', 0)->find();
-        if (!$mer) throw new ValidateException('商户不存在或已关闭');
-        if ((int)$mer['status'] !== 1) throw new ValidateException('商户已停用');
+        if (!$mer) throw new ValidateException('品牌不存在或已关闭');
+        if ((int)$mer['status'] !== 1) throw new ValidateException('品牌已停用');
         return $mer;
     }
 

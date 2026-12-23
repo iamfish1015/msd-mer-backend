@@ -74,7 +74,13 @@ class Product extends BaseController
         $svc = app()->make(V6ProductService::class);
 
         // ===== 2026-12-22 B1：统一筛选/排序入参（契约 06-后端白名单说明.md §2）=====
-        $lf = new ListFilter((array)$this->request->param());
+        // 2026-12-23 B1：mer_id=0 在老调用里等于「不筛」（listParams 里是 !empty 判断）。
+        //   这里在进 ListFilter 之前就把它摘掉：既不报错，也不会在 filter_applied 里假装生效。
+        $src = (array)$this->request->param();
+        if (isset($src['mer_id']) && is_string($src['mer_id']) && trim($src['mer_id']) === '0') {
+            unset($src['mer_id']);
+        }
+        $lf = new ListFilter($src);
         $sort = $lf->sort(self::SORT_MAP, 'create_time', 'desc');
         if ($sort['error'] !== null) {
             $e = $sort['error'];
@@ -90,8 +96,27 @@ class Product extends BaseController
         $nameLike = $lf->text('name_like');
         $statusList = $lf->ints('status');
 
+        // 2026-12-23 B1 · 商户筛选（平台商品库）：
+        //   mer_id        精确匹配 p.mer_id（单值；多值/非整数 400）
+        //   mer_name_like 商户名模糊 —— Service 先查 eb_merchant 拿 mer_id 集合再 whereIn 子查询，
+        //                 不 JOIN 商户表（避免放大行数）；仍走 parameter binding，注入串只当值。
+        //   老参数 mer_name（无后缀）继续由 listParams() 读，未传 mer_name_like 时照旧生效。
+        $merIdList = $lf->ints('mer_id');
+        $merId = $merIdList ? (int)$merIdList[0] : null;
+        $rawMerNameLike = $this->request->param('mer_name_like', null);
+        $merNameLike = is_array($rawMerNameLike) ? null : $lf->text('mer_name_like');
+
         if (($e = $lf->firstError()) !== null) {
             return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+        if (count($merIdList) > 1) {
+            return V6Support::err(400, 'PARAM_INVALID', 'mer_id 只能传单个品牌 ID（多选请用品牌名模糊 mer_name_like 或分次查询）', ['field' => 'mer_id']);
+        }
+        if ($merId !== null && $merId <= 0) {
+            return V6Support::err(400, 'PARAM_INVALID', 'mer_id 需为正整数（品牌 ID ≥ 1）', ['field' => 'mer_id']);
+        }
+        if (is_array($rawMerNameLike)) {
+            return V6Support::err(400, 'PARAM_INVALID', 'mer_name_like 只能传单个字符串', ['field' => 'mer_name_like']);
         }
 
         // 商品库状态是**互斥页签**（待审/驳回/在售/下架各自一套派生口径），不支持多选。
@@ -122,6 +147,13 @@ class Product extends BaseController
         if ($statusList) {
             $overrides['status'] = (string)$statusList[0];
         }
+        // 2026-12-23 B1：商户筛选两个入参（归一后的值覆盖 listParams 的原始读取）
+        if ($merId !== null) {
+            $overrides['mer_id'] = $merId;
+        }
+        if ($merNameLike !== null) {
+            $overrides['mer_name_like'] = $merNameLike;
+        }
 
         $params = $this->listParams($sort, $overrides);
         $res = $svc->platformList($params);
@@ -145,11 +177,26 @@ class Product extends BaseController
 
         // 审核队列默认排序随 status 推导（已通过/已驳回按 audit_time 倒序；待审仍按等待时长降序）
         //   —— 前端传了 sort/order 就按白名单校验（非法值 400），不传就吃这里的默认值。
-        $status = (string)$this->request->param('status', '');
+        // 2026-12-23 B2：status 的「单值」与「多选」必须分开走，不能混一条通道：
+        //   · 单值 status=1/2/3/all 是页面页签的真实写法，`all` 甚至不是整数，
+        //     进 ints('status') 只会 400 →「全部」页签直接打不开；
+        //   · 就算不 400，单值被塞进 status_list 后 Service 侧 f['status'] 变成 -1，
+        //     连带丢掉：回显 status、待审三态计数 pass_summary、date_field 自动推导、
+        //     tab_counts 口径（实测页签计数会塌成当前状态）。
+        $rawStatusParam = $this->request->param('status', '');
+        $statusIsMulti = is_array($rawStatusParam)
+            || (is_string($rawStatusParam) && strpos($rawStatusParam, ',') !== false);
+        $status = $statusIsMulti ? '' : (string)$rawStatusParam;
         [$defaultSort, $defaultDir] = $this->defaultAuditSort($status);
 
         // ===== 2026-12-22 B1：统一筛选/排序入参 =====
-        $lf = new ListFilter((array)$this->request->param());
+        // 2026-12-23 B1：mer_id=0 在老调用里等于「不筛」（listParams 里是 !empty 判断）。
+        //   进 ListFilter 之前先摘掉：既不报错，也不会在 filter_applied 里假装生效。
+        $src = (array)$this->request->param();
+        if (isset($src['mer_id']) && is_string($src['mer_id']) && trim($src['mer_id']) === '0') {
+            unset($src['mer_id']);
+        }
+        $lf = new ListFilter($src);
         $sort = $lf->sort(self::AUDIT_SORT_MAP, $defaultSort, $defaultDir);
         if ($sort['error'] !== null) {
             $e = $sort['error'];
@@ -157,7 +204,34 @@ class Product extends BaseController
         }
 
         $nameLike = $lf->text('name_like');
-        $statusList = $lf->ints('status');
+        // 多选状态（status[]=1,3 / status=1,3）才走 IN；单值原样交给 Service 归一
+        $statusList = $statusIsMulti ? $lf->ints('status') : [];
+        if (!$statusIsMulti && trim($status) !== '') {
+            // 单值状态（含 all 这类非数字别名）由 Service 归一 → 在这里登记，避免 filter_ignored 误报
+            $lf->markApplied('status', strtolower(trim($status)));
+        }
+
+        // ===== 2026-12-23 B2：审核页四个筛选项改由 ListFilter 统一校验 + 登记 =====
+        //   以前是 param() 直读：值能过，但 filter_applied 里没有它们，filter_ignored 反而把
+        //   date_from/date_to 报成「后端没接」——前端会弹「这几项筛选没生效」，实际是生效的。
+        $merIdList = $lf->ints('mer_id');
+        $merId = $merIdList ? (int)$merIdList[0] : null;
+        $merName = $lf->text('mer_name');        // 商户名模糊；LIKE 通配转义在 Service::merIdsByName
+        $cateCodeRaw = $lf->text('cate_code');   // 分类码；2–8 位数字校验在 V6CategoryFilter::parseCode
+        $dFrom = $lf->dateFrom('date_from');
+        $dTo = $lf->dateTo('date_to');
+        $lf->dateRangeOk('date', $dFrom, $dTo);
+        $dateFieldRaw = trim((string)$this->request->param('date_field', ''));
+        if ($dateFieldRaw !== '') {
+            $lf->markApplied('date_field', $dateFieldRaw); // 取值合法性由 Service 归一（非法 400）
+        }
+        if (count($merIdList) > 1) {
+            return V6Support::err(400, 'PARAM_INVALID', 'mer_id 只能传单个品牌 ID（多选请用品牌名模糊 mer_name 或分次查询）', ['field' => 'mer_id']);
+        }
+        if ($merId !== null && $merId <= 0) {
+            return V6Support::err(400, 'PARAM_INVALID', 'mer_id 需为正整数（品牌 ID ≥ 1）', ['field' => 'mer_id']);
+        }
+
         // 提交时间 / 审核时间两段区间（契约名 submitted_from/to、audit_from/to）
         $subFrom = $lf->dateFrom('submitted_from');
         $subTo = $lf->dateTo('submitted_to');
@@ -180,6 +254,7 @@ class Product extends BaseController
         if ($nameLike !== null) {
             $overrides['keyword'] = $nameLike;
         }
+        // 日期区间优先级：audit_from/to（审核时间）> submitted_from/to（提交时间）> date_from/date_to（契约名）
         if ($audFrom !== null || $audTo !== null) {
             $overrides['date_from'] = $audFrom;
             $overrides['date_to'] = $audTo;
@@ -188,27 +263,41 @@ class Product extends BaseController
             $overrides['date_from'] = $subFrom;
             $overrides['date_to'] = $subTo;
             $overrides['date_field'] = 'submit_time';
+        } elseif ($dFrom !== null || $dTo !== null) {
+            $overrides['date_from'] = $dFrom;
+            $overrides['date_to'] = $dTo;
+        }
+        if ($merId !== null) {
+            $overrides['mer_id'] = $merId;
         }
 
         $params = $this->listParams($sort, $overrides);
-        $params['risk'] = (string)$this->request->param('risk', '');
+        $params['risk'] = trim((string)$this->request->param('risk', ''));
+        if ($params['risk'] !== '') {
+            $lf->markApplied('risk', $params['risk']);
+        }
         // 审核页专用筛选项（2026-12-20）
         $params['status'] = $status;
-        $params['mer_name'] = trim((string)$this->request->param('mer_name', ''));
-        $params['cate_code'] = trim((string)$this->request->param('cate_code', ''));
+        $params['mer_name'] = $merName ?? '';
+        $params['cate_code'] = $cateCodeRaw ?? '';
         // 2026-12-21 分类多值 + 含子类（cate_code 单值保留兼容；cate_ids 走平台分类树）
         $params['cate_codes'] = trim((string)$this->request->param('cate_codes', ''));
         $params['cate_ids'] = trim((string)$this->request->param('cate_ids', ''));
         $params['cate_id'] = (int)$this->request->param('cate_id', 0);
         $params['with_children'] = $this->request->param('with_children', '');
         if (!isset($overrides['date_from'])) {
-            $params['date_from'] = trim((string)$this->request->param('date_from', ''));
-            $params['date_to'] = trim((string)$this->request->param('date_to', ''));
-            $params['date_field'] = (string)$this->request->param('date_field', '');
+            $params['date_from'] = '';
+            $params['date_to'] = '';
+        }
+        if (!isset($overrides['date_field'])) {
+            $params['date_field'] = $dateFieldRaw;
         }
         // 2026-12-21 P0-3：三态筛选（approvable 可过 / reject 不可过 / confirm 需确认；空=不筛）
         //   非法值由 service 归一后返回 400 PARAM_INVALID（与其它筛选项同口径）
-        $params['state'] = (string)$this->request->param('state', '');
+        $params['state'] = trim((string)$this->request->param('state', ''));
+        if ($params['state'] !== '') {
+            $lf->markApplied('state', $params['state']);
+        }
         // 2026-12-22 B1：状态多选（status[]=1,3）→ service 用 IN 过滤
         $params['status_list'] = $statusList;
         $res = $svc->auditList($params);

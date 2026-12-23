@@ -26,7 +26,7 @@ class StaffPerm extends BaseController
     private function merId(): int
     {
         $merId = (int)$this->request->merId();
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         return $merId;
     }
 

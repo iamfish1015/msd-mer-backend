@@ -756,11 +756,11 @@ class BetaApplyController extends BaseController
         $row = Db::name('meishida_beta_apply')->where('id', $id)->find();
         if (!$row) return app('json')->fail('申请不存在');
         if ((int)$row['status'] !== 2 || (int)$row['mer_id'] <= 0) {
-            return app('json')->fail('该商户还未开通，请先打开详情点「审核通过并开通商户」');
+            return app('json')->fail('该品牌还未开通，请先打开详情点「审核通过并开通品牌」');
         }
         $merId = (int)$row['mer_id'];
         $mer = Db::name('merchant')->where('mer_id', $merId)->field('mer_id,mer_name,is_del')->find();
-        if (!$mer) return app('json')->fail('小程序商户不存在或已删除，请重新开通');
+        if (!$mer) return app('json')->fail('小程序品牌不存在或已删除，请重新开通');
 
         try {
             app()->make(MerchantContactRepository::class)->save($merId, [
@@ -803,13 +803,13 @@ class BetaApplyController extends BaseController
         $row = Db::name('meishida_beta_apply')->where('id', $id)->find();
         if (!$row) return app('json')->fail('记录不存在');
         $status = (int)$row['status'];
-        if ($status === 2 || (int)$row['mer_id'] > 0) return app('json')->fail('已开通商户不能退回，请使用商户下线流程');
+        if ($status === 2 || (int)$row['mer_id'] > 0) return app('json')->fail('已开通品牌不能退回，请使用品牌下线流程');
         if (!in_array($status, [0, 1], true)) return app('json')->fail('当前状态不能退回补件');
 
         $retStage = (int)$this->request->param('stage', 0);
         if (!in_array($retStage, [1, 2, 3], true)) return app('json')->fail('请选择退回阶段');
         $reason = trim((string)$this->request->param('reason', ''));
-        if (mb_strlen($reason) < 4) return app('json')->fail('请填写退回说明（至少 4 个字），让商户知道改什么');
+        if (mb_strlen($reason) < 4) return app('json')->fail('请填写退回说明（至少 4 个字），让品牌知道改什么');
         $itemsRaw = $this->request->param('items', []);
         $items = [];
         if (is_array($itemsRaw)) {
@@ -864,7 +864,7 @@ class BetaApplyController extends BaseController
         $copy = "【每食达入驻补件】\n" . ($items ? ('需补：' . implode('、', $items) . "\n") : '')
             . '说明：' . $reason . "\n"
             . '请登录 https://join.simadongpin.com/ 进入「入驻进度」补件后重新提交。';
-        return app('json')->success('已退回补件，等待商户补充后重新提交', [
+        return app('json')->success('已退回补件，等待品牌补充后重新提交', [
             'id' => $id, 'status' => 3, 'stage' => $retStage,
             'items' => $items, 'copy_text' => $copy, 'notify' => $notify,
         ]);
@@ -1206,7 +1206,7 @@ class BetaApplyController extends BaseController
         if ($status === 2) {
             $cur = Db::name('meishida_beta_apply')->where('id', $id)->field('mer_id')->find();
             if (!$cur || (int)$cur['mer_id'] <= 0) {
-                return app('json')->fail('该资料还未开通商户，请打开详情点「审核通过并开通商户」，不能直接标记完成');
+                return app('json')->fail('该资料还未开通品牌，请打开详情点「审核通过并开通品牌」，不能直接标记完成');
             }
         }
         $n = Db::name('meishida_beta_apply')->where('id', $id)->update(['status' => $status]);
@@ -1256,7 +1256,7 @@ class BetaApplyController extends BaseController
             if (trim((string)$row['phone']) === '') return app('json')->fail('快速通过需要账号手机号');
         }
         if ((int)$row['mer_id'] > 0) {
-            return app('json')->fail('该资料已开通商户，mer_id=' . (int)$row['mer_id']);
+            return app('json')->fail('该资料已开通品牌，mer_id=' . (int)$row['mer_id']);
         }
         // 兼容历史数据：status=2 但 mer_id=0（旧版“完成”按钮只改状态未开通），允许补开通
         if ((int)$row['status'] === 2) {
@@ -1266,10 +1266,10 @@ class BetaApplyController extends BaseController
 
         $uid = (int)$row['uid'];
         $phone = (string)$row['phone'];
-        if ($uid <= 0) return app('json')->fail('该资料未绑定账号，请让商户先注册后重新提交');
+        if ($uid <= 0) return app('json')->fail('该资料未绑定账号，请让品牌先注册后重新提交');
         $user = Db::name('user')->where('uid', $uid)->field('uid,phone,status')->find();
         if (!$user || (string)$user['phone'] !== $phone) {
-            return app('json')->fail('账号与资料手机号不一致，请让商户重新登录提交');
+            return app('json')->fail('账号与资料手机号不一致，请让品牌重新登录提交');
         }
         if ((int)$user['status'] !== 1) return app('json')->fail('该账号已停用');
         // 同一手机号已有商户：人工审核通过时更新现有商户，而不是被“账号已存在”卡住
@@ -1278,7 +1278,7 @@ class BetaApplyController extends BaseController
             $merId = (int)$existingAdmin['mer_id'];
             $merName = trim((string)$this->request->param('mer_name', $row['mer_name']));
             $merName = mb_substr($merName !== '' ? $merName : (string)$row['mer_name'], 0, 30);
-            if ($merName === '') return app('json')->fail('商户名称不能为空');
+            if ($merName === '') return app('json')->fail('品牌名称不能为空');
             Db::name('merchant')->where('mer_id', $merId)->update(['mer_name' => $merName, 'mer_phone' => $phone]);
             Db::name('meishida_beta_apply')->where('id', $id)->update([
                 'status' => 2,
@@ -1290,7 +1290,7 @@ class BetaApplyController extends BaseController
             $this->logApply($id, (int)$row['uid'], 'approve', (string)($this->admin['username'] ?? 'admin'), ['mer_id' => $merId, 'mode' => 'update_existing', 'fast' => $fast]);
             // P0-13：审核通过结果通知（站内 + 订阅消息；失败不影响开通主流程）
             $this->notifyApproveResult($row, $merId, $phone, true);
-            return app('json')->success(($fast ? '快速通过：' : '') . '该手机号已有商户 #' . $merId . '，已更新现有商户资料', [
+            return app('json')->success(($fast ? '快速通过：' : '') . '该手机号已有品牌 #' . $merId . '，已更新现有品牌资料', [
                 'mer_id' => $merId,
                 'mer_account' => $phone,
                 'mer_password' => '',
@@ -1299,12 +1299,12 @@ class BetaApplyController extends BaseController
             ]);
         }
         if (Db::name('meishida_merchant_staff')->where('uid', $uid)->where('is_del', 0)->count()) {
-            return app('json')->fail('该账号已绑定其他商户');
+            return app('json')->fail('该账号已绑定其他品牌');
         }
 
         $merName = trim((string)$this->request->param('mer_name', $row['mer_name']));
         $merName = mb_substr($merName !== '' ? $merName : (string)$row['mer_name'], 0, 30);
-        if ($merName === '') return app('json')->fail('商户名称不能为空');
+        if ($merName === '') return app('json')->fail('品牌名称不能为空');
         $categoryId = max(1, (int)$this->request->param('merchant_category_id', 1));
         $typeId = max(0, (int)$this->request->param('mer_type_id', 1));
         $regionId = max(0, (int)$this->request->param('region_id', 0));
@@ -1339,7 +1339,7 @@ class BetaApplyController extends BaseController
             $this->logApply($id, (int)$row['uid'], 'approve', (string)($this->admin['username'] ?? 'admin'), ['mer_id' => $merId]);
             // P0-13：审核通过结果通知（站内 + 订阅消息；失败不影响开通主流程）
             $this->notifyApproveResult($row, $merId, $phone, true);
-            return app('json')->success('商户已开通', [
+            return app('json')->success('品牌已开通', [
                 'mer_id' => $merId,
                 'mer_account' => $phone,
                 'mer_password' => '',
@@ -1413,7 +1413,7 @@ class BetaApplyController extends BaseController
             $this->logApply($id, (int)$row['uid'], 'approve', (string)($this->admin['username'] ?? 'admin'), ['mer_id' => (int)$result['mer_id'], 'fast' => $fast]);
             // P0-13：审核通过结果通知（站内 + 订阅消息；失败不影响开通主流程）
             $this->notifyApproveResult($row, (int)$result['mer_id'], (string)$result['mer_account'], false);
-        return app('json')->success($fast ? '快速通过：已先开通商户，其他资料可后补' : '审核通过并已开通商户', [
+        return app('json')->success($fast ? '快速通过：已先开通品牌，其他资料可后补' : '审核通过并已开通品牌', [
                 'mer_id' => (int)$result['mer_id'],
                 'mer_account' => (string)$result['mer_account'],
                 'mer_password' => (string)$result['mer_password'],

@@ -175,7 +175,7 @@ class ProductBatchProcessRepository extends BaseRepository
             throw new ValidateException('批量设置商品id为空，请检查');
         }
         if (empty($mer_id)) {
-            throw new ValidateException('商户id异常，请检查');
+            throw new ValidateException('品牌id异常，请检查');
         }
 
         $data = $this->validateData($type, $data);;

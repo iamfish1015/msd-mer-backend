@@ -410,7 +410,7 @@ class StoreOrder extends BaseController
         ];
         $data = $repository->getOptions($where)->toArray();
         $type = systemConfig('delivery_type') == 1 ? 'UU' : '达达';
-        if (empty($data)) return app('json')->fail('请前往商户后台添加'.$type.'发货点');
+        if (empty($data)) return app('json')->fail('请前往品牌后台添加'.$type.'发货点');
         return app('json')->success($data);
     }
 

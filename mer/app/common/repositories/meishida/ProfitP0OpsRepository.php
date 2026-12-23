@@ -467,7 +467,7 @@ class ProfitP0OpsRepository
         }
         if ((int)$row['mer_id'] !== $merId) {
             // 跨商户：403 TENANT_MISMATCH（与 V6MerchantAuthMiddleware 口径一致）
-            throw ProfitP0Caliber::err('TENANT_MISMATCH', '跨商户访问被拒绝', 403, 'change_id', ['missing' => 'mer.scope']);
+            throw ProfitP0Caliber::err('TENANT_MISMATCH', '跨品牌访问被拒绝', 403, 'change_id', ['missing' => 'mer.scope']);
         }
         if ((int)$row['status'] !== 1) {
             throw ProfitP0Caliber::err('STATE_CONFLICT', '变更单不在待确认状态', 409, 'change_id', [

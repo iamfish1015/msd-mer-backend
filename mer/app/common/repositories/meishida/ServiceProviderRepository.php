@@ -266,7 +266,7 @@ class ServiceProviderRepository
     {
         $merIds = $this->ownedMerIds($uid);
         if (!in_array($merId, $merIds, true)) {
-            throw new ValidateException('该商户不在你的服务范围内');
+            throw new ValidateException('该品牌不在你的服务范围内');
         }
         return app()->make(DistributorMerchantRepository::class)->save([
             'distributor_uid' => $distributorUid,
@@ -288,7 +288,7 @@ class ServiceProviderRepository
      */
     public function merchantApplySave(int $uid, array $data): array
     {
-        if (!$this->isProvider($uid)) throw new ValidateException('你还不是服务商，暂不能拓展商户');
+        if (!$this->isProvider($uid)) throw new ValidateException('你还不是服务商，暂不能拓展品牌');
         // 归属写入要求服务商角色绑定生效（MerchantOwnerRepository::save 会校验），缺绑定先拦，避免审核通过时才失败
         $bound = Db::name(self::BINDING)->where('uid', $uid)->where('role_key', 'service_provider')
             ->where('status', 1)->where('is_del', 0)->count();
@@ -298,21 +298,21 @@ class ServiceProviderRepository
         if ($merId <= 0 && $merName !== '') {
             $merId = (int)Db::name('merchant')->where('mer_name', $merName)->where('is_del', 0)->value('mer_id');
         }
-        if ($merId <= 0) throw new ValidateException('请填写商户ID或准确的商户名称');
+        if ($merId <= 0) throw new ValidateException('请填写品牌ID或准确的品牌名称');
         $merchant = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)
             ->field('mer_id,mer_name,mer_city,mer_phone')->find();
-        if (!$merchant) throw new ValidateException('商户不存在或已关闭');
+        if (!$merchant) throw new ValidateException('品牌不存在或已关闭');
 
         // 已是本人名下商户：直接返回（幂等，不重复申请）
         $owned = Db::name(self::OWNER)->where('mer_id', $merId)->where('owner_type', 'service_provider')
             ->where('owner_uid', $uid)->where('status', 1)->where('is_del', 0)->count();
-        if ($owned) throw new ValidateException('该商户已归属你名下，无需重复申请');
+        if ($owned) throw new ValidateException('该品牌已归属你名下，无需重复申请');
         // 同商户已有待审申请（任何服务商）：不重复受理，避免审核台重复
         $pending = Db::name(self::OWNER)->where('mer_id', $merId)->where('owner_type', 'service_provider')
             ->where('source', self::APPLY_SOURCE)->where('status', 0)->where('is_del', 0)->find();
         if ($pending) {
-            if ((int)$pending['owner_uid'] === $uid) throw new ValidateException('你已提交该商户的拓展申请，请等待平台审核');
-            throw new ValidateException('该商户已有服务商拓展申请待审核');
+            if ((int)$pending['owner_uid'] === $uid) throw new ValidateException('你已提交该品牌的拓展申请，请等待平台审核');
+            throw new ValidateException('该品牌已有服务商拓展申请待审核');
         }
         $remark = mb_substr(trim((string)($data['remark'] ?? '')), 0, 200);
         $now = date('Y-m-d H:i:s');

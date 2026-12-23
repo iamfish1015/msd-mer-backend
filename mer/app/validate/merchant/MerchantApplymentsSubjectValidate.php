@@ -51,14 +51,14 @@ class MerchantApplymentsSubjectValidate extends Validate
             if (empty($item['business_license_info']))return $this->error('营业执照信息');
             if (!$item['business_license_info']['license_copy'])return $this->error('营业执照照片');
             if (!$item['business_license_info']['license_number'])return $this->error('注册号/统一社会信用代码');
-            if (!$item['business_license_info']['merchant_name'])return $this->error('商户名称');
+            if (!$item['business_license_info']['merchant_name'])return $this->error('品牌名称');
             if (!$item['business_license_info']['legal_person'])return $this->error('个体户经营者/法定代表人姓名');
         } else {
             if (empty($item['certificate_info'])) return $this->error('组织机构代码信息');
             if (!$item['certificate_info']['cert_copy']) return $this->error('登记证书照片');
             if (!$item['certificate_info']['cert_type']) return $this->error('登记证书类型');
             if (!$item['certificate_info']['cert_number']) return $this->error('证书号');
-            if (!$item['certificate_info']['merchant_name']) return $this->error('商户名称');
+            if (!$item['certificate_info']['merchant_name']) return $this->error('品牌名称');
             if (!$item['certificate_info']['company_address']) return $this->error('注册地址');
             if (!$item['certificate_info']['legal_person']) return $this->error('法定代表人');
             if (!$item['certificate_info']['period_begin']) return $this->error('有效期限开始日期');
@@ -104,7 +104,7 @@ class MerchantApplymentsSubjectValidate extends Validate
 
     protected function validateBusinessInfo($item)
     {
-        if (!$item['merchant_shortname']) return $this->error('商户简称');
+        if (!$item['merchant_shortname']) return $this->error('品牌简称');
         if (!$item['service_phone']) return $this->error('客服电话');
         if (!isset($item['sales_info'])) return $this->error('经营场景');
         if (!$item['sales_info']['sales_scenes_type']) return $this->error('经营场景类型');

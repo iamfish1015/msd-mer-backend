@@ -38,7 +38,7 @@ class MerchantStaffController extends BaseController
         /** @var MerchantPermService $svc */
         $svc = app()->make(MerchantPermService::class);
         if (!$svc->canWithRow($staff, 'staff.perm.edit')) {
-            throw new ValidateException('仅商户管理员可管理员工');
+            throw new ValidateException('仅品牌管理员可管理员工');
         }
         return $staff;
     }
@@ -174,7 +174,7 @@ class MerchantStaffController extends BaseController
     {
         $code = trim((string)$this->request->param('code', ''));
         return app('json')->success(
-            '已加入商户，成为业务员 · 只读',
+            '已加入品牌，成为业务员 · 只读',
             $this->repository->bindStaff((int)$this->request->uid(), $code)
         );
     }

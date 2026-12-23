@@ -167,13 +167,13 @@ class FinancialRepository extends BaseRepository
         $form->setRule([
             [
                 'type' => 'span',
-                'title' => '商户名称：',
+                'title' => '品牌名称：',
                 'native' => false,
                 'children' => ["$merchant->mer_name"]
             ],
             [
                 'type' => 'span',
-                'title' => '商户ID：',
+                'title' => '品牌ID：',
                 'native' => false,
                 'children' => ["$merId"]
             ],
@@ -190,7 +190,7 @@ class FinancialRepository extends BaseRepository
             ],
             [
                 'type' => 'span',
-                'title' => '商户余额：',
+                'title' => '品牌余额：',
                 'native' => false,
                 'children' => ["$merchant->mer_money"]
             ],
@@ -690,13 +690,13 @@ class FinancialRepository extends BaseRepository
         $rule = [
             [
                 'type' => 'span',
-                'title' => '商户名称：',
+                'title' => '品牌名称：',
                 'native' => false,
                 'children' => [(string)$data['merchant']->mer_name]
             ],
             [
                 'type' => 'span',
-                'title' => '商户ID：',
+                'title' => '品牌ID：',
                 'native' => false,
                 'children' => [(string)$data['mer_id']]
             ],
@@ -995,7 +995,7 @@ class FinancialRepository extends BaseRepository
                 'pay_price' => $res['financial_account']->pay_price,
                 'refund_price' => $res['extract_money'],
                 'transaction_id'=> $order['transaction_id'],
-                'desc' => '商户保证金',
+                'desc' => '品牌保证金',
             ];
         }
         $has = $this->dao->getSearch([])

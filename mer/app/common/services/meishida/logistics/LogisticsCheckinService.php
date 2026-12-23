@@ -384,7 +384,7 @@ class LogisticsCheckinService
         $role = (string)($identity['role'] ?? 'merchant');
         $merId = (int)($identity['mer_id'] ?? 0);
         if ($merId <= 0) {
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '缺少商户身份，请重新登录');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '缺少品牌身份，请重新登录');
         }
         $out = [
             'role' => $role,
@@ -464,7 +464,7 @@ class LogisticsCheckinService
         $orderMer = (int)($order['mer_id'] ?? 0);
         if ((string)$identity['role'] !== 'courier') {
             if ($orderMer !== $merId) {
-                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能上报本商户的订单', ['orderSn' => (string)$order['order_sn']]);
+                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能上报本品牌的订单', ['orderSn' => (string)$order['order_sn']]);
             }
             return;
         }
@@ -472,7 +472,7 @@ class LogisticsCheckinService
         $ownerType = (string)($staff['owner_type'] ?? 'own');
         if ($ownerType === 'merchant_self') {
             if ((int)($staff['mer_id'] ?? 0) !== $orderMer) {
-                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能上报本商户的订单（跨商户已拒绝）', ['orderSn' => (string)$order['order_sn']]);
+                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能上报本品牌的订单（跨品牌已拒绝）', ['orderSn' => (string)$order['order_sn']]);
             }
             return;
         }
@@ -530,7 +530,7 @@ class LogisticsCheckinService
             $ok = Db::name('store_order')->where('logistics_batch_no', $batchNo)
                 ->where('city_delivery_type', 3)->where('is_del', 0)->where('mer_id', $merId)->count();
             if ((int)$ok === 0) {
-                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该批次没有本商户的订单，不能操作', ['batchNo' => $batchNo]);
+                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该批次没有本品牌的订单，不能操作', ['batchNo' => $batchNo]);
             }
             return;
         }

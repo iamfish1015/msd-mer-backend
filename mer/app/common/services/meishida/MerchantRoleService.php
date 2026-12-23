@@ -150,7 +150,7 @@ class MerchantRoleService
     public function save(int $merId, array $in, int $operatorId, string $operatorType = 'merchant_admin'): array
     {
         if ($merId <= 0) {
-            throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '商户参数错误');
+            throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '品牌参数错误');
         }
         $roleKey = strtolower(trim((string)($in['role_key'] ?? '')));
         $row = null;
@@ -207,7 +207,7 @@ class MerchantRoleService
             // 新增：生成 c_<mer>_<seq>，mer_id 落本店
             $customCount = (int)Db::name(self::ROLE)->where('mer_id', $merId)->where('is_del', 0)->count();
             if ($customCount >= self::MAX_CUSTOM_ROLES) {
-                throw $this->err(400, 'ROLE_LIMIT', '本店自定义角色最多 ' . self::MAX_CUSTOM_ROLES . ' 个，请先删除不用的角色', [
+                throw $this->err(400, 'ROLE_LIMIT', '本品牌自定义角色最多 ' . self::MAX_CUSTOM_ROLES . ' 个，请先删除不用的角色', [
                     'limit' => self::MAX_CUSTOM_ROLES,
                 ]);
             }
@@ -265,7 +265,7 @@ class MerchantRoleService
     /** @return array{role_key:string,deleted:bool} */
     public function delete(int $merId, string $roleKey, int $operatorId, string $operatorType = 'merchant_admin'): array
     {
-        if ($merId <= 0) throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '商户参数错误');
+        if ($merId <= 0) throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '品牌参数错误');
         $roleKey = strtolower(trim($roleKey));
         if ($roleKey === '') throw $this->err(400, 'ROLE_KEY_REQUIRED', '请选择要删除的角色');
         $tpl = Db::name(self::ROLE)->where('mer_id', 0)->where('role_key', $roleKey)->where('is_del', 0)->find();
@@ -301,7 +301,7 @@ class MerchantRoleService
      */
     public function copyTemplate(int $merId, string $templateKey, string $name, int $operatorId, string $operatorType = 'merchant_admin'): array
     {
-        if ($merId <= 0) throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '商户参数错误');
+        if ($merId <= 0) throw $this->err(400, 'MERCHANT_SCOPE_INVALID', '品牌参数错误');
         $templateKey = strtolower(trim($templateKey));
         if ($templateKey === '') throw $this->err(400, 'TEMPLATE_KEY_REQUIRED', '请选择要复制的平台模板');
         $tpl = Db::name(self::ROLE)->where('mer_id', 0)->where('role_key', $templateKey)->where('is_del', 0)->find();

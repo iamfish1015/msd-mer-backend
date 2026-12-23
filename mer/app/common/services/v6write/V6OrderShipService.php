@@ -56,7 +56,7 @@ class V6OrderShipService
         $orderId = (int)$order['order_id'];
         // 越权红线：只能发本店订单
         if ((int)$order['mer_id'] !== $merId) {
-            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权操作其它商户的订单', ['missing' => 'mer.scope']);
+            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权操作其它品牌的订单', ['missing' => 'mer.scope']);
         }
         if ((int)$order['paid'] !== 1) {
             throw new V6WriteException(409, 'ORDER_NOT_PAID', '订单未支付，不能发货', ['order_id' => $orderId]);

@@ -53,9 +53,8 @@ class SupplyCardAdapter
             $distanceText = self::distanceText($distance);
         }
 
-        $tier = $tiers ? $tiers[0] : null;
-        // 供应为「基础价 + 阶梯价」模型，与商品库「我的价」模型不同：
-        // 统一卡片只给「起价 + 阶梯提示」，不做客户类型价计算（供应表无该口径）。
+        // 2026-12-23 取消多档位价：卡片不再下发阶梯（tier_qty/tier_price 恒为 0），
+        // 前端拿到 0 即按「起价/规格售价」展示；price_tiers 仍作为供应原始字段原样透传（历史调用方兼容）。
         $priceText = $basePrice > 0 ? '¥' . self::money($basePrice) . ' 起' : '询价';
 
         return [
@@ -97,8 +96,8 @@ class SupplyCardAdapter
             'price' => $basePrice,
             'price_text' => $priceText,
             'price_label' => $basePrice > 0 ? '起价' : '询价',
-            'tier_qty' => $tier ? (float)($tier['min_qty'] ?? 0) : 0.0,
-            'tier_price' => $tier ? (float)($tier['unit_price'] ?? 0) : 0.0,
+            'tier_qty' => 0.0,
+            'tier_price' => 0.0,
             'moq_text' => $moq > 0 ? '起订 ' . self::qty($moq) . $unit : '一件起批',
             'unit_text' => $unit,
             'stock' => $qty,

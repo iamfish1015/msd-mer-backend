@@ -431,11 +431,11 @@ class ProductImportService
     {
         throw new ValidateException('批量导入模板升级中（档位价改为按件数），暂停导入；请先手工录入，等新模板上线后再用');
         if ($merId <= 0) {
-            throw new ValidateException('请选择归属商户（mer_id）');
+            throw new ValidateException('请选择归属品牌（mer_id）');
         }
         $merchant = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->find();
         if (!$merchant) {
-            throw new ValidateException('商户不存在或已删除');
+            throw new ValidateException('品牌不存在或已删除');
         }
 
         $validation = $this->validateRows($rows);
@@ -616,45 +616,32 @@ class ProductImportService
     }
 
     /**
-     * 规则④：档位价 —— 至少填一档、每档≥0.01、最多两位小数
-     * @return array customer_type => price(float)
+     * 规则④：售价 —— 2026-12-23 老板拍板取消多档位价后，导入模板的 4 个档位列
+     * （price_wholesale / price_chain / price_restaurant / price_canteen）一律忽略：
+     * 不校验、不落 eb_product_tier_price、不报错；售价改读单列 price / 售价(元)（新模板字段）。
+     * @return array 兼容旧返回结构：['single' => 售价] 或 []
      */
     private function checkPrices(array $row, array &$errors, array &$warnings): array
     {
-        $prices = [];
-        foreach (self::CUSTOMER_TYPES as $type => $label) {
-            $key = 'price_' . $type;
-            $value = (string)($row[$key] ?? '');
-            if ($value === '') {
-                continue;
-            }
-            if (!preg_match('/^\d+(\.\d{1,2})?$/', $value)) {
-                $errors[] = '档位价-'.$label.' 格式错误（须为数字，最多两位小数）';
-                continue;
-            }
-            $num = round((float)$value, 2);
-            if ($num < 0.01) {
-                $errors[] = '档位价-'.$label.' 必须 ≥ 0.01 元';
-                continue;
-            }
-            if ($num > 999999.99) {
-                $errors[] = '档位价-'.$label.' 过大（≤999999.99 元）';
-                continue;
-            }
-            $prices[$type] = $num;
+        $value = trim((string)($row['price'] ?? $row['售价(元)'] ?? $row['售价'] ?? ''));
+        if ($value === '') {
+            $warnings[] = '2026-12-23 起一个规格一个价：档位列已停用，若填写了旧档位列将被忽略';
+            return [];
         }
-        if (!$prices) {
-            $errors[] = '至少填写一档档位价，且价格 ≥ 0.01 元';
-        } elseif (count($prices) < count(self::CUSTOMER_TYPES)) {
-            $missing = [];
-            foreach (self::CUSTOMER_TYPES as $type => $label) {
-                if (!isset($prices[$type])) {
-                    $missing[] = $label;
-                }
-            }
-            $warnings[] = '缺少客户类型档位价：' . implode('、', $missing) . '（该类型买家暂无法报价）';
+        if (!preg_match('/^\d+(\.\d{1,2})?$/', $value)) {
+            $errors[] = '售价格式错误（须为数字，最多两位小数）';
+            return [];
         }
-        return $prices;
+        $num = round((float)$value, 2);
+        if ($num < 0.01) {
+            $errors[] = '售价必须 ≥ 0.01 元';
+            return [];
+        }
+        if ($num > 999999.99) {
+            $errors[] = '售价过大（≤999999.99 元）';
+            return [];
+        }
+        return ['single' => $num];
     }
 
     /** 规则⑤：图片 URL 只校验格式（http(s):// 或站内 / 开头），不发请求 */
@@ -870,6 +857,7 @@ class ProductImportService
         $now = date('Y-m-d H:i:s');
         $warnings = array_values((array)$vr['warnings']);
         $prices = (array)$d['prices'];
+        // 2026-12-23 取消多档位价：售价取单列（'single'），旧档位映射已忽略
         $price = $prices ? round((float)min($prices), 2) : 0.0;
         $name = (string)$d['store_name'];
 
@@ -1009,13 +997,11 @@ class ProductImportService
             if ($valueId > 0) {
                 Db::name(self::SKU_TABLE)->where('value_id', $valueId)->update($skuUpdate);
             }
-            if (count($skus) > 1) {
-                $warnings[] = '商品为多规格（' . count($skus) . ' 个 SKU），档位价仅写入首个 SKU';
-            }
+
         }
 
-        // 档位价：按「商品 + SKU」全量替换（只动本 SKU，避免清掉其他规格）
-        $this->saveTierPrices($productId, $skuUnique, $prices, max(1, (int)$d['once_min_count']));
+        // 2026-12-23 取消多档位价：导入不再写 eb_product_tier_price（档位列一律忽略，历史数据保留归档）
+
 
         // 冻品参数：规格型号 / 加工状态 / 新分类 code（P1 迁移前先落参数表）
         $this->saveAttrValue($productId, 'spec_model', '规格型号', (string)$d['spec_model'], 'basic', 1, 20, $now);
@@ -1041,37 +1027,6 @@ class ProductImportService
         ];
     }
 
-    /** 档位价全量替换：eb_product_tier_price（product_id + attr_unique 维度） */
-    private function saveTierPrices(int $productId, string $skuUnique, array $prices, int $minQty): void
-    {
-        if ($skuUnique === '') {
-            throw new ValidateException('SKU 唯一值缺失，无法写入档位价');
-        }
-        Db::name(self::TIER_TABLE)->where('product_id', $productId)
-            ->where('attr_unique', $skuUnique)->delete();
-        if (!$prices) {
-            return;
-        }
-        $version = (int)Db::name(self::TIER_TABLE)->max('price_version') + 1;
-        $rows = [];
-        foreach (self::CUSTOMER_TYPES as $type => $label) {
-            if (!isset($prices[$type])) {
-                continue;
-            }
-            $rows[] = [
-                'product_id' => $productId,
-                'attr_unique' => $skuUnique,
-                'customer_type' => $type,
-                'min_qty' => max(1, $minQty),
-                'price' => round((float)$prices[$type], 2),
-                'price_version' => $version,
-                'status' => 1,
-            ];
-        }
-        if ($rows) {
-            Db::name(self::TIER_TABLE)->insertAll($rows);
-        }
-    }
 
     /** 商品参数 upsert（attr_def 不存在则按 PortalProduct 口径自动建定义） */
     private function saveAttrValue(int $productId, string $attrKey, string $name, string $value,

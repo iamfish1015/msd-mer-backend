@@ -38,7 +38,7 @@ class ProfitController extends BaseController
     public function summary()
     {
         $merId = $this->merId();
-        if ($merId <= 0) return app('json')->fail('未绑定商户');
+        if ($merId <= 0) return app('json')->fail('未绑定品牌');
         return app('json')->success($this->calcRepo->summary($merId, (string)$this->request->param('month', '')));
     }
 
@@ -46,7 +46,7 @@ class ProfitController extends BaseController
     public function orders()
     {
         $merId = $this->merId();
-        if ($merId <= 0) return app('json')->fail('未绑定商户');
+        if ($merId <= 0) return app('json')->fail('未绑定品牌');
         return app('json')->success($this->calcRepo->listByMer(
             $merId,
             (int)$this->request->param('page', 1),
@@ -71,7 +71,7 @@ class ProfitController extends BaseController
     public function rule()
     {
         $merId = $this->merId();
-        if ($merId <= 0) return app('json')->fail('未绑定商户');
+        if ($merId <= 0) return app('json')->fail('未绑定品牌');
         $rule = $this->ruleRepo->resolve($merId);
         return app('json')->success($rule);
     }

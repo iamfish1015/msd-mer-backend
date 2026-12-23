@@ -69,7 +69,7 @@ class V6SettleAccountService
         $accounts = [];
         $tableOk = true;
         if ($merId <= 0) {
-            throw new V6WriteException(401, 'UNAUTHORIZED', '会话缺少商户身份，已拒绝查询');
+            throw new V6WriteException(401, 'UNAUTHORIZED', '会话缺少品牌身份，已拒绝查询');
         }
         try {
             $rows = Db::name(self::T_ACCOUNT)
@@ -145,13 +145,13 @@ class V6SettleAccountService
     public function save(int $merId, int $adminId, array $ctx, array $in): array
     {
         if ($merId <= 0) {
-            throw new V6WriteException(401, 'UNAUTHORIZED', '会话缺少商户身份，已拒绝保存');
+            throw new V6WriteException(401, 'UNAUTHORIZED', '会话缺少品牌身份，已拒绝保存');
         }
         if ($adminId <= 0) {
             throw new V6WriteException(401, 'UNAUTHORIZED', '未登录或登录已过期');
         }
         if (V6FinanceSupport::isTestMerchant($merId)) {
-            throw new V6WriteException(403, 'TEST_MERCHANT', '测试商户不允许配置收款账户', ['missing' => 'merchant.live']);
+            throw new V6WriteException(403, 'TEST_MERCHANT', '测试品牌不允许配置收款账户', ['missing' => 'merchant.live']);
         }
 
         $type = (int)($in['account_type'] ?? 0);
@@ -218,7 +218,7 @@ class V6SettleAccountService
             // 锁商户行：保证账户配置与余额/状态判定在一致快照上
             $mer = Db::name(self::T_MERCHANT)->where('mer_id', $merId)->field('mer_id,mer_name,status,is_del')->lock(true)->find();
             if (!$mer) {
-                throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '商户不存在');
+                throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '品牌不存在');
             }
             if ((int)$mer['is_del'] === 1 || (int)$mer['status'] !== 1) {
                 throw new V6WriteException(403, 'MERCHANT_DISABLED', '店铺已停用，不能配置收款账户');

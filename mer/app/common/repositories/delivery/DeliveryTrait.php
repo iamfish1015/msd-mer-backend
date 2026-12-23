@@ -60,7 +60,7 @@ trait DeliveryTrait
         if (!empty($config['level_stairs'])) {
             foreach ((array)$config['level_stairs'] as $level) {
                 if(!$level['add_distance']) {
-                    throw new ValidateException('商户阶梯配送费设置错误，阶梯增加距离不能为0');
+                    throw new ValidateException('品牌阶梯配送费设置错误，阶梯增加距离不能为0');
                 };
 
                 if ($distance >= $level['end_distance']) {

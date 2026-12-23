@@ -40,7 +40,7 @@ class MessageController extends BaseController
         // scope-batch（2026-12-20）：scoped 解析（显式 mer_id > 唯一绑定 > 唯一店主店 > 400），不再猜第一行
         $staff = app()->make(MerchantProductRepository::class)->scopedStaffRow($uid, $paramMerId > 0 ? $paramMerId : 0, false);
         $merId = (int)$staff['mer_id'];
-        if ($merId <= 0) throw new ValidateException('商家未绑定');
+        if ($merId <= 0) throw new ValidateException('品牌未绑定');
         $canReply = (int)$staff['role'] === 1;
         return app('json')->success(app()->make(MessageSummaryService::class)->merchantMp($uid, $merId, $canReply));
     }

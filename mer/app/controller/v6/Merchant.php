@@ -19,6 +19,7 @@
 
 namespace app\controller\v6;
 
+use app\common\services\meishida\ListFilter;
 use app\common\services\v6\V6BuyerAuthService;
 use app\common\services\v6\V6MerchantDisableService;
 use app\common\services\v6\V6MerchantApplyService;
@@ -30,6 +31,26 @@ use think\exception\ValidateException;
 
 class Merchant extends BaseController
 {
+    /**
+     * 排序白名单：请求值（前端列 key 或库列名）=> 服务端列名。
+     * 右值只来自这张常量表，请求给什么都不会被拼进 SQL。
+     */
+    private const SORT_MAP = [
+        'mer_id' => 'mer_id',
+        'merId' => 'mer_id',
+        'create_time' => 'create_time',
+        'createTime' => 'create_time',
+        'registerTime' => 'create_time',
+        'registeredAt' => 'create_time',
+        'mer_name' => 'mer_name',
+        'merName' => 'mer_name',
+        'name' => 'mer_name',
+        'sort' => 'sort',
+        'status' => 'status',
+        'commission_rate' => 'commission_rate',
+        'commissionRate' => 'commission_rate',
+    ];
+
     public function __construct(App $app)
     {
         parent::__construct($app);
@@ -44,22 +65,90 @@ class Merchant extends BaseController
     {
         return $this->run(function () {
             [$page, $pageSize] = V6Support::pageParams($this->request);
-            [$sort, $dir] = V6Support::sortField($this->request, ['mer_id', 'create_time', 'mer_name', 'sort', 'status'], 'mer_id', 'desc');
             $tab = strtolower(trim((string)$this->request->param('tab', 'all')));
             if (!in_array($tab, V6MerchantService::TABS, true)) {
                 return V6Support::err(400, 'PARAM_INVALID', 'tab 非法：仅支持 open / closed / pending / all', ['field' => 'tab']);
             }
+
+            // ===== 2026-12-23 B1：统一筛选/排序入参（同一份 ListFilter 口径）=====
+            $lf = new ListFilter((array)$this->request->param());
+
+            $sort = $lf->sort(self::SORT_MAP, 'mer_id', 'desc');
+            if ($sort['error'] !== null) {
+                $e = $sort['error'];
+                return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+            }
+
+            $nameLike = $lf->text('name_like');
+            $contactLike = $lf->text('contact_like');
+            $commissionMin = $lf->money('commission_rate_min');
+            $commissionMax = $lf->money('commission_rate_max');
+            $lf->rangeOk('commission_rate', $commissionMin, $commissionMax);
+
+            $from = $lf->dateFrom('register_from');
+            $to = $lf->dateTo('register_to');
+            $lf->dateRangeOk('register', $from, $to);
+
+            $statusList = $lf->ints('status');
+            foreach ($statusList as $s) {
+                if ($s !== 0 && $s !== 1) {
+                    return V6Support::err(400, 'PARAM_INVALID', 'status 仅支持 0（营业关闭）/ 1（营业开启）；派生态请用 state[]', ['field' => 'status']);
+                }
+            }
+            $stateList = array_map('strval', $lf->strs('state'));
+            foreach ($stateList as $s) {
+                if (!in_array($s, V6MerchantService::TABS, true)) {
+                    return V6Support::err(400, 'PARAM_INVALID', 'state 仅支持 open / closed / pending / all', ['field' => 'state']);
+                }
+            }
+            $cateIds = $lf->ints('cate_ids');
+            $cateId = $lf->num('cate_id');
+
+            if (($e = $lf->firstError()) !== null) {
+                return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+            }
+
+            // state[] 是多选、tab 是单选且各带一套派生 where：同时给会互相打架（相与成空集）。
+            // 多选优先，tab 回落 all —— 并在 filter_applied 里如实回显 tab=all。
+            if ($stateList) {
+                $tab = V6MerchantService::TAB_ALL;
+            }
+
+            // 老参数 keyword 兼容；name_like / contact_like 都给时按「姓名+联系方式」一并缩窄太绕，
+            // 这里取先给的那个（keyword 仍是既有的多列 OR 口径）
+            $keyword = $nameLike !== null ? $nameLike : trim((string)$this->request->param('keyword', ''));
+            if ($contactLike !== null) {
+                $keyword = $contactLike;
+            }
+
             /** @var V6MerchantService $svc */
             $svc = app()->make(V6MerchantService::class);
             $res = $svc->platformList([
                 'page' => [$page, $pageSize],
-                'sort' => [$sort, $dir],
+                'sort' => [$sort['field'], $sort['dir']],
                 'tab' => $tab,
-                'keyword' => trim((string)$this->request->param('keyword', '')),
-                'category_id' => (int)$this->request->param('category_id', 0),
+                'keyword' => $keyword,
+                'category_id' => (int)($cateId ?? 0) > 0 ? (int)$cateId : (int)$this->request->param('category_id', 0),
+                'cate_ids' => $cateIds,
+                'type_id' => (int)$this->request->param('type_id', 0),
                 'region_id' => (int)$this->request->param('region_id', 0),
+                'state_list' => $stateList,
+                'status_list' => $statusList,
+                'commission_rate_min' => $commissionMin,
+                'commission_rate_max' => $commissionMax,
+                'register_from' => $from,
+                'register_to' => $to,
+                'with_sum' => $this->request->param('with_sum', '1'),
             ]);
-            return V6Support::ok($res['data'], (array)$res['degraded']);
+
+            // 前端「我发了但后端没接」的可观测出口
+            $data = $res['data'];
+            if (is_array($data)) {
+                $meta = $lf->meta();
+                $data['filter_applied'] = $meta['filter_applied'];
+                $data['filter_ignored'] = $meta['filter_ignored'];
+            }
+            return V6Support::ok($data, (array)$res['degraded']);
         });
     }
 
@@ -76,7 +165,7 @@ class Merchant extends BaseController
             $svc = app()->make(V6MerchantService::class);
             $res = $svc->detail($merId, (int)($admin['level'] ?? 1) === 0);
             if (!empty($res['not_found'])) {
-                return V6Support::err(404, 'NOT_FOUND', '商户不存在或已删除', ['mer_id' => $merId]);
+                return V6Support::err(404, 'NOT_FOUND', '品牌不存在或已删除', ['mer_id' => $merId]);
             }
             return V6Support::ok($res['data'], (array)$res['degraded']);
         });

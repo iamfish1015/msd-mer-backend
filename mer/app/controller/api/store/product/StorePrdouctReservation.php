@@ -65,7 +65,7 @@ class StorePrdouctReservation extends BaseController
             return app('json')->fail('地址参数错误');
         }
         if (!$params['mer_id']) {
-            return app('json')->fail('商户参数错误');
+            return app('json')->fail('品牌参数错误');
         }
 
         return app('json')->success($this->repository->checkRange($uid, $params));

@@ -70,6 +70,8 @@ class V6MerchantService
 
     /**
      * @param array $params page/pageSize/keyword/tab/category_id/region_id/sort
+     *   + 2026-12-23 B1：name_like(→keyword)、status_list[]、state_list[]、
+     *     type_id/cate_ids[]、commission_rate_min|_max、register_from|_to、with_sum
      * @return array{data:array,degraded:array}
      */
     public function platformList(array $params): array
@@ -85,6 +87,8 @@ class V6MerchantService
         }
 
         $this->applyTab($q, (string)($params['tab'] ?? self::TAB_ALL));
+        // 2026-12-23 B1：状态多选（派生态）。与 tab 并存时取交集（tab 单选已够用，多选才走这里）
+        $this->applyStates($q, (array)($params['state_list'] ?? []));
 
         $keyword = trim((string)($params['keyword'] ?? ''));
         if ($keyword !== '') {
@@ -101,11 +105,51 @@ class V6MerchantService
         if (!empty($params['category_id'])) {
             $q->where('category_id', (int)$params['category_id']);
         }
+        // 2026-12-23 B1：分类多选（商户所属分类是单列，用 IN 即可，不涉及父子树）
+        $cateIds = array_values(array_filter(array_map('intval', (array)($params['cate_ids'] ?? []))));
+        if ($cateIds) {
+            $q->whereIn('category_id', $cateIds);
+        }
+        if (!empty($params['type_id'])) {
+            $q->where('type_id', (int)$params['type_id']);
+        }
         if (!empty($params['region_id'])) {
             $q->where('region_id', (int)$params['region_id']);
         }
+        // 2026-12-23 B1：原始营业开关 status[]（0 关 / 1 开）——与派生态 state[] 是两条不同的轴
+        $statusList = array_values(array_filter(array_map('intval', (array)($params['status_list'] ?? [])), static function ($v) {
+            return $v === 0 || $v === 1;
+        }));
+        if ($statusList) {
+            $q->whereIn('status', $statusList);
+        }
+        // 2026-12-23 B1：佣金率区间（eb_merchant.commission_rate，单位 %）
+        if (isset($params['commission_rate_min']) && $params['commission_rate_min'] !== null) {
+            $q->where('commission_rate', '>=', (float)$params['commission_rate_min']);
+        }
+        if (isset($params['commission_rate_max']) && $params['commission_rate_max'] !== null) {
+            $q->where('commission_rate', '<=', (float)$params['commission_rate_max']);
+        }
+        // 2026-12-23 B1：注册时间区间（eb_merchant.create_time）
+        if (!empty($params['register_from'])) {
+            $q->where('create_time', '>=', (string)$params['register_from']);
+        }
+        if (!empty($params['register_to'])) {
+            $q->where('create_time', '<=', (string)$params['register_to']);
+        }
 
         $total = (int)(clone $q)->count();
+
+        // 2026-12-23 B1：全量 summary（与列表同一组 where，不带 limit）
+        $summary = null;
+        if ((int)($params['with_sum'] ?? 1) !== 0) {
+            try {
+                $summary = $this->stateSummary($q, $total);
+            } catch (\Throwable $e) {
+                $summary = null;
+                $degraded[] = 'merchant.summary';
+            }
+        }
 
         [$sort, $dir] = $params['sort'];
         $rows = $q->field('mer_id,mer_name,real_name,mer_phone,mer_phone_tail,mer_address,mer_city,'
@@ -183,14 +227,76 @@ class V6MerchantService
             $degraded[] = 'merchant.tab_counts';
         }
 
+        $extra = [
+            'tab' => (string)($params['tab'] ?? self::TAB_ALL),
+            'tab_counts' => $tabCounts,
+            'sort' => ['field' => $sort, 'order' => $dir],
+            'caliber' => $this->caliber(),
+        ];
+        if ($summary !== null) {
+            $extra['summary'] = $summary;
+        }
+
         return [
-            'data' => V6Support::pageEnvelope($list, $total, $page, $pageSize, [
-                'tab' => (string)($params['tab'] ?? self::TAB_ALL),
-                'tab_counts' => $tabCounts,
-                'sort' => ['field' => $sort, 'order' => $dir],
-                'caliber' => $this->caliber(),
-            ]),
+            'data' => V6Support::pageEnvelope($list, $total, $page, $pageSize, $extra),
             'degraded' => array_values(array_unique($degraded)),
+        ];
+    }
+
+    /**
+     * 派生态多选（state[]=open,closed,pending → 与 caliber() 同一口径的 OR 组）。
+     * 不认识的态由控制器挡在 400，这里只处理已知值。
+     */
+    private function applyStates($q, array $states): void
+    {
+        $states = array_values(array_intersect(array_map('strval', $states), self::TABS));
+        $states = array_values(array_filter($states, static function ($s) {
+            return $s !== self::TAB_ALL;
+        }));
+        if (!$states) {
+            return;
+        }
+        $q->where(function ($sub) use ($states) {
+            foreach ($states as $i => $s) {
+                $fn = static function ($x) use ($s) {
+                    if ($s === self::TAB_OPEN) {
+                        $x->where('status', 1)->where('mer_state', 1);
+                    } elseif ($s === self::TAB_CLOSED) {
+                        $x->where('status', 0);
+                    } else { // pending
+                        $x->where('mer_state', 0);
+                    }
+                };
+                if ($i === 0) {
+                    $sub->where($fn);
+                } else {
+                    $sub->whereOr($fn);
+                }
+            }
+        });
+    }
+
+    /**
+     * 全量合计（同一组 where、不带 limit）：件数按派生态拆开，另给佣金率均值。
+     * 取不到时抛异常由调用方置 degraded，不拿 0 冒充。
+     */
+    private function stateSummary($q, int $total): array
+    {
+        $avg = null;
+        try {
+            $v = (clone $q)->avg('commission_rate');
+            $avg = $v === null ? null : round((float)$v, 2);
+        } catch (\Throwable $e) {
+            $avg = null;
+        }
+        return [
+            'merchant_count' => $total,
+            'open_count' => (int)(clone $q)->where('status', 1)->where('mer_state', 1)->count(),
+            'closed_count' => (int)(clone $q)->where('status', 0)->count(),
+            'pending_count' => (int)(clone $q)->where('mer_state', 0)->count(),
+            'avg_commission_rate' => $avg,
+            'scope' => 'full',
+            'note' => '筛选后全量合计（不受分页影响）',
         ];
     }
 

@@ -169,7 +169,7 @@ class ProductReservationRepository extends BaseRepository
         $merReservationInfo = merchantConfig($merId, ['range_type', 'radius', 'region', 'fence']);
         $merReservationInfo['mer_id'] = $merId;
         if (!$merReservationInfo['range_type']) {
-            throw new ValidateException('商户预约设置错误，请商家先配置服务范围');
+            throw new ValidateException('品牌预约设置错误，请品牌先配置服务范围');
         }
         $checkMethod = self::RANGE_TYPE_METHOD[$merReservationInfo['range_type']];
 
@@ -186,7 +186,7 @@ class ProductReservationRepository extends BaseRepository
     {
         $merchant = app()->make(MerchantRepository::class)->detail($merReservationInfo['mer_id'], null);
         if (!$merchant) {
-            throw new ValidateException('商户不存在，无法进行预约');
+            throw new ValidateException('品牌不存在，无法进行预约');
         }
         // 根据经纬度计算距离
         $distance = $this->getAddressDistance($merchant['lat'], $merchant['long'], $address);

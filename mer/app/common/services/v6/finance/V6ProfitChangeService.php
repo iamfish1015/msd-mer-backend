@@ -100,7 +100,7 @@ class V6ProfitChangeService
             throw new V6WriteException(400, 'PARAM_INVALID', 'type 仅支持 rate / line_create / line_update / line_delete', ['field' => 'type']);
         }
         if ($scope === 'merchant' && !in_array($type, self::MERCHANT_TYPES, true)) {
-            throw new V6WriteException(403, 'TYPE_NOT_ALLOWED', '商户端只能提交合作线变更（增/改/删），自然单平台比例由平台侧发起', ['field' => 'type']);
+            throw new V6WriteException(403, 'TYPE_NOT_ALLOWED', '品牌端只能提交合作线变更（增/改/删），自然单平台比例由平台侧发起', ['field' => 'type']);
         }
         $this->assertMerchantExists($merId);
 
@@ -128,13 +128,13 @@ class V6ProfitChangeService
             $existTypeNorm = in_array($existType, ['merchant', 'merchant_admin'], true) ? 'merchant' : 'admin';
             $sameApplicant = ($existTypeNorm === $opTypeNorm) && ((int)$exist['applicant_id'] === (int)$op['id']);
             if ((int)$exist['status'] === self::ST_PENDING) {
-                throw new V6WriteException(409, 'CHANGE_PENDING_EXISTS', '该商户已有待审核变更单，请先处理或撤销后再提交', [
+                throw new V6WriteException(409, 'CHANGE_PENDING_EXISTS', '该品牌已有待审核变更单，请先处理或撤销后再提交', [
                     'change_id' => (int)$exist['change_id'],
                     'change_no' => (string)$exist['change_no'],
                 ]);
             }
             if (!$sameApplicant) {
-                throw new V6WriteException(409, 'CHANGE_DRAFT_EXISTS', '该商户已有他人草稿，请先由本人提交或由超管撤销', [
+                throw new V6WriteException(409, 'CHANGE_DRAFT_EXISTS', '该品牌已有他人草稿，请先由本人提交或由超管撤销', [
                     'change_id' => (int)$exist['change_id'],
                     'change_no' => (string)$exist['change_no'],
                 ]);
@@ -191,7 +191,7 @@ class V6ProfitChangeService
         } catch (\Throwable $e) {
             // 唯一键（uk_pending/uk_change_no）冲突 → 409，不把 SQL 原文抛给前端
             Log::warning('[v6profit] change create conflict: ' . $e->getMessage());
-            throw new V6WriteException(409, 'CHANGE_PENDING_EXISTS', '该商户已有进行中的变更单，请刷新后查看', ['mer_id' => $merId]);
+            throw new V6WriteException(409, 'CHANGE_PENDING_EXISTS', '该品牌已有进行中的变更单，请刷新后查看', ['mer_id' => $merId]);
         }
         $row = $this->loadChange($id);
         $this->audit('profit.change.create', 'change.create', $row, $ctx, []);
@@ -771,7 +771,7 @@ class V6ProfitChangeService
         if ($type === self::TYPE_RATE) {
             $plan = Db::name(self::T_PLAN)->where('mer_id', $merId)->find();
             if (!$plan) {
-                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该商户还没有分润方案（eb_meishida_profit_plan 无行），请先初始化方案再改比例', ['mer_id' => $merId]);
+                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该品牌还没有分润方案（eb_meishida_profit_plan 无行），请先初始化方案再改比例', ['mer_id' => $merId]);
             }
             $rate = $this->parseRate($in['base_platform_rate'] ?? $in['platform_rate'] ?? null, 'base_platform_rate');
             $this->assertRate($rate, 0.0, self::RATE_PLATFORM_MAX, '平台比例', 'base_platform_rate');
@@ -798,7 +798,7 @@ class V6ProfitChangeService
             }
             $exist = Db::name(self::T_LINE)->where('mer_id', $merId)->where('distributor_uid', $uid)->where('status', 1)->find();
             if ($exist) {
-                throw new V6WriteException(409, 'LINE_EXISTS', '该职人在本店已有生效合作线，请改为修改', ['line_id' => (int)$exist['line_id']]);
+                throw new V6WriteException(409, 'LINE_EXISTS', '该职人在本品牌已有生效合作线，请改为修改', ['line_id' => (int)$exist['line_id']]);
             }
             $rates = $this->parseRates($in, 'platform_rate', 'distributor_rate');
             $after = [
@@ -828,7 +828,7 @@ class V6ProfitChangeService
         }
         $line = Db::name(self::T_LINE)->where('line_id', $lineId)->where('mer_id', $merId)->find();
         if (!$line) {
-            throw new V6WriteException(404, 'LINE_NOT_FOUND', '合作线不存在或不属于该商户', ['line_id' => $lineId]);
+            throw new V6WriteException(404, 'LINE_NOT_FOUND', '合作线不存在或不属于该品牌', ['line_id' => $lineId]);
         }
         if ((int)$line['status'] !== 1) {
             throw new V6WriteException(409, 'LINE_INACTIVE', '合作线已停用，不能修改/删除', ['line_id' => $lineId]);
@@ -888,7 +888,7 @@ class V6ProfitChangeService
         if ($type === self::TYPE_RATE) {
             $plan = Db::name(self::T_PLAN)->where('mer_id', $merId)->find();
             if (!$plan) {
-                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该商户分润方案已不存在，变更单不可生效', ['mer_id' => $merId]);
+                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该品牌分润方案已不存在，变更单不可生效', ['mer_id' => $merId]);
             }
             $rate = $this->parseRate($after['base_platform_rate'] ?? null, 'base_platform_rate');
             $this->assertRate($rate, 0.0, self::RATE_PLATFORM_MAX, '平台比例', 'base_platform_rate');
@@ -937,7 +937,7 @@ class V6ProfitChangeService
             $rate = $this->fmtRate($this->parseRate($after['base_platform_rate'] ?? null, 'base_platform_rate'));
             $plan = Db::name(self::T_PLAN)->where('mer_id', $merId)->lock(true)->find();
             if (!$plan) {
-                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该商户分润方案不存在，无法生效', ['mer_id' => $merId]);
+                throw new V6WriteException(409, 'MERCHANT_PLAN_MISSING', '该品牌分润方案不存在，无法生效', ['mer_id' => $merId]);
             }
             $affected = Db::name(self::T_PLAN)->where('mer_id', $merId)->update([
                 'base_platform_rate' => $rate,
@@ -1097,7 +1097,7 @@ class V6ProfitChangeService
         }
         $merchant = round(100.0 - $total, 2);
         if ($merchant < self::RATE_MERCHANT_MIN) {
-            throw new V6WriteException(400, 'RATE_OUT_OF_RANGE', '商户毛利不得低于 ' . self::RATE_MERCHANT_MIN . '%（当前 ' . $this->fmtRate($merchant) . '%）', [
+            throw new V6WriteException(400, 'RATE_OUT_OF_RANGE', '品牌毛利不得低于 ' . self::RATE_MERCHANT_MIN . '%（当前 ' . $this->fmtRate($merchant) . '%）', [
                 'field' => 'distributor_rate', 'merchant_rate' => $this->fmtRate($merchant),
             ]);
         }
@@ -1144,13 +1144,13 @@ class V6ProfitChangeService
                 throw new V6WriteException(401, 'UNAUTHORIZED', '未登录或登录已过期');
             }
             if (!empty($in['mer_id']) && (int)$in['mer_id'] !== $merId) {
-                throw new V6WriteException(403, 'TENANT_MISMATCH', '商户端只能操作本店合作线', ['missing' => 'mer.scope']);
+                throw new V6WriteException(403, 'TENANT_MISMATCH', '品牌端只能操作本品牌合作线', ['missing' => 'mer.scope']);
             }
             return $merId;
         }
         $merId = (int)($in['mer_id'] ?? 0);
         if ($merId <= 0) {
-            throw new V6WriteException(400, 'PARAM_INVALID', '缺少 mer_id（平台端须指定商户）', ['field' => 'mer_id']);
+            throw new V6WriteException(400, 'PARAM_INVALID', '缺少 mer_id（平台端须指定品牌）', ['field' => 'mer_id']);
         }
         return $merId;
     }
@@ -1160,13 +1160,13 @@ class V6ProfitChangeService
         try {
             $m = Db::name(self::T_MERCHANT)->where('mer_id', $merId)->find();
         } catch (\Throwable $e) {
-            throw new V6WriteException(503, 'DEPENDENCY_UNAVAILABLE', '商户服务暂不可用');
+            throw new V6WriteException(503, 'DEPENDENCY_UNAVAILABLE', '品牌服务暂不可用');
         }
         if (!$m) {
-            throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '商户不存在', ['mer_id' => $merId]);
+            throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '品牌不存在', ['mer_id' => $merId]);
         }
         if (isset($m['is_del']) && (int)$m['is_del'] !== 0) {
-            throw new V6WriteException(409, 'MERCHANT_CLOSED', '商户已关闭，不能变更分润', ['mer_id' => $merId]);
+            throw new V6WriteException(409, 'MERCHANT_CLOSED', '品牌已关闭，不能变更分润', ['mer_id' => $merId]);
         }
     }
 

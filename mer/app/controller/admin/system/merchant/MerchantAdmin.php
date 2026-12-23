@@ -74,7 +74,7 @@ class MerchantAdmin extends BaseController
             return app('json')->fail('两次密码输入不一致');
         $adminId = $this->repository->merchantIdByTopAdminId($id);
         if (!$adminId)
-            return app('json')->fail('商户不存在');
+            return app('json')->fail('品牌不存在');
         $data['pwd'] = $this->repository->passwordEncode($data['pwd']);
         unset($data['againPassword']);
         $this->repository->update($adminId, $data);

@@ -81,7 +81,7 @@ class M6RefundService
         $degradedDetail = [];
 
         if ($merId <= 0) {
-            return ['data' => null, 'error' => ['http' => 403, 'code' => 'TENANT_MISMATCH', 'message' => '缺少商户上下文', 'data' => ['missing' => 'mer.scope']], 'degraded' => []];
+            return ['data' => null, 'error' => ['http' => 403, 'code' => 'TENANT_MISMATCH', 'message' => '缺少品牌上下文', 'data' => ['missing' => 'mer.scope']], 'degraded' => []];
         }
 
         $page = max(1, (int)($params['page'] ?? 1));

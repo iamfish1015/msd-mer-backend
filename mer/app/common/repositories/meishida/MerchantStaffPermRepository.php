@@ -146,7 +146,7 @@ class MerchantStaffPermRepository
      */
     public function saveRole(int $merId, array $data, int $operatorUid): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         if (!$this->roleTableReady()) throw new ValidateException('权限模板表尚未初始化，请联系平台');
         /** @var \app\common\services\meishida\MerchantRoleService $roleSvc */
         $roleSvc = app()->make(\app\common\services\meishida\MerchantRoleService::class);
@@ -167,7 +167,7 @@ class MerchantStaffPermRepository
     /** 删除商户自建角色（仍有员工引用则拒绝；平台模板不可删） */
     public function deleteRole(int $merId, string $roleKey): void
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         if (!$this->roleTableReady()) throw new ValidateException('权限模板表尚未初始化');
         /** @var \app\common\services\meishida\MerchantRoleService $roleSvc */
         $roleSvc = app()->make(\app\common\services\meishida\MerchantRoleService::class);

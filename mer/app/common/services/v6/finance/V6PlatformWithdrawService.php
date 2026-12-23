@@ -213,7 +213,7 @@ class V6PlatformWithdrawService
         return $this->ok(V6FinanceSupport::pageEnvelope($list, $total, $page, $pageSize, [
             'summary' => $summary,
             'filters' => ['status' => $statusRaw],
-            'note' => '提现金额在商户申请时即从余额扣减；平台驳回时同事务退回余额；打款只登记凭证，不做自动转账。',
+            'note' => '提现金额在品牌申请时即从余额扣减；平台驳回时同事务退回余额；打款只登记凭证，不做自动转账。',
             'caliber' => V6FinanceSupport::profitCaliber([
                 'withdraw_source' => 'eb_financial（status 0待审核/1已通过/-1已驳回；financial_status=1 表示已打款）',
             ]),
@@ -235,7 +235,7 @@ class V6PlatformWithdrawService
         $reason = trim($reason);
         if (!$approve) {
             if ($reason === '') {
-                throw new V6WriteException(400, 'REASON_REQUIRED', '驳回必须填写原因（会展示给商户）', ['field' => 'reason']);
+                throw new V6WriteException(400, 'REASON_REQUIRED', '驳回必须填写原因（会展示给品牌）', ['field' => 'reason']);
             }
             if (mb_strlen($reason) < self::REJECT_REASON_MIN) {
                 throw new V6WriteException(400, 'REASON_REQUIRED', '驳回原因至少 ' . self::REJECT_REASON_MIN . ' 个字', ['field' => 'reason']);
@@ -284,11 +284,11 @@ class V6PlatformWithdrawService
                 // 驳回：同事务退回商户余额（与老后台 cancel() 同一语义），并复核余额增量
                 $mer = Db::name(self::T_MERCHANT)->where('mer_id', $merId)->field('mer_id,mer_money,is_del')->lock(true)->find();
                 if (!$mer) {
-                    throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '提现单所属商户不存在，无法退回余额', ['mer_id' => $merId]);
+                    throw new V6WriteException(404, 'MERCHANT_NOT_FOUND', '提现单所属品牌不存在，无法退回余额', ['mer_id' => $merId]);
                 }
                 $before = V6FinanceSupport::toCents($mer['mer_money']);
                 if ($before === null) {
-                    throw new V6WriteException(503, 'BALANCE_UNAVAILABLE', '商户余额暂不可读，驳回已回滚');
+                    throw new V6WriteException(503, 'BALANCE_UNAVAILABLE', '品牌余额暂不可读，驳回已回滚');
                 }
                 $want = $before + $cents;
                 /** @var MerchantRepository $merRepo */

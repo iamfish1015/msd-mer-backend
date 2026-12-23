@@ -337,14 +337,14 @@ class ProfitSimRules
         }
         if ($overStoreCap) {
             $warnings[] = ['code' => 'ratio_over_store_cap', 'level' => 'warn',
-                'message' => '本店业务员提成合计上限 ' . self::fmtNum($capRate) . '%（留存率 ' . self::fmtNum($retentionRate)
+                'message' => '本品牌业务员提成合计上限 ' . self::fmtNum($capRate) . '%（留存率 ' . self::fmtNum($retentionRate)
                     . '% × ' . self::fmtNum($maxRatioOfRetention * 100) . '%），其他业务员已分配 ' . self::fmtNum($allocated)
                     . '%，本次最多 ' . self::fmtNum($remaining) . '%；当前 ' . self::fmtNum($ratioInput)
                     . '% 保存会被后端拒绝，试算按 ' . self::fmtNum($effective) . '% 计'];
         }
         if ($ratioInput > 0 && $effective <= 0.0001) {
             $warnings[] = ['code' => 'no_remaining_cap', 'level' => 'warn',
-                'message' => '本店已分配比例已达上限，剩余可分配为 0%，本次试算业务员所得按 ¥0 计'];
+                'message' => '本品牌已分配比例已达上限，剩余可分配为 0%，本次试算业务员所得按 ¥0 计'];
         }
 
         // 金额（与结算同源：ProfitSimRules::staffAmountFor）
@@ -368,7 +368,7 @@ class ProfitSimRules
             $merchantRetain = round($retentionBefore - $staffAmount, 2);
             if ($computed['cap_hit']) {
                 $warnings[] = ['code' => 'order_cap_capped', 'level' => 'warn',
-                    'message' => '订单级上限 = 商户留存 ¥' . self::fmtMoney($retentionBefore) . ' × '
+                    'message' => '订单级上限 = 品牌留存 ¥' . self::fmtMoney($retentionBefore) . ' × '
                         . self::fmtNum($maxRatioOfRetention * 100) . '% = ¥' . self::fmtMoney($orderCapAmount)
                         . '，应发 ¥' . self::fmtMoney($wantAmount) . ' → 实发 ¥' . self::fmtMoney($staffAmount)];
             }
@@ -448,8 +448,8 @@ class ProfitSimRules
             'message' => '单销售员上限 ' . self::fmtNum($maxRate) . '%（硬上限 ' . self::fmtNum($maxRatePerStaff)
                 . '%，留存率 ' . self::fmtNum($retentionRate) . '% × ' . self::fmtNum($maxRatioOfRetention * 100)
                 . '%）；输入 ' . self::fmtNum($ratioInput) . '%' . ($overPerStaff ? ' → 超出，保存会被拒绝' : ' → 符合')];
-        $checks[] = ['code' => 'store_cap', 'label' => '本店合计上限', 'ok' => !$overStoreCap,
-            'message' => '本店合计上限 ' . self::fmtNum($capRate) . '%，其他业务员已分配 ' . self::fmtNum($allocated)
+        $checks[] = ['code' => 'store_cap', 'label' => '本品牌合计上限', 'ok' => !$overStoreCap,
+            'message' => '本品牌合计上限 ' . self::fmtNum($capRate) . '%，其他业务员已分配 ' . self::fmtNum($allocated)
                 . '%，剩余 ' . self::fmtNum($remaining) . '%；本次 ' . self::fmtNum($ratioInput) . '%'
                 . ($overStoreCap ? ' → 超出，保存会被拒绝' : ' → 符合')];
         $checks[] = ['code' => 'total_le_100', 'label' => '合计比例 ≤ 100%', 'ok' => !$over100,

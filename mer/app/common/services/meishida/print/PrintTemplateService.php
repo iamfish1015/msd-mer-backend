@@ -125,7 +125,7 @@ class PrintTemplateService
                 if ((int)$o['mer_id'] === $merId) { $hit = true; break; }
             }
             if (!$hit) {
-                throw new PrintException(PrintErrorCode::DOC_NOT_FOUND, '该批次没有本商户的单据');
+                throw new PrintException(PrintErrorCode::DOC_NOT_FOUND, '该批次没有本品牌的单据');
             }
         }
 
@@ -247,7 +247,7 @@ class PrintTemplateService
         }
         $merId = (int)($opt['mer_id'] ?? 0);
         if ($merId > 0 && (int)$order['mer_id'] !== $merId) {
-            throw new PrintException(PrintErrorCode::DOC_NOT_FOUND, '只能打印本商户的订单');
+            throw new PrintException(PrintErrorCode::DOC_NOT_FOUND, '只能打印本品牌的订单');
         }
         $merMap = $this->merchantNames([(int)$order['mer_id']]);
 

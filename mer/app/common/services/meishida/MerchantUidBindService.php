@@ -59,10 +59,10 @@ class MerchantUidBindService
     public function onMerchantApproved(int $merId, int $uid, string $phone = '', array $opts = []): array
     {
         if ($merId <= 0) {
-            throw new ValidateException('开通商户失败：商户 ID 无效');
+            throw new ValidateException('开通品牌失败：品牌 ID 无效');
         }
         if ($uid <= 0) {
-            throw new ValidateException('开通商户失败：入驻申请未绑定账号（uid=0），请让商户重新登录后提交');
+            throw new ValidateException('开通品牌失败：入驻申请未绑定账号（uid=0），请让品牌重新登录后提交');
         }
         $scene = (string)($opts['scene'] ?? self::SCENE_APPLY);
 
@@ -107,7 +107,7 @@ class MerchantUidBindService
     public function ensureOwnerStaff(int $merId, int $uid, array $opts = []): array
     {
         if ($merId <= 0 || $uid <= 0) {
-            throw new ValidateException('商户归属参数无效');
+            throw new ValidateException('品牌归属参数无效');
         }
         $exists = Db::name('meishida_merchant_staff')
             ->where('mer_id', $merId)->where('uid', $uid)->find();
@@ -235,11 +235,11 @@ class MerchantUidBindService
     {
         $row = Db::name('merchant_admin')->where('merchant_admin_id', $adminId)->find();
         if (!$row) {
-            throw new ValidateException('商户 PC 账号不存在');
+            throw new ValidateException('品牌 PC 账号不存在');
         }
         if ((int)$row['mer_id'] !== $merId) {
             // 防串店：一行 admin 只能属于一个 mer
-            throw new ValidateException('商户 PC 账号与商户不匹配');
+            throw new ValidateException('品牌 PC 账号与品牌不匹配');
         }
 
         $patch = [];
@@ -272,7 +272,7 @@ class MerchantUidBindService
             unset($patch['status']);
         }
         if ((int)$row['is_del'] !== 0) {
-            throw new ValidateException('商户 PC 账号已删除，不能绑定身份');
+            throw new ValidateException('品牌 PC 账号已删除，不能绑定身份');
         }
         if ($patch) {
             Db::name('merchant_admin')->where('merchant_admin_id', $adminId)->update($patch);

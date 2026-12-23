@@ -102,7 +102,7 @@ class ProductSeckill extends BaseController
         if(!$this->repository->CatExists($data['cate_id']))
             throw new ValidateException('平台分类不存在');
         if(isset($data['mer_cate_id']) && !$this->repository->merCatExists($data['mer_cate_id'],$this->request->merId()))
-            throw new ValidateException('不存在的商户分类');
+            throw new ValidateException('不存在的品牌分类');
 
         if($data['delivery_way'] == 2 && !$this->repository->merShippingExists($this->request->merId(),$data['temp_id']))
             throw new ValidateException('运费模板不存在');

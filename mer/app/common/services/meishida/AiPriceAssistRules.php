@@ -123,7 +123,8 @@ class AiPriceAssistRules
                 || mb_strpos($label, '半') !== false;
             $sct = self::normalizeCustomerType((string)($s['customer_type'] ?? ''));
             if ($sct === '') $sct = $ct;
-            $minQty = max(1, min(100000, (int)self::num($s['min_qty'] ?? 1, 1)));
+            // 2026-12-23 取消多档位价：一个规格一个建议售价，起订量维度不再参与建议
+            $minQty = self::MIN_QTY_BASIS;
             $unitCost = $isHalf ? $halfCost : $cost;
             $margin = ($unitCost > 0 && $price > 0) ? round(($price - $unitCost) / $price, 4) : null;
             if ($isHalf) $halfUsed = true;
@@ -504,11 +505,7 @@ class AiPriceAssistRules
         $word = self::skuWord($base);
         $basePrice = self::fmtNum((float)$base['price']);
         $s1 = $word . '按 ' . $targetPct . '% 毛利反推基准 ¥' . $basePrice;
-        $w = $analysis['wholesale'] ?? null;
-        if (is_array($w) && isset($w['discount_pct'])) {
-            $s1 .= '；二批渠道起订 ' . (int)$w['min_qty'] . ' 件 ¥' . self::fmtNum((float)$w['price'])
-                . '，毛利约 ' . self::fmtPct((float)($w['margin_pct'] ?? 0)) . '%';
-        }
+
 
         $belowCost = !empty($analysis['below_cost']);
         $belowRedline = !empty($analysis['below_redline']);
@@ -584,7 +581,7 @@ class AiPriceAssistRules
     {
         return implode("\n", [
             '你是餐饮冻品B2B平台的定价说明助手。只依据用户JSON中的数字解释系统已算出的建议价、毛利与站内同品类参考区间。',
-            '规则：1) 只能用输入JSON中出现的数字（价格/成本/毛利%/参考分位/样本数/起订量/红线85%），禁止编造新的价格、成本、毛利、折扣、竞品、行情、行业均价、销量或成交数据；',
+            '规则：1) 只能用输入JSON中出现的数字（价格/成本/毛利%/参考分位/样本数/红线85%），禁止编造新的价格、成本、毛利、折扣、竞品、行情、行业均价、销量或成交数据；',
             '2) 禁提商家名/品牌名/商品名/联系方式，禁承诺成交/销量/最低价/保证赚钱，禁“竞品/同行/市场价/行情/批发市场/电商平台”等比较；',
             '3) 只输出JSON：{"text":"1-2句说明，≤100字","risks":["1条注意，≤40字，不要加‘注意：’前缀"]}，不要Markdown/代码块/多余文字，全文≤180字；',
             '4) text说明基准价怎么来、让利后毛利变化，数字必须与输入一致；risks从红线/成本/半件估算/参考样本里选最相关一条；',
@@ -603,7 +600,6 @@ class AiPriceAssistRules
                 'sku' => ($s['sku_key'] ?? 'whole') === 'half' ? '半件' : '整件',
                 'customer_type' => (string)$s['customer_type'],
                 'customer_type_name' => self::customerTypeName((string)$s['customer_type']),
-                'min_qty' => (int)$s['min_qty'],
                 'price' => (float)$s['price'],
                 'margin_pct' => $s['margin_pct'],
             ];

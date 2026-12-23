@@ -714,7 +714,7 @@ class BetaApplyEditService
         }
         if (isset($changed['service_time'])) {
             if (!$contact) {
-                $skipped[] = ['field' => 'service_time', 'reason' => '未找到商户对外联系方式记录，未同步'];
+                $skipped[] = ['field' => 'service_time', 'reason' => '未找到品牌对外联系方式记录，未同步'];
                 $warnings[] = '服务时段未同步：未找到商户对外联系方式记录';
             } else {
                 $cur = (string)($contact['service_time'] ?? '');
@@ -722,21 +722,21 @@ class BetaApplyEditService
                     if ($cur !== (string)($after['service_time'] ?? '')) $contactPatch['service_time'] = (string)($after['service_time'] ?? '');
                     $syncedFields[] = 'service_time';
                 } else {
-                    $skipped[] = ['field' => 'service_time', 'reason' => '商户已自行设置对外服务时段，未覆盖'];
+                    $skipped[] = ['field' => 'service_time', 'reason' => '品牌已自行设置对外服务时段，未覆盖'];
                     $warnings[] = '服务时段未同步：商户已自行设置对外服务时段';
                 }
             }
         }
         if (isset($changed['phone'])) {
             if (!$contact) {
-                $skipped[] = ['field' => 'contact_phone', 'reason' => '未找到商户对外联系方式记录，未同步'];
+                $skipped[] = ['field' => 'contact_phone', 'reason' => '未找到品牌对外联系方式记录，未同步'];
             } else {
                 $cur = (string)($contact['contact_phone'] ?? '');
                 if ($cur === '' || $cur === (string)($before['phone'] ?? '')) {
                     if ($cur !== (string)($after['phone'] ?? '')) $contactPatch['contact_phone'] = (string)($after['phone'] ?? '');
                     $syncedFields[] = 'contact_phone';
                 } else {
-                    $skipped[] = ['field' => 'contact_phone', 'reason' => '商户对外联系电话已单独设置，未覆盖'];
+                    $skipped[] = ['field' => 'contact_phone', 'reason' => '品牌对外联系电话已单独设置，未覆盖'];
                     $warnings[] = '商户对外联系电话已单独设置，未同步为申请手机号';
                 }
             }
@@ -893,7 +893,7 @@ class BetaApplyEditService
 
         $merType = self::normalizeMerType((string)($v['mer_type'] ?? ''));
         if (!in_array($merType, self::MER_TYPES, true)) {
-            throw new ValidateException('商户类型仅支持：品牌方/工厂、品牌方、经销商');
+            throw new ValidateException('品牌类型仅支持：品牌方/工厂、品牌方、经销商');
         }
 
         $contact = trim((string)($v['contact_name'] ?? ''));

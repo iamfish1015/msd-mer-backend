@@ -14,6 +14,7 @@
 
 namespace app\controller\v6;
 
+use app\common\services\meishida\ListFilter;
 use app\common\services\v6\V6CategoryService;
 use app\common\services\v6\V6Support;
 use crmeb\basic\BaseController;
@@ -21,6 +22,21 @@ use think\App;
 
 class Category extends BaseController
 {
+    /** 排序白名单：请求值 => V6CategoryFilter::TREE_SORT 的 key（服务里再映射成库列名） */
+    private const SORT_MAP = [
+        'sort' => 'sort',
+        'cate_id' => 'cate_id',
+        'cateId' => 'cate_id',
+        'id' => 'cate_id',
+        'cate_name' => 'cate_name',
+        'name' => 'cate_name',
+        'is_show' => 'is_show',
+        'status' => 'is_show',
+        'level' => 'level',
+        'create_time' => 'create_time',
+        'createdAt' => 'create_time',
+    ];
+
     public function __construct(App $app)
     {
         parent::__construct($app);
@@ -29,11 +45,40 @@ class Category extends BaseController
     /** GET /v6/api/product/category/list */
     public function lst()
     {
+        // ===== 2026-12-23 B1：统一筛选/排序入参 =====
+        $lf = new ListFilter((array)$this->request->param());
+
+        $sort = $lf->sort(self::SORT_MAP, 'sort', 'asc');
+        if ($sort['error'] !== null) {
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        $nameLike = $lf->text('name_like');
+        $statusList = $lf->ints('status');
+        foreach ($statusList as $s) {
+            if ($s !== 0 && $s !== 1) {
+                return V6Support::err(400, 'PARAM_INVALID', 'status 仅支持 0（隐藏）/ 1（显示）', ['field' => 'status']);
+            }
+        }
+        $cateIds = $lf->ints('cate_ids');
+        $cateId = $lf->num('cate_id');
+
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
         $params = [
-            'keyword' => trim((string)$this->request->param('keyword', '')),
+            'keyword' => $nameLike !== null ? $nameLike : trim((string)$this->request->param('keyword', '')),
             'mer_id' => (int)$this->request->param('mer_id', V6CategoryService::PLATFORM_MER_ID),
-            'is_show' => $this->request->param('is_show', ''),
+            // 单值 is_show 只在没传 status[] 时生效
+            'is_show' => $statusList ? '' : $this->request->param('is_show', ''),
+            'is_show_in' => $statusList,
             'pid' => $this->request->param('pid', ''),
+            'cate_ids' => $cateId !== null && $cateId > 0 ? array_merge([$cateId], $cateIds) : $cateIds,
+            // 没传 sort 时不改默认次序（层级 → 排序号 → id）；传了走白名单列
+            'sort_field' => $sort['requested'] === '' ? '' : $sort['field'],
+            'sort_dir' => $sort['dir'],
             // 2026-12-21 分类树件数（老板口径：父类 = 自己 + 全部后代）：
             //   with_count=1（默认）返回 self_count/subtree_count/product_count(含子类)；
             //   scope=all|on_sale|pending|draft|rejected|approved 与列表页签同源；
@@ -49,7 +94,13 @@ class Category extends BaseController
             $e = (array)$res['error'];
             return V6Support::err((int)($e['http'] ?? 400), (string)($e['code'] ?? 'PARAM_INVALID'), (string)($e['message'] ?? '参数不合法'), $e['data'] ?? null);
         }
-        return V6Support::ok($res['data'], (array)$res['degraded']);
+        $data = $res['data'];
+        if (is_array($data)) {
+            $meta = $lf->meta();
+            $data['filter_applied'] = $meta['filter_applied'];
+            $data['filter_ignored'] = $meta['filter_ignored'];
+        }
+        return V6Support::ok($data, (array)$res['degraded']);
     }
 
     /**

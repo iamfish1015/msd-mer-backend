@@ -97,7 +97,7 @@ class CacheRepository extends BaseRepository
                 ['label' => '平台规则',        'key' => self::PLATFORM_RULE],
                 ['label' => '店铺入驻申请协议', 'key' => self::INTEGRAL_AGREE],
                 ['label' => '代理入驻申请协议', 'key' => self::CIRCLE_ENTRY_AGREE],
-                ['label' => '商户入驻申请协议', 'key' => self::BUSINESS_ENTRY_AGREE],
+                ['label' => '品牌入驻申请协议', 'key' => self::BUSINESS_ENTRY_AGREE],
             ]);
         }
         if (!$type) {

@@ -34,20 +34,23 @@ class AiProductFixFactsBuilder
     ];
 
     /**
-     * 合规必填项（与提交审核门禁同口径，2026-12-20 老板拍板 3 项）：净含量/保质期/贮存条件(storage←ext.storage_temp)；进口另需单证。
-     * 产地/生产商、生产许可证号（SC）、执行标准、包装图为选填，不计入 missing；产地/生产商作为「建议填写」项在事实中回传
-     * （compliance.suggested），供 AI 提示「建议补充、不阻断提交」；包装图仍作为建议项回传（has_packaging_image）。
+     * 合规必填项（与提交审核门禁同口径，2026-12-23 老板最终口径 2 项）：保质期/储存温度(storage←ext.storage_temp)；进口另需单证。
+     * 包装图、净含量、产地、生产商、生产许可证号（SC）、执行标准（含产品标准证号）、品种、品牌为选填，不计入 missing；
+     * 作为「建议填写」项在事实中回传（compliance.suggested），供 AI 提示「建议补充、不阻断提交」。
      */
     const COMPLIANCE_REQUIRED = [
-        'net_content' => '净含量',
         'shelf_life' => '保质期',
-        'storage' => '贮存条件',
+        'storage' => '储存温度（贮存条件）',
     ];
 
-    /** 合规「建议填写」项（选填，不阻断提交；2026-12-20 老板拍板产地/生产商改选填） */
+    /** 合规「建议填写」项（选填，不阻断提交；2026-12-23：除必填 3 项外全部选填） */
     const COMPLIANCE_SUGGESTED = [
+        'packaging_image' => '包装图',
+        'net_content' => '净含量',
         'origin' => '产地',
         'producer' => '生产商',
+        'license_no' => '生产许可证号（SC）',
+        'exec_standard' => '执行标准 / 产品标准号',
     ];
 
     /** UTF-8 安全截断（不依赖 mbstring，便于离线单测） */

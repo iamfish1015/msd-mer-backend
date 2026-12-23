@@ -46,7 +46,7 @@ class PrintController extends BaseController
     {
         try {
             $merId = $this->merId();
-            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录商户账号');
+            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录品牌账号');
             $where = $this->request->params(['keyword', 'purpose', 'status', 'online_status']);
             foreach ($where as $k => $v) { if ($v === null) $where[$k] = ''; }
             return PrintResponse::ok($this->devices->myDevices($merId, $where));
@@ -60,7 +60,7 @@ class PrintController extends BaseController
     {
         try {
             $merId = $this->merId();
-            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录商户账号');
+            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录品牌账号');
             [$page, $limit] = $this->getPage();
             $where = $this->request->params(['doc_no', 'doc_type', 'status', 'date_start', 'date_end']);
             foreach ($where as $k => $v) {
@@ -89,7 +89,7 @@ class PrintController extends BaseController
     {
         try {
             $merId = $this->merId();
-            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录商户账号');
+            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录品牌账号');
             $taskId = (int)$id;
             if ($taskId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '缺少任务 ID');
 
@@ -127,7 +127,7 @@ class PrintController extends BaseController
     {
         try {
             $merId = $this->merId();
-            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录商户账号');
+            if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录品牌账号');
             $in = $this->request->params(['doc_type', 'biz_type', 'biz_no', 'paper']);
             foreach ($in as $k => $v) {
                 if ($v === null) $in[$k] = '';

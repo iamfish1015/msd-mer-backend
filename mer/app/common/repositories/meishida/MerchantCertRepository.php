@@ -260,9 +260,9 @@ class MerchantCertRepository
             if (mb_strpos($e->getMessage(), 'MERCHANT_AMBIGUOUS') !== false) {
                 throw $e;
             }
-            throw new ValidateException('您还不是商家员工');
+            throw new ValidateException('您还不是品牌员工');
         }
-        if ($write && (int)$row['role'] !== 1) throw new ValidateException('仅商家管理员可提交认证');
+        if ($write && (int)$row['role'] !== 1) throw new ValidateException('仅品牌管理员可提交认证');
         return $row;
     }
 

@@ -44,8 +44,11 @@ class V6AuditSuggestService
         'audit_timeout' => ['审核超时', '已等待超过 24 小时，属超时件，建议优先处理'],
     ];
 
-    /** 必填合规字段（与 V6ProductService::COMPLIANCE_FIELDS 的 9 项必填一致） */
-    const REQUIRED_FIELDS = ['variety', 'brand_name', 'standard_no', 'shelf_life', 'storage_temp', 'exec_standard', 'producer', 'license_no', 'packaging_image'];
+    /** 必填合规字段 2 项（与 V6ProductService::COMPLIANCE_FIELDS 中 required=true 一致：保质期/储存温度） */
+    const REQUIRED_FIELDS = ['shelf_life', 'storage_temp'];
+
+    /** 选填合规字段（仅作参考回传给 AI，不参与「缺项」判定，措辞中性：未填（选填）） */
+    const OPTIONAL_FIELDS = ['packaging_image', 'exec_standard', 'producer', 'license_no', 'variety', 'brand_name'];
 
     /** 话术模板：结论倾向 → 模板 id（T10 通过 / T11 缺项整改 / T12 图文价格问题） */
     const SCRIPT_BY_VERDICT = [
@@ -337,6 +340,10 @@ class V6AuditSuggestService
             $label = (string)($compliance[$f]['label'] ?? $f);
             $required[$label] = !empty($compliance[$f]['filled']) ? '已填' : '未填';
         }
+        foreach (self::OPTIONAL_FIELDS as $f) {
+            $label = (string)($compliance[$f]['label'] ?? $f);
+            $aux[$label . '（选填）'] = $this->maskFieldValue($compliance[$f]['value'] ?? null);
+        }
         foreach (['origin' => '产地', 'net_content' => '净含量', 'box_spec' => '箱规', 'glaze_rate' => '包冰率'] as $f => $label) {
             $aux[$label] = $this->maskFieldValue($compliance[$f]['value'] ?? null);
         }
@@ -357,7 +364,6 @@ class V6AuditSuggestService
             '商品条码' => !empty($detail['bar_code']) ? '已填' : '未填',
             '商品图张数' => count((array)($detail['images'] ?? [])),
             '可售规格数' => count((array)($detail['sku_list'] ?? [])),
-            '档位价条数' => count((array)($detail['tier_prices'] ?? [])),
             '商品简介字数' => mb_strlen(trim((string)($detail['store_info'] ?? '')), 'UTF-8'),
             '已等待（小时）' => $waitHours,
             '质量分' => $detail['quality_score'] === null ? '未体检' : (int)$detail['quality_score'],

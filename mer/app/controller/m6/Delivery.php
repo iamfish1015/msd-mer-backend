@@ -108,7 +108,7 @@ class Delivery extends BaseController
         if ($merId <= 0) {
             return V6Support::unauthorized('未登录或登录已过期');
         }
-        return V6Support::err(501, 'NOT_IMPLEMENTED', '配送规则调整申请暂未开放：无申请表，且当前口径为「平台统一配置、商户只读」；如需申请请走平台运营', [
+        return V6Support::err(501, 'NOT_IMPLEMENTED', '配送规则调整申请暂未开放：无申请表，且当前口径为「平台统一配置、品牌只读」；如需申请请走平台运营', [
             'feature' => 'delivery.config.apply',
             'requires' => 'eb_meishida_delivery_apply（当前不存在）',
         ]);

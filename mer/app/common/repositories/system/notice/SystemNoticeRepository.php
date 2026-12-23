@@ -204,11 +204,11 @@ class SystemNoticeRepository extends BaseRepository
             $type_str = '全部';
         } else {
             // 商户类型错误，抛出异常
-            throw new ValidateException('商户类型有误');
+            throw new ValidateException('品牌类型有误');
         }
         // 如果没有有效的商户ID，抛出异常
         if (!count($ids)) {
-            throw new ValidateException('没有有效的商户信息');
+            throw new ValidateException('没有有效的品牌信息');
         }
         // 为通知数据添加type_str，并移除不需要的字段
         $data['type_str'] = $type_str;

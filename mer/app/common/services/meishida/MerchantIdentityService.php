@@ -151,7 +151,7 @@ class MerchantIdentityService
     {
         $shops = $this->shopsOfUid($uid);
         if (!$shops) {
-            throw new ValidateException('这个手机号还不是商户：请先用同一手机号提交入驻申请，审核通过后即可用它在电脑端登录');
+            throw new ValidateException('这个手机号还不是品牌：请先用同一手机号提交入驻申请，审核通过后即可用它在电脑端登录');
         }
 
         if ($merId <= 0) {
@@ -201,7 +201,7 @@ class MerchantIdentityService
         }
         $adminId = (int)($admin['merchant_admin_id'] ?? 0);
         if ($adminId <= 0) {
-            throw new ValidateException('商户 PC 账号不存在，请联系平台');
+            throw new ValidateException('品牌 PC 账号不存在，请联系平台');
         }
         if ((int)($admin['status'] ?? 1) !== 1) {
             throw new ValidateException('账号已关闭，请联系平台');
@@ -209,10 +209,10 @@ class MerchantIdentityService
 
         $merchant = Db::name('merchant')->where('mer_id', $merId)->find();
         if (!$merchant || (int)$merchant['is_del'] !== 0) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
         if ((int)$merchant['status'] !== 1) {
-            throw new ValidateException('商户已被锁定');
+            throw new ValidateException('品牌已被锁定');
         }
 
         // 与 MerchantAdminRepository::login() 的登录后置动作保持一致（last_time/login_count/last_ip）
@@ -226,7 +226,7 @@ class MerchantIdentityService
         $model = \app\common\model\system\merchant\MerchantAdmin::getInstance()
             ->where('merchant_admin_id', $adminId)->find();
         if (!$model) {
-            throw new ValidateException('商户 PC 账号加载失败');
+            throw new ValidateException('品牌 PC 账号加载失败');
         }
 
         $tokenInfo = app()->make(\app\common\repositories\system\merchant\MerchantAdminRepository::class)
@@ -363,7 +363,7 @@ class MerchantIdentityService
 
         $shops = $this->shopsOfUid($uid);
         if (!$shops) {
-            throw new ValidateException('该微信号还不是商户，请先用同一身份完成入驻');
+            throw new ValidateException('该微信号还不是品牌，请先用同一身份完成入驻');
         }
         if ($merId <= 0) {
             if (count($shops) > 1) {

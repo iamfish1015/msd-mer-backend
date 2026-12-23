@@ -41,10 +41,10 @@ class DistributorMerchantRepository
         $distributorUid = (int)($data['distributor_uid'] ?? 0);
         $merId = (int)($data['mer_id'] ?? 0);
         if ($distributorUid <= 0) throw new ValidateException('分销员 uid 必填');
-        if ($merId <= 0) throw new ValidateException('商户 ID 必填');
+        if ($merId <= 0) throw new ValidateException('品牌 ID 必填');
         $this->assertDistributor($distributorUid);
         if (!Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
 
         $existing = $this->active($distributorUid, $merId);

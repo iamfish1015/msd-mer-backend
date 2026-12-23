@@ -62,7 +62,7 @@ class V6KefuNoticeService
         if ($queue !== 'platform') {
             $perm = app()->make(V6PlatformPermService::class);
             if (!$perm->can($admin, 'kefu.merchant.monitor')) {
-                return V6RestSupport::deny('kefu.merchant.monitor', '查看商户客服队列需要权限码：kefu.merchant.monitor');
+                return V6RestSupport::deny('kefu.merchant.monitor', '查看品牌客服队列需要权限码：kefu.merchant.monitor');
             }
         }
 
@@ -383,7 +383,7 @@ class V6KefuNoticeService
         if ($merId > 0) {
             $perm = app()->make(V6PlatformPermService::class);
             if (!$perm->can($admin, 'kefu.merchant.monitor')) {
-                return V6RestSupport::deny('kefu.merchant.monitor', '查看商户会话需要权限码：kefu.merchant.monitor');
+                return V6RestSupport::deny('kefu.merchant.monitor', '查看品牌会话需要权限码：kefu.merchant.monitor');
             }
         }
         [$page, $pageSize] = V6RestSupport::pageParamsFromArray($p);
@@ -502,7 +502,7 @@ class V6KefuNoticeService
         if ($merId > 0) {
             $perm = app()->make(V6PlatformPermService::class);
             if (!$perm->can($admin, 'kefu.merchant.monitor')) {
-                return V6RestSupport::deny('kefu.merchant.monitor', '代回商户会话需要权限码：kefu.merchant.monitor');
+                return V6RestSupport::deny('kefu.merchant.monitor', '代回品牌会话需要权限码：kefu.merchant.monitor');
             }
             if (!$this->cfgFlag(self::CFG_PLATFORM_REPLY_MERCHANT)) {
                 return V6RestSupport::fail(409, 'PLATFORM_REPLY_NOT_ALLOWED',
@@ -835,7 +835,7 @@ class V6KefuNoticeService
                 // 1) 解析收件人
                 $receivers = $this->resolveReceivers($audience, $roleIds, $merIds);
                 if (empty($receivers['rows'])) {
-                    throw new V6WriteException(409, 'NO_RECIPIENT', '按当前条件没有可投递的收件人（账号/角色/商户均未命中）', [
+                    throw new V6WriteException(409, 'NO_RECIPIENT', '按当前条件没有可投递的收件人（账号/角色/品牌均未命中）', [
                         'audience' => $audience,
                         'skipped_mers' => $receivers['skipped_mers'],
                     ]);

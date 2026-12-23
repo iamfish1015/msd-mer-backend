@@ -99,7 +99,7 @@ class V6MerchantDisableService
         $row = $this->merchantRow($merId);
 
         if ((int)$row['status'] === 0) {
-            throw new V6WriteException(409, 'ALREADY_CLOSED', '该商户当前已是「停业/停用」状态（status=0），无需重复停用', [
+            throw new V6WriteException(409, 'ALREADY_CLOSED', '该品牌当前已是「停业/停用」状态（status=0），无需重复停用', [
                 'mer_id' => $merId,
                 'status_snapshot' => $this->snapshot($merId),
             ]);
@@ -158,8 +158,8 @@ class V6MerchantDisableService
         $state = $this->platformStateOf($merId);
         if (empty($state['disabled'])) {
             throw new V6WriteException(409, 'NOT_PLATFORM_DISABLED',
-                '该商户不是「平台停用中」状态（可能只是商户自己停业）：本接口只负责撤销平台停用，'
-                . '如需开门营业请让商户自己在店铺设置里开启', [
+                '该品牌不是「平台停用中」状态（可能只是品牌自己停业）：本接口只负责撤销平台停用，'
+                . '如需开门营业请让品牌自己在店铺设置里开启', [
                     'mer_id' => $merId,
                     'status_snapshot' => $this->snapshot($merId),
                 ]);
@@ -295,7 +295,7 @@ class V6MerchantDisableService
     {
         $row = Db::name('merchant')->where('mer_id', $merId)->find();
         if (!$row || (int)($row['is_del'] ?? 0) !== 0) {
-            throw new V6WriteException(404, 'NOT_FOUND', '商户不存在或已删除', ['mer_id' => $merId]);
+            throw new V6WriteException(404, 'NOT_FOUND', '品牌不存在或已删除', ['mer_id' => $merId]);
         }
         return $row;
     }

@@ -69,7 +69,7 @@ class Express extends BaseController
 
         $merId = $this->request->merId();
         if(!$merId) {
-            return app('json')->fail('商户不存在');
+            return app('json')->fail('品牌不存在');
         }
 
         return app('json')->success('修改成功', $this->repository->changeMerStatus($id, $merStatus, $merId));

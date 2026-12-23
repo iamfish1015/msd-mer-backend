@@ -296,7 +296,7 @@ class V6MerchantApplyService
 
         // ---- 参数前置校验（与老链路同口径，提前给出 400 而不是等 repo 抛异常）
         if (in_array($action, ['reject', 'sendback'], true) && mb_strlen($reason) < 4) {
-            return $this->fail(400, 'PARAM_INVALID', '驳回/退回补件必须填写原因（至少 4 个字，商户端可见）', ['field' => 'reason']);
+            return $this->fail(400, 'PARAM_INVALID', '驳回/退回补件必须填写原因（至少 4 个字，品牌端可见）', ['field' => 'reason']);
         }
         if ($action === 'sendback' && !in_array($stage, [1, 2, 3], true)) {
             return $this->fail(400, 'PARAM_INVALID', '退回补件必须指定阶段 stage ∈ 1/2/3', ['field' => 'stage']);

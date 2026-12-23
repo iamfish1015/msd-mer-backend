@@ -28,7 +28,7 @@ class Account extends BaseController
         try {
             $merId = (int)$this->request->merId();
             if ($merId <= 0) {
-                return app('json')->fail('商户身份无效，请重新登录');
+                return app('json')->fail('品牌身份无效，请重新登录');
             }
             $data = app()->make(MerchantAccountService::class)->summary($merId);
             return app('json')->success($data);

@@ -28,7 +28,7 @@ class MerchantVipRepository
     /** 保证金登记（线下）：status 0未登记 1已缴 2已退 */
     public function recordDeposit(int $merId, int $status, float $amount, string $operator = 'cli'): array
     {
-        if ($merId <= 0) throw new ValidateException('商家ID错误');
+        if ($merId <= 0) throw new ValidateException('品牌ID错误');
         if (!in_array($status, [0, 1, 2], true)) throw new ValidateException('保证金状态只能是 0未登记 / 1已缴 / 2已退');
         if ($amount < 0) throw new ValidateException('保证金金额不能为负');
         $this->ensureExt($merId);

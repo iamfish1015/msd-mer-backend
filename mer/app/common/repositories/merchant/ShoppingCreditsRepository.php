@@ -401,7 +401,7 @@ class ShoppingCreditsRepository extends BaseRepository
         Db::transaction(function () use ($merId, $amount, $linkNo, $linkType, $title) {
             $merchant = $this->merchantDao->query([])->where('mer_id', $merId)->lock(true)->find();
             if (!$merchant) {
-                throw new ValidateException('商户不存在');
+                throw new ValidateException('品牌不存在');
             }
             $exists = $this->moneyRecordDao->search()
                 ->where('mer_id', $merId)

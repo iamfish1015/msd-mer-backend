@@ -181,7 +181,7 @@ class GroupBuyRepository
             'group_floor' => round($pickupFloor * $groupMarkup, 2),
             'formula_text' => '提货价 ≥ max((成本+' . $formulaText . ')×' . $costMarkup
                 . ', 最低售价×' . $minDiscount . ')；团价 ≥ 提货价×' . $groupMarkup,
-            'note' => '提货价 ≥ max((成本+商户承担成本)×' . $costMarkup . ', 最低售价×' . $minDiscount
+            'note' => '提货价 ≥ max((成本+品牌承担成本)×' . $costMarkup . ', 最低售价×' . $minDiscount
                 . ')；团价 ≥ 提货价×' . $groupMarkup,
         ];
     }

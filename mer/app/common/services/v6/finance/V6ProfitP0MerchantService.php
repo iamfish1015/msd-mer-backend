@@ -45,7 +45,7 @@ class V6ProfitP0MerchantService
         $plan['platform_rate_readonly_tip'] = '平台分润比例由平台设置，商户端只读；如需调整请联系平台';
         $plan['apply_placeholder'] = [
             'enabled' => !empty($ctx['is_owner']),
-            'reason' => 'P0 阶段商户只可申请「加线 / 改职人比例 / 停线」；平台分润比例商户端只读，由平台设置',
+            'reason' => 'P0 阶段品牌只可申请「加线 / 改职人比例 / 停线」；平台分润比例品牌端只读，由平台设置',
             'api' => 'POST /m6/api/profit/plan/apply',
             'allowed_change_types' => ['line_create', 'line_update', 'line_delete'],
             'denied_change_types' => ['rate'],
@@ -74,14 +74,14 @@ class V6ProfitP0MerchantService
         // 平台/联盟分润比例【商户端只读】（老板 2026-12-21 拍板，决策链 D-20261220-25；作废「商户可自定义」）：
         // 'rate'（申请调平台比例）本入口下线，商户只可申请「加线 / 改职人比例 / 停线」。
         if ($changeType === 'rate') {
-            throw ProfitP0Caliber::err('PLATFORM_RATE_READONLY', '平台分润比例由平台设置，商户端只读；如需调整请联系平台', 400, 'change_type', [
+            throw ProfitP0Caliber::err('PLATFORM_RATE_READONLY', '平台分润比例由平台设置，品牌端只读；如需调整请联系平台', 400, 'change_type', [
                 'platform_rate_readonly' => true,
                 'allowed_change_types' => ['line_create', 'line_update', 'line_delete'],
             ]);
         }
         $typeMap = ['line_create' => 'line_create', 'line_update' => 'line_update', 'line_delete' => 'line_delete'];
         if (!isset($typeMap[$changeType])) {
-            throw ProfitP0Caliber::err('PARAM_INVALID', 'change_type 仅支持 line_create/line_update/line_delete（平台分润比例商户端只读）', 400, 'change_type');
+            throw ProfitP0Caliber::err('PARAM_INVALID', 'change_type 仅支持 line_create/line_update/line_delete（平台分润比例品牌端只读）', 400, 'change_type');
         }
         $reason = trim((string)($in['reason'] ?? ''));
         if (mb_strlen($reason) < 4) {
@@ -96,7 +96,7 @@ class V6ProfitP0MerchantService
         $p = $in['platform_rate'] ?? null;
         if ($p !== null && $p !== '' && abs((float)$p - (float)$nat['platform_rate']) > 1e-9) {
             // 显式拒付（不做静默忽略：否则前端会误以为改成功了）
-            throw ProfitP0Caliber::err('PLATFORM_RATE_READONLY', '平台分润比例由平台设置，商户端只读；如需调整请联系平台', 400, 'platform_rate', [
+            throw ProfitP0Caliber::err('PLATFORM_RATE_READONLY', '平台分润比例由平台设置，品牌端只读；如需调整请联系平台', 400, 'platform_rate', [
                 'platform_rate_readonly' => true,
                 'platform_rate_current' => $platformRateNow,
             ]);
@@ -124,7 +124,7 @@ class V6ProfitP0MerchantService
         // 进行中变更单互斥（fail-fast，避免进入 Service 再报）
         $pendingChanges = $this->repo->merchantPendingChanges($merId);
         if ($pendingChanges) {
-            throw ProfitP0Caliber::err('CHANGE_PENDING_EXISTS', '该商户已有待审核变更单，请先处理或撤销', 409, 'mer_id', [
+            throw ProfitP0Caliber::err('CHANGE_PENDING_EXISTS', '该品牌已有待审核变更单，请先处理或撤销', 409, 'mer_id', [
                 'change_id' => (int)$pendingChanges[0]['change_id'],
                 'change_no' => (string)$pendingChanges[0]['change_no'],
             ]);
@@ -191,7 +191,7 @@ class V6ProfitP0MerchantService
                 'merchant_cents' => ($l === null || $l === '')
                     ? null
                     : 10000 - (int)round(10000 * (float)$nat['platform_rate'] / 100) - (int)round(10000 * (float)$l / 100),
-                'note' => '以毛利 G=100.00 元举例；平台比例取当前生效值（商户端只读），合作线比例按提交值测算；尾差归平台（决策#4）',
+                'note' => '以毛利 G=100.00 元举例；平台比例取当前生效值（品牌端只读），合作线比例按提交值测算；尾差归平台（决策#4）',
             ],
             'caliber' => ProfitP0Caliber::block(),
         ], [], []);

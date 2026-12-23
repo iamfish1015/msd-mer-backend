@@ -170,7 +170,7 @@ class ProfitExternalRepository
         }
         $remark = trim($remark);
         if ($auditStatus === self::AUDIT_REJECT && $remark === '') {
-            throw new ValidateException('驳回必须写原因（商户要照着改）');
+            throw new ValidateException('驳回必须写原因（品牌要照着改）');
         }
         // 审核通过前再校验一次比例（区间可能在商户提交后被平台改小）
         if ($auditStatus === self::AUDIT_PASS) {
@@ -262,7 +262,7 @@ class ProfitExternalRepository
     public function create(int $merId, int $operatorId, array $data): array
     {
         if ($merId <= 0) {
-            throw new ValidateException('未绑定商户，不能发起对外合作');
+            throw new ValidateException('未绑定品牌，不能发起对外合作');
         }
         if (!$this->tableReady()) {
             throw new ValidateException('「对外合作」数据表还没部署，暂时不能发起');
@@ -297,7 +297,7 @@ class ProfitExternalRepository
             $isOwnStaff = Db::name('meishida_merchant_staff')
                 ->where('mer_id', $merId)->where('uid', $staffUid)->count();
             if ($isOwnStaff > 0) {
-                throw new ValidateException('该职人已经是本店员工，请走「我的联盟 / 内部合作线」，不要签对外合作');
+                throw new ValidateException('该职人已经是本品牌员工，请走「我的联盟 / 内部合作线」，不要签对外合作');
             }
         } catch (ValidateException $e) {
             throw $e;
@@ -368,7 +368,7 @@ class ProfitExternalRepository
         }
         $row = Db::name(self::TABLE)->where('id', $id)->where('mer_id', $merId)->find();
         if (!$row) {
-            throw new ValidateException('这条对外合作不存在，或不属于本店');
+            throw new ValidateException('这条对外合作不存在，或不属于本品牌');
         }
         $status = (int)$status === 1 ? 1 : 0;
         if ($status === 1 && (int)$row['audit_status'] !== self::AUDIT_PASS) {

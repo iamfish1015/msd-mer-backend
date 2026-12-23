@@ -73,8 +73,8 @@ class DistributorApplyController extends BaseController
         // scope-batch（2026-12-20）：scoped 解析（写审核按解析出的店过滤，跨店 id → 同「申请不存在」）
         $staff = app()->make(MerchantProductRepository::class)
             ->scopedStaffRow((int)$this->request->uid(), (int)$this->request->param('mer_id', 0), false);
-        if ((int)$staff['role'] !== 1) throw new ValidateException('仅商户管理员可审核');
-        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('未绑定商户');
+        if ((int)$staff['role'] !== 1) throw new ValidateException('仅品牌管理员可审核');
+        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('未绑定品牌');
         return $staff;
     }
 }

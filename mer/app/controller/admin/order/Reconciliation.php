@@ -67,7 +67,7 @@ class Reconciliation extends BaseController
     {
         // 检查商户是否存在，如果不存在则返回错误信息
         if (!app()->make(MerchantRepository::class)->merExists($id))
-            return app('json')->fail('商户不存在');
+            return app('json')->fail('品牌不存在');
 
         // 从请求中获取参数，包括订单相关和退款相关的信息
         $data = $this->request->params([

@@ -220,7 +220,7 @@ class Common extends BaseController
         $id = $this->request->param('pid/d');
         $merId = $this->request->param('mer_id/d',0);
         $_merId = Cache::get('scan_mer_'.$token);
-        if ($merId != $_merId) return app('json')->fail('商户ID错误，请重新扫码上传');
+        if ($merId != $_merId) return app('json')->fail('品牌ID错误，请重新扫码上传');
         $name = $this->request->param('name/s');
         $file = $this->request->file($field);
         if (!$file)

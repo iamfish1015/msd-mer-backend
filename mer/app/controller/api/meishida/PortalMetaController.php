@@ -103,7 +103,7 @@ class PortalMetaController extends PortalAccountController
         /** @var PortalContextService $ctx */
         $ctx = app()->make(PortalContextService::class)->context($auth);
         if ((int)($ctx['caps']['can_product'] ?? 0) !== 1) {
-            throw new ValidateException('当前账号没有商品录入权限，请联系商户管理员');
+            throw new ValidateException('当前账号没有商品录入权限，请联系品牌管理员');
         }
     }
 }

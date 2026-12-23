@@ -205,7 +205,7 @@ class MeishidaMerchantIdentity extends Command
             'ok'    => true,
             'count' => count($rows),
             'rows'  => $rows,
-            'note'  => '在营商户（merchant_alive=1）优先人工确认；确认后 UPDATE eb_merchant_admin SET uid=? WHERE merchant_admin_id=? 并置 resolved=1',
+            'note'  => '在营品牌（merchant_alive=1）优先人工确认；确认后 UPDATE eb_merchant_admin SET uid=? WHERE merchant_admin_id=? 并置 resolved=1',
         ];
     }
 

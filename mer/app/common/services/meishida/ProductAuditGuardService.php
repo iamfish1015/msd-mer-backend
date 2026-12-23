@@ -49,7 +49,7 @@ class ProductAuditGuardService
         );
         if ($neg['negative']) {
             if (!$confirmBelowCost) {
-                throw new ValidateException('商品存在负毛利（售价或档位价低于成本价），需平台人工审核确认；请核对成本与价格后勾选「已知晓负毛利」再通过，或驳回让商户调价');
+                throw new ValidateException('商品存在负毛利（售价或档位价低于成本价），需平台人工审核确认；请核对成本与价格后勾选「已知晓负毛利」再通过，或驳回让品牌调价');
             }
             ProductPublishGuardService::approveNegativeProfit($productId, $product, $adminId, '负毛利平台人工审核通过（商品审核）');
         }

@@ -514,7 +514,7 @@ class MarketSupplyRepository
                 'values' => $this->chipList(SupplyCardAdapter::COLD_CHAIN)];
             $dims[] = ['key' => 'update_days', 'title' => '更新时间', 'type' => 'chips', 'multi' => false,
                 'values' => $this->updateDayChips($updateDays)];
-            $dims[] = ['key' => 'cert', 'title' => '商家认证', 'type' => 'chips', 'multi' => false,
+            $dims[] = ['key' => 'cert', 'title' => '品牌认证', 'type' => 'chips', 'multi' => false,
                 'values' => $this->certChips($this->configJson($cfg, 'supply_filter.cert_levels', self::FILTER_DEFAULTS['supply_filter.cert_levels']))];
         } else {
             $dims[] = ['key' => 'cold_chain', 'title' => '温区', 'type' => 'chips', 'multi' => true,

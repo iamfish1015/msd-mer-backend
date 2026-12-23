@@ -162,12 +162,12 @@ class V6ProductImportService
 
         // ---- 真实导入前置校验 ----
         if ($merId <= 0) {
-            return $this->fail(400, 'PARAM_INVALID', '真实导入必须指定归属商户 mer_id（平台跨商户数据，不能默认 0）', [
+            return $this->fail(400, 'PARAM_INVALID', '真实导入必须指定归属品牌 mer_id（平台跨品牌数据，不能默认 0）', [
                 'field' => 'mer_id',
             ]);
         }
         if (!$merchant) {
-            return $this->fail(404, 'MERCHANT_NOT_FOUND', '归属商户不存在或已删除', ['field' => 'mer_id', 'mer_id' => $merId]);
+            return $this->fail(404, 'MERCHANT_NOT_FOUND', '归属品牌不存在或已删除', ['field' => 'mer_id', 'mer_id' => $merId]);
         }
         if ($check['invalid'] > 0) {
             return $this->fail(400, 'IMPORT_VALIDATE_FAILED', '有 ' . $check['invalid'] . ' 行未通过校验，未写入任何数据（见 data.rows）', [

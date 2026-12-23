@@ -70,7 +70,7 @@ class MerchantShopCodeController extends BaseController
         $staff = app()->make(MerchantProductRepository::class)
             ->scopedStaffRow((int)$this->request->uid(), (int)$this->request->param('mer_id', 0), $needAdmin);
         if ($needAdmin && (int)$staff['role'] !== 1) {
-            throw new ValidateException('仅商户管理员可重新生成店铺码');
+            throw new ValidateException('仅品牌管理员可重新生成店铺码');
         }
         return $staff;
     }

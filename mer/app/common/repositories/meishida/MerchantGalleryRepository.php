@@ -18,7 +18,7 @@ class MerchantGalleryRepository
     {
         $staff = app()->make(MerchantExtRepository::class)->staffOf($uid, false);
         $merId = (int)($staff['mer_id'] ?? 0);
-        if ($merId <= 0) throw new ValidateException('请先绑定商户');
+        if ($merId <= 0) throw new ValidateException('请先绑定品牌');
         return $merId;
     }
 
@@ -80,7 +80,7 @@ class MerchantGalleryRepository
     /** 商户后台：图集列表（含停用） */
     public function listByMer(int $merId): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         $list = Db::name(self::TABLE)->where('mer_id', $merId)->where('is_del', 0)
             ->order('sort DESC, gallery_id DESC')->select()->toArray();
         return ['list' => $list, 'mer_id' => $merId];
@@ -89,7 +89,7 @@ class MerchantGalleryRepository
     /** 商户后台：新增/更新（校验归属） */
     public function saveByMer(int $merId, array $data): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         $image = trim((string)($data['image'] ?? ''));
         if ($image === '') throw new ValidateException('请上传图片');
         if (strlen($image) > 255) throw new ValidateException('图片地址过长');
@@ -137,7 +137,7 @@ class MerchantGalleryRepository
     /** 买家侧图集 */
     public function buyerList(int $merId): array
     {
-        if ($merId < 0) throw new ValidateException('商户参数错误');
+        if ($merId < 0) throw new ValidateException('品牌参数错误');
         $list = Db::name(self::TABLE)->where('mer_id', $merId)
             ->where('status', 1)->where('is_del', 0)
             ->field('gallery_id,image,title,type')

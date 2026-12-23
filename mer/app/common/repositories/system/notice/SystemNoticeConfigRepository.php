@@ -123,7 +123,7 @@ class SystemNoticeConfigRepository extends BaseRepository
             // 通知类型选择器
             Elm::radio('type', '通知类型：', 0)->options([
                 ['value' => 0, 'label' => '用户'],
-                ['value' => 1, 'label' => '商户'],
+                ['value' => 1, 'label' => '品牌'],
             ])->requiredNum('请选择通知类型'),
             // 短信内容输入框
             Elm::textarea('sms_content','短信内容：')->placeholder('请输入短信内容'),

@@ -227,7 +227,7 @@ class FinancialRecord extends BaseController
         $date = $this->request->param('date');
         $where['date'] = empty($date) ? date('Y-m-d', time()) : $date;
         $where['is_mer'] = $this->request->param('mer_id');
-        if (!$where['is_mer']) return app('json')->fail('请选择商户');
+        if (!$where['is_mer']) return app('json')->fail('请选择品牌');
         $data = $this->repository->merDetail($type, $where);
         return app('json')->success($data);
     }
@@ -246,7 +246,7 @@ class FinancialRecord extends BaseController
         $where['date'] = empty($date) ? date('Y-m-d', time()) : $date;
         $where['type'] = $type;
         $where['is_mer'] = $this->request->param('mer_id');
-        if (!$where['is_mer']) return app('json')->fail('请选择商户');
+        if (!$where['is_mer']) return app('json')->fail('请选择品牌');
         $data = app()->make(ExcelService::class)->exportFinancial($where, $page, $limit);
         return app('json')->success($data);
     }

@@ -193,6 +193,26 @@ class V6RefundService
             $bind['kw'] = $kw;
             $where[] = '(o.order_sn LIKE :kw OR a.refund_order_sn LIKE :kw OR m.mer_name LIKE :kw)';
         }
+
+        // ===== 2026-12-23 B1 新增：状态多选 / 金额区间 =====
+        //   状态多选与单值 status 互斥（控制器在多选时把 status 置 all），逐项原样进 IN ——
+        //   本表 status 是扁平枚举 1..4，没有订单表那种 0/-2 的派生口径，所以可以安全 IN。
+        $statusList = array_values(array_unique(array_filter(array_map('intval', (array)($params['status_list'] ?? [])), static function ($v) {
+            return $v >= 1 && $v <= 4;
+        })));
+        if ($statusList) {
+            $where[] = 'a.status IN (' . implode(',', $statusList) . ')';
+        }
+        // 金额区间：列 a.amount 是元（两位小数），与列表 amount 展示同口径
+        if (isset($params['amount_min']) && $params['amount_min'] !== null) {
+            $bind['amin'] = (float)$params['amount_min'];
+            $where[] = 'a.amount >= :amin';
+        }
+        if (isset($params['amount_max']) && $params['amount_max'] !== null) {
+            $bind['amax'] = (float)$params['amount_max'];
+            $where[] = 'a.amount <= :amax';
+        }
+
         $whereSql = implode(' AND ', $where);
 
         $from = "FROM `eb_" . self::TABLE . "` a

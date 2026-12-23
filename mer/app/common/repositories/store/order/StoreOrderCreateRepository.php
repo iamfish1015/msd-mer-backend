@@ -109,7 +109,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
         $sampleRules = $this->resolveSampleOrderRules($merchantCartList);
         $isSampleOrder = !empty($sampleRules['has']);
         if ($isSampleOrder && count($merchantCartList) > 1) {
-            throw new ValidateException('拿样商品请与同一商户的商品一起下单，或单独选择自提');
+            throw new ValidateException('拿样商品请与同一品牌的商品一起下单，或单独选择自提');
         }
         // 循环计算每个店铺的订单数据
         foreach ($merchantCartList as &$merchantCart) {
@@ -151,7 +151,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 $merchant_take_info = $takes;
             } elseif ($isSelfPickupReq) {
                 // 非拿样订单不支持商户地址自提（普通自提仍走提货点）
-                throw new ValidateException("【{$merchantCart['mer_name']}】商户暂未设置提货点，请切换其他配送方式");
+                throw new ValidateException("【{$merchantCart['mer_name']}】供货方暂未设置提货点，请切换其他配送方式");
             }
             // 普通自提判断
             if(!$selfPickupAllowed && isset($takes[$merchantCart['mer_id']]['take_id'])) {
@@ -159,7 +159,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 $merchant_take_info = $takes;
                 $merchantTakeId = $takes[$merchantCart['mer_id']]['take_id'];
                 if(!$merchantTakeId) {
-                    throw new ValidateException("【{$merchantCart['mer_name']}】商户暂未设置提货点，请切换其他配送方式");
+                    throw new ValidateException("【{$merchantCart['mer_name']}】供货方暂未设置提货点，请切换其他配送方式");
                 }
             }
 
@@ -170,7 +170,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 $merchant_take_info = $cityTakes;
                 $merchantTakeId = $cityTakes[$merchantCart['mer_id']]['take_id'];
                 if(!$merchantTakeId) {
-                    throw new ValidateException("【{$merchantCart['mer_name']}】商户暂未设置提货点，请切换其他配送方式");
+                    throw new ValidateException("【{$merchantCart['mer_name']}】供货方暂未设置提货点，请切换其他配送方式");
                 }
             }
             [$merTake, $merDelivery, $merCityTakes] = $this->validateDelivery($merchantCart['delivery_way']);
@@ -1494,17 +1494,17 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 $allTake = $allTake && !empty($mc['order']['isTake']);
             }
             if (!empty($sampleInfo['only']) && !$allTake) {
-                throw new ValidateException('免费拿样请选择「到店/仓库自提」，或与同一商户的其他商品一起下单随单配送');
+                throw new ValidateException('免费拿样请选择「到店/仓库自提」，或与同一品牌的其他商品一起下单随单配送');
             }
             if (count($merchantCartList) > 1) {
-                throw new ValidateException('拿样商品请与同一商户的商品一起下单，或单独选择自提');
+                throw new ValidateException('拿样商品请与同一品牌的商品一起下单，或单独选择自提');
             }
         }
         // P1-4：确认订单 → 创建订单之间有缓存窗口，创建前按缓存内的商户状态再校验一次
         $this->assertMerchantOpen($merchantCartList);
-        // 每食达 D-048：下单前重查档位表与 check 定格价一致性，封 check→create 缓存窗口的价格漂移
+        // 2026-12-23 取消多档位价：下单前按「该 SKU 售价」重算，封 check→create 缓存窗口的价格漂移
         if (!$orderInfo['order_model']) {
-            app()->make(ProductTierPriceRepository::class)->verifyPrices($merchantCartList, $user);
+            app()->make(ProductTierPriceRepository::class)->verifySkuPrices($merchantCartList, $user);
         }
         $cartSpread = 0;
         $hasTake = false;
@@ -1552,7 +1552,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 }
             }
             if($merchantCart['order']['isCityTake'] && !$merchantCart['order']['delivery_status']) {
-                throw new ValidateException("商户：【{$merchantCart['mer_name']}】的订单，不在配送范围内，请检查");
+                throw new ValidateException("品牌：【{$merchantCart['mer_name']}】的订单，不在配送范围内，请检查");
             }
         }
         // 1.0.269 截单边界竞态（P2）：create 时权威重校验。
@@ -2265,7 +2265,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
         $is_pays = array_unique(array_column($toArray,'is_pay'));
         $merIds = array_unique(array_column($toArray,'mer_id'));
         if (count($merIds) > 1 && systemConfig('sys_switch_combine') == 0) {
-            throw new ValidateException('多个商户无法合并支付，请分开下单');
+            throw new ValidateException('多个品牌无法合并支付，请分开下单');
         }
         // 获取每个商品的ID数组
         $product_ids = array_column($toArray,'product_id');
@@ -2568,17 +2568,16 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 default:
                     break;
             }
-            // 每食达 X-006：注入客户类型档位价；未认证/未配价 → price=0；剥离 cost（D-006）；
-            // D-049：无价商品禁止下单
-            // D-509：拿样商品副本使用拿样价，不参与档位价、不按 0 元价拦截
+            // 2026-12-23 取消多档位价：注入单价 = 该 SKU 售价（缺价回落商品价）；未认证/无价 → price=0
+            // D-049：无价商品禁止下单；D-509：拿样商品副本使用拿样价，不参与该取价、不按 0 元价拦截
             $itemData = is_object($item) ? $item->toArray() : $item;
             $isSampleCart = $this->isSampleProduct((int)($itemData['product_id'] ?? $itemData['product']['product_id'] ?? 0));
             if (!$order_type && $tierUser && !$isServiceCardCart && !$isSampleCart) {
-                // MSD_PRICE_FALLBACK_20261212：记录档位价覆盖前的基础价，无档位价时回落为「起价」成交
+                // MSD_PRICE_FALLBACK_20261212：记录注入前的基础价，SKU/商品价都为 0 时回落为「起价」成交
                 $msdBasePrice = (float)($itemData['productAttr']['price'] ?? 0);
                 if ($msdBasePrice <= 0) $msdBasePrice = (float)($itemData['product']['price'] ?? 0);
                 $tierRepo = app()->make(ProductTierPriceRepository::class);
-                $tierRepo->applyToCart($itemData, $tierUser);
+                $tierRepo->applySkuPrice($itemData, $tierUser);
                 // 负利润前置拦截：低于成本且未获平台审核 → 禁止下单
                 $tierRepo->assertBelowCostApproved($itemData);
                 if (isset($itemData['productAttr']['cost'])) {
@@ -2590,7 +2589,7 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                 // D-006：attr_value 模型带出的嵌套 product 含完整原始行，一并剥离
                 if (isset($itemData['productAttr']['product']['cost'])) unset($itemData['productAttr']['product']['cost']);
                 if (bccomp((string)($itemData['productAttr']['price'] ?? 0), '0', 2) <= 0) {
-                    // MSD_PRICE_FALLBACK_20261212：无档位价 → 回落基础价（未定档用户按起价下单），仅当基础价也为 0 才拦截
+                    // MSD_PRICE_FALLBACK_20261212：无可售价格 → 回落基础价，仅当基础价也为 0 才拦截
                     if (bccomp((string)$msdBasePrice, '0', 2) === 1) {
                         $itemData['productAttr']['price'] = $msdBasePrice;
                     } else {
@@ -2598,13 +2597,11 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                     }
                 }
                 // 「券 vs 多件优惠 取最优」方案 B 用：记录同一取价口径下 qty=1 的「原价」单价。
-                // 有 qty=1 档位价 → 取档位价（与 D-038 一致，避免比商品页「我的价」更高）；
-                // 无 qty=1 档位价 → 回落档位覆盖前基础价；仍无 → 取当前生效价（等价无多件优惠）。
+                // 2026-12-23 取消档位后基准价 = SKU 售价（含大客户专属价），不再存在「多件更便宜」的第二档。
                 $msdBaseInfo = $tierRepo->basePrice(
                     (int)($itemData['product_id'] ?? 0),
                     (string)($itemData['productAttr']['unique'] ?? ''),
                     (string)($tierUser['customer_type'] ?? ''),
-                    (float)($itemData['cost_price'] ?? 0),
                     (int)($tierUser['uid'] ?? 0)
                 );
                 $msdBaseUnit = (float)($msdBaseInfo['price'] ?? 0);

@@ -194,15 +194,15 @@ class IdentityConflictGuard
             if (is_array($merchantSide) && $merId > 0 && (int)($merchantSide['mer_id'] ?? 0) === $merId) {
                 $sideName = $this->merchantSideName((int)($merchantSide['role'] ?? 0));
                 return $this->deny($base, 'MERCHANT_SELF_DEAL', $roleKey, '',
-                    '该账号是本单商户（mer_id=' . $merId . '）的' . $sideName
-                    . '，本单' . $candidateName . '收益不发（禁止商户侧自拿）');
+                    '该账号是本单品牌（mer_id=' . $merId . '）的' . $sideName
+                    . '，本单' . $candidateName . '收益不发（禁止品牌侧自拿）');
             }
 
             // ② 本单已给该 uid 生成商户销售员提成 → 提成优先，平台分润不发
             if ($existingStaff) {
                 return $this->deny($base, 'STAFF_COMMISSION_TAKEN', $roleKey, self::T_STAFF,
-                    '本单已给该账号生成商户销售员提成，' . $candidateName
-                    . '收益不发（一单只发一条，商户提成优先）');
+                    '本单已给该账号生成品牌销售员提成，' . $candidateName
+                    . '收益不发（一单只发一条，品牌提成优先）');
             }
 
             // ③ 多平台角色同时命中同一单：按优先级取一

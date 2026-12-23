@@ -109,7 +109,7 @@ class ChannelTreeRepository
             if (!Db::name('user')->where('uid', (int)$subjectId)->count()) throw new ValidateException('用户不存在：' . $subjectId);
         }
         if ($merId > 0 && !Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户不存在：' . $merId);
+            throw new ValidateException('品牌不存在：' . $merId);
         }
         if ($reason === '') throw new ValidateException('渠道绑定变更必须填写原因（审计要求）');
         $regionCode = trim((string)($data['region_code'] ?? ''));
@@ -202,7 +202,7 @@ class ChannelTreeRepository
         if ($merId > 0) {
             $row = $this->resolveQuery($roleKey, $merId, $now)->order('id desc')->find();
             if ($row) {
-                return ['uid' => (int)$row['subject_id'], 'source' => 'channel_tree', 'reason' => '渠道树商户级绑定#' . $row['id']];
+                return ['uid' => (int)$row['subject_id'], 'source' => 'channel_tree', 'reason' => '渠道树品牌级绑定#' . $row['id']];
             }
         }
 
@@ -219,7 +219,7 @@ class ChannelTreeRepository
             }
             // 团长：按辖区唯一命中（与旧口径一致：多命中/零命中=待归属）
             $city = trim($merCity);
-            if ($city === '') return ['uid' => 0, 'source' => 'none', 'reason' => '订单商户城市缺失且存在多个全平台团长绑定，待人工归属'];
+            if ($city === '') return ['uid' => 0, 'source' => 'none', 'reason' => '订单品牌城市缺失且存在多个全平台团长绑定，待人工归属'];
             $matched = [];
             foreach ($rows as $row) {
                 if (RoleBindingRepository::regionMatchesCity((string)$row['region_name'], [$city])) $matched[(int)$row['uid']] = true;

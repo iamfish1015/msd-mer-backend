@@ -44,7 +44,7 @@ class MerchantKefuController extends BaseController
         $paramMerId = (int)$this->request->param('mer_id', 0);
         // scope-batch（2026-12-20）：scoped 解析（回话/回复都落解析出的店），不再猜第一行绑定
         $staff = app()->make(MerchantProductRepository::class)->scopedStaffRow($uid, $paramMerId > 0 ? $paramMerId : 0, false);
-        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('商家未绑定');
+        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('品牌未绑定');
         return $staff;
     }
 

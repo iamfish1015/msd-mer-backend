@@ -19,7 +19,7 @@ class MerchantContactController extends BaseController
     public function detail()
     {
         $merId = (int)$this->request->param('mer_id', 0);
-        if ($merId <= 0) return app('json')->fail('商户参数错误');
+        if ($merId <= 0) return app('json')->fail('品牌参数错误');
         return app('json')->success($this->repository->forBuyer($merId));
     }
 

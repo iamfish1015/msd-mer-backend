@@ -43,7 +43,7 @@ class MerchantProfileRepository
         $merchant = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)
             ->field('mer_id,mer_name,mer_address,mer_city,mer_keyword,mer_info,mer_avatar,sales,care_count,service_phone,lat,long')
             ->find();
-        if (!$merchant) throw new ValidateException('商户不存在');
+        if (!$merchant) throw new ValidateException('品牌不存在');
 
         $info = $extRepo->info($merId);
         $ext = Db::name(MerchantExtRepository::EXT)->where('mer_id', $merId)->find() ?: [];
@@ -146,7 +146,7 @@ class MerchantProfileRepository
     {
         $merchant = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)
             ->field('mer_name,mer_keyword,mer_address,service_phone,mer_info')->find();
-        if (!$merchant) throw new ValidateException('商户不存在');
+        if (!$merchant) throw new ValidateException('品牌不存在');
 
         $changed = [];
         $snapshot = [];

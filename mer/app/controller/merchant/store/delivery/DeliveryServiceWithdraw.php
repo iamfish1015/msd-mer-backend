@@ -72,7 +72,7 @@ class DeliveryServiceWithdraw extends BaseController
             'is_del' => 0,
         ]);
         if (!$service) {
-            return app('json')->fail('商户配送员不存在');
+            return app('json')->fail('品牌配送员不存在');
         }
         $this->repository->create((int)$service->service_id, (int)$service->uid, $merId, $data);
         return app('json')->success('添加成功');

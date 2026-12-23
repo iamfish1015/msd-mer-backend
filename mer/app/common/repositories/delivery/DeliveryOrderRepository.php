@@ -1176,7 +1176,7 @@ class DeliveryOrderRepository extends BaseRepository
                 throw new ValidateException('平台未开启配送员抢单，无法接单');
             }
         } else if (!merchantConfig($merId, 'mer_delivery_order_status')) {
-            throw new ValidateException('商家未开启配送员抢单，无法接单');
+            throw new ValidateException('品牌未开启配送员抢单，无法接单');
         }
 
         $params['service_id'] = $serviceId;
@@ -1244,12 +1244,12 @@ class DeliveryOrderRepository extends BaseRepository
         if ((int)$station['type'] !== $stationType) {
             $deliveryType = self::DELIVERY_TYPE[$station['type']] ?? '未知配送';
             if ($stationType === 0 && (int)$station['type'] === DeliveryStation::TYPE_PLATFORM) {
-                throw new ValidateException('平台配送订单由平台操作，商户无法派单');
+                throw new ValidateException('平台配送订单由平台操作，品牌无法派单');
             }
             if ($stationType === DeliveryStation::TYPE_PLATFORM) {
                 throw new ValidateException("订单配送方式不是平台配送，当前配送方式为【{$deliveryType}】");
             }
-            throw new ValidateException("用户所选自提点不支持商家派单，请返回列表同步第三方配送订单。当前配送方式为【{$deliveryType}】");
+            throw new ValidateException("用户所选自提点不支持品牌派单，请返回列表同步第三方配送订单。当前配送方式为【{$deliveryType}】");
         }
         $this->checkDeliveryService((int)$params['service_id'], $stationType, $merId);
         $deliveryOrderStatus = 3;
@@ -1338,7 +1338,7 @@ class DeliveryOrderRepository extends BaseRepository
         // 检查订单是否存在， 1 表示配送中
         $order = $this->orderInfo($orderId, $merId, 1);
         if ((int)$order['city_delivery_type'] === DeliveryStation::TYPE_PLATFORM) {
-            throw new ValidateException('平台配送订单由平台操作，商户无法改派');
+            throw new ValidateException('平台配送订单由平台操作，品牌无法改派');
         }
         // 检查配送站是否存在
         $station = app()->make(DeliveryStationRepository::class)->deliveryStationInfo($order['merchant_take_id'], $merId);
@@ -1612,7 +1612,7 @@ class DeliveryOrderRepository extends BaseRepository
     {
         $order = $this->orderInfo($orderId, $merId);
         if ((int)$order['city_delivery_type'] === DeliveryStation::TYPE_PLATFORM) {
-            throw new ValidateException('平台配送订单由平台操作，商户无法确认送达');
+            throw new ValidateException('平台配送订单由平台操作，品牌无法确认送达');
         }
         if($order->status == 2) {
             throw new ValidateException('订单已确认！');
@@ -1634,7 +1634,7 @@ class DeliveryOrderRepository extends BaseRepository
         $this->checkDeliveryService($serviceId, DeliveryStation::TYPE_MERCHANT, $merId);
         $order = $this->orderInfo($orderId, $merId);
         if ((int)$order['city_delivery_type'] === DeliveryStation::TYPE_PLATFORM) {
-            throw new ValidateException('平台配送订单由平台操作，商户无法确认送达');
+            throw new ValidateException('平台配送订单由平台操作，品牌无法确认送达');
         }
         if ($order->status == 2) {
             throw new ValidateException('订单已确认！');

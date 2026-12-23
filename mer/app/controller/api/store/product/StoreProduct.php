@@ -198,15 +198,12 @@ class StoreProduct extends BaseController
             ->select()
             ->toArray();
         $skuUniques = [];
-        $skuCostMap = [];
         foreach ($attrValue as $value) {
-            $u = (string)($value['unique'] ?? '');
-            $skuUniques[] = $u;
-            $skuCostMap[$u] = (float)($value['cost'] ?? 0);
+            $skuUniques[] = (string)($value['unique'] ?? '');
         }
-        // D-412：按 SKU unique 取档位价（SKU 级优先，商品级回落；D-005/D-070）
+        // 2026-12-23 取消多档位价：按 SKU unique 取售价（一个规格一个价；ladder 恒为空）
         $tier = app()->make(ProductTierPriceRepository::class)
-            ->detailTierMap((int)$id, $skuUniques, $this->userInfo, $skuCostMap);
+            ->detailTierMap((int)$id, $skuUniques, $this->userInfo);
         foreach ($attrValue as &$value) {
             $value['card_rule'] = $this->repository->formatProductCardRule($value['cardRule'] ?? []);
             unset($value['cardRule']);

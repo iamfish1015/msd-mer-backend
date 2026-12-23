@@ -364,7 +364,7 @@ class PortalSimaController extends PortalAccountController
     private function createFromRow(array $ctx, array $row, string $name): int
     {
         $merId = (int)($ctx['merchant']['mer_id'] ?? 0);
-        if ($merId <= 0) throw new ValidateException('当前账号未绑定商户，不能新建商品');
+        if ($merId <= 0) throw new ValidateException('当前账号未绑定品牌，不能新建商品');
         $price = round((float)($row[10] ?? 0), 2);
         $cost = round((float)($row[9] ?? 0), 2);
         $min = round((float)($row[11] ?? 0), 2);
@@ -461,7 +461,7 @@ class PortalSimaController extends PortalAccountController
                     continue;
                 }
                 if ($this->isPlatform($ctx)) {
-                    $fail[] = ['row' => $i + 2, 'name' => $name, 'msg' => '平台导入新建需指定商户，请用商户账号导入'];
+                    $fail[] = ['row' => $i + 2, 'name' => $name, 'msg' => '平台导入新建需指定品牌，请用品牌账号导入'];
                     continue;
                 }
                 try {
@@ -679,7 +679,7 @@ class PortalSimaController extends PortalAccountController
         if ($this->isPlatform($ctx)) return;
         $mine = (int)($ctx['merchant']['mer_id'] ?? 0);
         if ($mine <= 0 || $mine !== $merId) {
-            throw new ValidateException('无权操作其他商户的商品');
+            throw new ValidateException('无权操作其他品牌的商品');
         }
     }
 

@@ -7,6 +7,7 @@
 // |   GET sys/admin/list     sys.admin.view  + 超管（level=0） （只读；永不返回 pwd/盐）
 // |   GET sys/role/list      sys.admin.view  + 超管（level=0） （含 rules 数量与权限码数量）
 // |   GET sys/config/list    sys.config.view + 超管（level=0） （只返回白名单 key；敏感值 ***）
+// |   GET sys/serve/account  sys.config.view + 超管（level=0） （一号通账户/余额/短信余量；只读）
 // | 真源（生产已核）：
 // |   操作日志 eb_msd_operation_log（V5.9 统一审计表，字段见 01-接口契约 §10）
 // |   账号     eb_system_admin（pwd 列存在 → 本接口**永不 select**）
@@ -72,6 +73,9 @@ class V6SystemService
         ]],
         ['group' => 'pay', 'group_name' => '支付', 'items' => [
             ['pay_weixin_open', '微信支付状态', 'plain'],
+            ['pay_b2b_switch', 'B2B 支付开关', 'plain'],
+            ['pay_b2b_mchid', 'B2B 支付商户号', 'partial'],
+            ['pay_b2b_env', 'B2B 支付环境', 'plain'],
             ['pay_weixin_mchid', '微信支付 Mchid', 'partial'],
             ['pay_weixin_key', '微信支付 Key', 'secret'],
             ['pay_weixin_v3_key', '微信支付 v3 Key', 'secret'],
@@ -79,14 +83,16 @@ class V6SystemService
             ['pay_weixin_client_cert', '微信支付证书', 'file'],
             ['pay_weixin_client_key', '微信支付证书密钥', 'secret'],
             ['pay_routine_mchid', '小程序支付 Mchid', 'partial'],
-            ['pay_routine_key', '小程序支付 Key', 'secret'],
         ]],
-        ['group' => 'sms', 'group_name' => '短信', 'items' => [
-            ['sms_account', '短信平台账号', 'partial'],
-            ['sms_token', '短信平台密码', 'secret'],
-            ['sms_time', '验证码时效(分钟)', 'plain'],
-            ['sms_limit', '验证码请求频率', 'plain'],
-            ['sms_use_type', '短信接口方式', 'plain'],
+        ['group' => 'sms', 'group_name' => '短信与一号通', 'items' => [
+            /* sms_account / sms_token（阿里云短信账号密码）status=0 且无值，链路根本不读它们
+               （SmsService::create() case 1 → 一号通），显示成「未配置」是假警报，已从白名单摘除。 */
+            ['sms_use_type', '短信发送通道', 'plain'],
+            ['serve_account', '一号通账户', 'partial'],
+            ['sms_time', '验证码时效', 'plain'],
+            ['sms_limit', '同一手机号每分钟可发条数', 'plain'],
+            ['crmeb_serve_express', '物流轨迹查询通道', 'plain'],
+            ['crmeb_serve_dump', '电子面单', 'plain'],
         ]],
         ['group' => 'business', 'group_name' => '交易与分润', 'items' => [
             ['auto_close_order_timer', '订单自动关闭(分钟)', 'plain'],
@@ -646,5 +652,178 @@ class V6SystemService
             default:
                 return [$hasRaw ? (string)$raw : null, false];
         }
+    }
+
+    // ==================================================================
+    // ⑭ 一号通账户与余额（超管；只读）
+    // ==================================================================
+
+    /**
+     * GET sys/serve/account
+     * ------------------------------------------------------------------
+     * 一号通 = CRMEB 官方云服务。本接口只做两件事：
+     *   ① 报「是否已绑定」——只判 serve_account 有没有值；**serve_token 任何情况下不外传**；
+     *   ② 已绑定时读一次 `user/info`，回账户余额、短信余量、各套餐余量。
+     *
+     * 失败口径（红线）：**不抛 500、不编数字**。一号通调不通时照样 200，用
+     * `remote.ok=false` + `remote.code` + `remote.message` 说明到底哪一步断了，
+     * 余额/短信相关字段一律 null，前端据此显示「无法获取（原因）」。
+     */
+    public function serveAccount(array $admin): array
+    {
+        if ($deny = V6RestSupport::superOnly($admin)) {
+            return $deny;
+        }
+
+        $degraded = [];
+        $degradedDetail = [];
+
+        // ① 绑定状态与短信通道（只读库，不调外部）
+        $account = '';
+        $channelType = 0;
+        try {
+            $rows = Db::name('system_config_value')->where('mer_id', 0)
+                ->whereIn('config_key', ['serve_account', 'sms_use_type'])
+                ->field('config_key,value')->select()->toArray();
+            $m = [];
+            foreach ($rows as $r) {
+                $m[(string)$r['config_key']] = (string)$r['value'];
+            }
+            $account = trim((string)($m['serve_account'] ?? ''));
+            $channelType = (int)trim((string)($m['sms_use_type'] ?? '0'));
+        } catch (\Throwable $e) {
+            return V6RestSupport::fail(503, 'DEPENDENCY_UNAVAILABLE', '一号通账户信息暂不可用（读取配置失败）');
+        }
+
+        // 短信实际通道：SmsService::create() 只看 sms_use_type（1/空 → yunxin → 取 serve_account）
+        $channel = [
+            'sms_use_type' => $channelType,
+            'gateway' => $channelType === 2 ? 'aliyun' : 'crmeb',
+            'label' => $channelType === 2 ? '阿里云短信（自备 AccessKey）' : '一号通（平台托管）',
+            'note' => $channelType === 2
+                ? '当前设为阿里云短信；但阿里云短信账号没配（已停用、无值），这条通道实际发不出去'
+                : '本平台短信走一号通（平台托管），由一号通账号统一发送；库里那套阿里云短信账号不参与发送',
+        ];
+
+        $payload = [
+            'bound' => $account !== '',
+            'account_masked' => $account !== '' ? V6RestSupport::maskPartial($account, 3, 4) : null,
+            'account_nickname' => null,
+            'account_id' => null,
+            'balance' => null,
+            'sms' => null,
+            'packages' => [],
+            'sms_channel' => $channel,
+            'remote' => ['ok' => false, 'code' => '', 'message' => ''],
+            'generated_at' => date('Y-m-d H:i:s'),
+        ];
+
+        if ($account === '') {
+            $payload['remote'] = [
+                'ok' => false,
+                'code' => 'SERVE_NOT_BOUND',
+                'message' => '一号通未绑定：库里没有绑定记录，无法查询余额与短信余量',
+            ];
+            return V6RestSupport::ok($payload, ['serve.unbound'], [
+                'serve.unbound' => '未绑定一号通，本卡的余额/余量类字段不做任何推测',
+            ]);
+        }
+
+        // ② 调一号通 user/info
+        $info = null;
+        try {
+            $info = app()->make(\crmeb\services\CrmebServeServices::class)->user()->getUser();
+            if (!is_array($info)) {
+                $payload['remote'] = [
+                    'ok' => false,
+                    'code' => 'SERVE_BAD_RESPONSE',
+                    'message' => '一号通返回内容无法识别（不是预期结构），余额不明',
+                ];
+                $info = null;
+            } else {
+                $payload['remote'] = ['ok' => true, 'code' => 'OK', 'message' => ''];
+            }
+        } catch (\Throwable $e) {
+            $payload['remote'] = [
+                'ok' => false,
+                'code' => 'SERVE_UNAVAILABLE',
+                'message' => $this->serveErrorText($e),
+            ];
+            $degraded[] = 'serve.remote_unavailable';
+            $degradedDetail['serve.remote_unavailable'] = $payload['remote']['message'];
+        }
+
+        if (is_array($info)) {
+            if (isset($info['nickname'])) {
+                $payload['account_nickname'] = (string)$info['nickname'];
+            }
+            if (isset($info['id'])) {
+                $payload['account_id'] = (int)$info['id'];
+            }
+            // 余额：一号通钱包余额（字符串金额，原样透传，不做单位换算）
+            $payload['balance'] = V6RestSupport::moneyOrNull($info['amount'] ?? null);
+
+            // 短信：num=套餐总条数 / surp=剩余条数 / sign=签名 / sign_status=签名审核(1=通过) / open=套餐是否开通
+            $sms = is_array($info['sms'] ?? null) ? $info['sms'] : null;
+            if ($sms) {
+                $payload['sms'] = [
+                    'open' => (int)($sms['open'] ?? 0) === 1,
+                    'total' => $this->serveIntOf($sms['num'] ?? null),
+                    'remaining' => $this->serveIntOf($sms['surp'] ?? null),
+                    'sign' => (string)($sms['sign'] ?? ''),
+                    'sign_status' => (int)($sms['sign_status'] ?? 0),
+                ];
+            }
+
+            // 各套餐余量（不显示单价/购买入口，只报余量）
+            $pkgLabels = ['query' => '物流轨迹查询', 'dump' => '电子面单', 'copy' => '商品采集'];
+            foreach ($pkgLabels as $k => $label) {
+                $p = is_array($info[$k] ?? null) ? $info[$k] : null;
+                $payload['packages'][] = [
+                    'key' => $k,
+                    'label' => $label,
+                    'open' => (int)($p['open'] ?? 0) === 1,
+                    'total' => $this->serveIntOf($p['num'] ?? null),
+                    'remaining' => $this->serveIntOf($p['surp'] ?? null),
+                ];
+            }
+        } else {
+            if (!in_array('serve.remote_unavailable', $degraded, true)) {
+                $degraded[] = 'serve.remote_unavailable';
+                $degradedDetail['serve.remote_unavailable'] = $payload['remote']['message'] !== ''
+                    ? $payload['remote']['message']
+                    : '一号通没有返回可用内容';
+            }
+        }
+
+        return V6RestSupport::ok($payload, $degraded, $degradedDetail);
+    }
+
+    /** 一号通返回的数字可能是字符串（含空串/"0"），拿不到就是 null，绝不填 0 冒充 */
+    private function serveIntOf($v): ?int
+    {
+        if ($v === null || $v === '') return null;
+        if (is_int($v)) return $v;
+        $s = trim((string)$v);
+        if ($s === '' || !is_numeric($s)) return null;
+        return (int)$s;
+    }
+
+    /** 把一号通的异常翻成运营/运维看得懂的「到底断在哪一步」 */
+    private function serveErrorText(\Throwable $e): string
+    {
+        $msg = trim((string)$e->getMessage());
+        if ($msg === '') $msg = get_class($e);
+
+        if (strpos($msg, 'token已失效') !== false || strpos($msg, '配置已更改') !== false) {
+            return '一号通登录态已失效（serve_token 可能已变更）：需在运维流程里重新登录一号通，本页只读无法修复';
+        }
+        if (strpos($msg, '用户或密码错误') !== false) {
+            return '一号通账号或 AppSecret 不正确，请核对 serve_account / serve_token';
+        }
+        if (preg_match('/curl|timed out|timeout|failed to connect|network|resolve host|SSL|Connection/i', $msg)) {
+            return '网络不通：服务器访问不到一号通接口（' . $msg . '）';
+        }
+        return $msg;
     }
 }

@@ -291,7 +291,7 @@ class DiyRepository extends BaseRepository
             if (!$id || ($id && !$this->dao->get($id))) {
                 if ($merId) {
                     $merchant = app()->make(MerchantRepository::class)->get($merId);
-                    if (empty($merchant)) throw new ValidateException('商户信息有误！');
+                    if (empty($merchant)) throw new ValidateException('品牌信息有误！');
                     $scop = [
                         'mer_id' => $merId,
                         'type_id'=> $merchant->type_id,

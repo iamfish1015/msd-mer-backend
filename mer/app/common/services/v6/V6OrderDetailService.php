@@ -674,14 +674,14 @@ class V6OrderDetailService
                 'enabled' => $enabled,
                 'disabled_reason' => $enabled ? null : ($merId <= 0 ? '这笔订单缺少商户信息，发不了提醒' : '当前账号没有「发公告/通知」权限（notice.edit）'),
                 'danger' => false,
-                'confirm' => '给商户发一条站内提醒（商户端站内消息，不推微信）',
+                'confirm' => '给品牌发一条站内提醒（品牌端站内消息，不推微信）',
                 'idempotency' => 'request_id',
                 'note' => '只落站内消息，不承诺微信/短信触达',
             ];
             $unavailable[] = [
                 'code' => 'order.ship',
                 'label' => '平台发货',
-                'reason' => '平台端没有发货接口：发货在商户端完成（POST /m6/api/order/ship，权限 order.ship）；平台侧只能催发货',
+                'reason' => '平台端没有发货接口：发货在品牌端完成（POST /m6/api/order/ship，权限 order.ship）；平台侧只能催发货',
             ];
         }
 
@@ -762,7 +762,7 @@ class V6OrderDetailService
                 ],
                 'perm' => 'order.refund.audit',
                 'enabled' => false,
-                'disabled_reason' => '这笔订单还没有可登记的售后单：需先由买家/商户发起售后并审核通过（平台端没有「新建售后单」接口）',
+                'disabled_reason' => '这笔订单还没有可登记的售后单：需先由买家/品牌发起售后并审核通过（平台端没有「新建售后单」接口）',
                 'danger' => false,
                 'confirm' => null,
                 'idempotency' => null,
@@ -771,7 +771,7 @@ class V6OrderDetailService
             $unavailable[] = [
                 'code' => 'after_sale.create',
                 'label' => '新建售后单/发起退款',
-                'reason' => 'V6 平台端没有「新建售后单」接口；售后由买家（小程序）或商户发起。旧系统有 /sys/meishida/order/b2b-refund，但鉴权/信封不同，本包不下发以免前端混用两套鉴权',
+                'reason' => 'V6 平台端没有「新建售后单」接口；售后由买家（小程序）或品牌发起。旧系统有 /sys/meishida/order/b2b-refund，但鉴权/信封不同，本包不下发以免前端混用两套鉴权',
             ];
         }
 

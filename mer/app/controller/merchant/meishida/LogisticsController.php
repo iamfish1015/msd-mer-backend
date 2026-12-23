@@ -109,7 +109,7 @@ class LogisticsController extends BaseController
         $auth = app()->make(LogisticsAuthService::class);
         $merId = $auth->merchantId();
         if ($merId <= 0) {
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '商户身份无效，请重新登录');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '品牌身份无效，请重新登录');
         }
         return $merId;
     }

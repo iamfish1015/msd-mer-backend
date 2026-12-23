@@ -491,7 +491,7 @@ class LicenseConsistencyService
         // 已开通（幂等重试）不拦：不重复开通、不改变既有结果
         if ((int)($detail['mer_id'] ?? 0) > 0) {
             return [
-                'allowed' => true, 'code' => 'already_opened', 'message' => '该申请已开通商户（幂等）',
+                'allowed' => true, 'code' => 'already_opened', 'message' => '该申请已开通品牌（幂等）',
                 'hard_fail' => [], 'consistency' => [], 'ocr_ok' => true, 'license_checked' => true,
                 'hard_override' => false, 'license_ocr' => null, 'skipped_ocr' => true,
             ];

@@ -58,7 +58,7 @@ class MerchantLoginController extends JoinAccountController
         $uid = $this->identity->uidByPhone($phone);
         if ($uid <= 0) {
             return app('json')->fail(
-                '这个手机号还不是商户：请用同一手机号提交入驻，审核通过后就能在电脑端登录',
+                '这个手机号还不是品牌：请用同一手机号提交入驻，审核通过后就能在电脑端登录',
                 ['code' => 'NOT_MERCHANT']
             );
         }

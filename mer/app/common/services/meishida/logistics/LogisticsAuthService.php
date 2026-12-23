@@ -114,10 +114,10 @@ class LogisticsAuthService
             if (strpos($e->getMessage(), 'MERCHANT_AMBIGUOUS') !== false) {
                 throw new LogisticsException(LogisticsErrorCode::BAD_REQUEST, $e->getMessage());
             }
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, $e->getMessage() ?: '您不是该商家的员工');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, $e->getMessage() ?: '您不是该品牌的员工');
         }
         if (!$staff || empty($staff['mer_id'])) {
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '您不是该商家的员工');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '您不是该品牌的员工');
         }
         return $staff;
     }

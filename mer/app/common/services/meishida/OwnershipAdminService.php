@@ -33,11 +33,11 @@ class OwnershipAdminService
     public function saveMerchantOwner(array $data, array $admin): array
     {
         $merId = (int)($data['mer_id'] ?? 0);
-        if ($merId <= 0) throw new ValidateException('请选择商户');
+        if ($merId <= 0) throw new ValidateException('请选择品牌');
         $merchant = Db::name('merchant')->where('mer_id', $merId)
             ->field('mer_id,mer_name,mer_city,is_del,status,mer_state')->find();
         if (!$merchant || (int)$merchant['is_del'] !== 0) {
-            throw new ValidateException('商户不存在或已删除，请重新选择');
+            throw new ValidateException('品牌不存在或已删除，请重新选择');
         }
         $ownerType = trim((string)($data['owner_type'] ?? ''));
         if (!isset(OwnershipMeta::OWNER_TYPE_LABELS[$ownerType])) {
@@ -91,7 +91,7 @@ class OwnershipAdminService
                     return ['action' => 'update', 'owner_id' => (int)$current['owner_id'],
                         'updated' => true, 'transferred' => false, 'previous_owner_id' => 0, 'before' => $current];
                 }
-                if ($reason === '') throw new ValidateException('转移商户归属必须填写原因');
+                if ($reason === '') throw new ValidateException('转移品牌归属必须填写原因');
                 $newRemark = $remark !== '' ? $remark : $reason;
                 Db::name('meishida_merchant_owner')->where('owner_id', (int)$current['owner_id'])->update([
                     'status' => 0, 'effective_to' => $today, 'update_time' => $now,
@@ -220,14 +220,14 @@ class OwnershipAdminService
         $merId = max(0, (int)($data['mer_id'] ?? 0));
         if ($merId > 0 && $roleKey === 'service_provider') {
             // 商户级服务商以「商户归属」为权威来源，避免与归属双写冲突
-            throw new ValidateException('商户级服务商归属请到「商户归属」办理；本页仅支持全平台服务商绑定');
+            throw new ValidateException('品牌级服务商归属请到「品牌归属」办理；本页仅支持全平台服务商绑定');
         }
         $merchant = null;
         if ($merId > 0) {
             $merchant = Db::name('merchant')->where('mer_id', $merId)
                 ->field('mer_id,mer_name,is_del')->find();
             if (!$merchant || (int)$merchant['is_del'] !== 0) {
-                throw new ValidateException('商户不存在或已删除，请重新选择');
+                throw new ValidateException('品牌不存在或已删除，请重新选择');
             }
         }
 

@@ -104,7 +104,7 @@ class PrinterDeviceService
         $actorMerId = (int)($actor['mer_id'] ?? 0);
         if ($actorMerId > 0) {
             // 商户端只读：禁止写设备（平台统一维护，避免商户改坏仓内机）
-            throw new PrintException(PrintErrorCode::OVERRIDE_DENIED, '商户端只能查看打印机，新增/修改请联系平台运营');
+            throw new PrintException(PrintErrorCode::OVERRIDE_DENIED, '品牌端只能查看打印机，新增/修改请联系平台运营');
         }
         if ($deviceId > 0) {
             $in['mer_id'] = (int)($this->devices->byId($deviceId)['mer_id'] ?? 0);
@@ -130,7 +130,7 @@ class PrinterDeviceService
     public function setStatus(int $deviceId, int $status, array $actor = []): array
     {
         if ((int)($actor['mer_id'] ?? 0) > 0) {
-            throw new PrintException(PrintErrorCode::OVERRIDE_DENIED, '商户端只能查看打印机');
+            throw new PrintException(PrintErrorCode::OVERRIDE_DENIED, '品牌端只能查看打印机');
         }
         $res = $this->devices->setStatus($deviceId, $status);
         return array_merge($res, ['device' => $this->detail($deviceId, 0)]);

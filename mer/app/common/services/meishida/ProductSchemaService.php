@@ -46,26 +46,53 @@ class ProductSchemaService
 
     /**
      * 旧 1.0.272 客户端（无 storage 键）兼容口径。
-     * 2026-12-20 老板拍板：产地/生产商改选填 → 旧口径同步只留「净含量/保质期」
-     * （旧端不发 storage 键，不能把贮存条件加进来，否则旧端恒被拦；旧 4 必填已无人需要）。
+     * 2026-12-23 老板口径：必填只留 3 项（保质期/储存温度/包装图）→ 旧端只发得出保质期
+     * （旧端无 storage 键、包装图是「建议上传」通道），故旧口径只留「保质期」，
+     * 不能把 storage/packaging_image 加进来，否则旧端恒被拦。
      */
     public function legacyRequiredComplianceFields(): array
     {
-        return ['net_content', 'shelf_life'];
+        return ['shelf_life'];
     }
 
     /**
      * P0-2 预包装合规必填字段（提交审核强制；存草稿不拦）
-     * 2026-12-20 老板拍板口径 3+：必填 3 项=净含量/保质期/贮存条件(storage→ext.storage_temp)；
-     *   选填（建议填写）5 项=产地/生产商/生产许可证号（SC）/执行标准(exec_standard)/包装图（包装图保留「建议上传」语义：
-     *   缺失不拦提交，审核端可据此要求商户补图；字段仍落库/回显/展示，不删字段/表列）。
+     * 2026-12-23 老板口径（最终）：必填 2 项=保质期(shelf_life)/储存温度(storage→ext.storage_temp)；
+     *   其余全部选填：包装图/品种/品牌/产品标准证号/执行标准/生产商/生产许可证号(SC)/净含量/产地/包冰率/箱规
+     *   （字段仍落库/回显/展示，不删字段/表列；选填缺失不拦提交、不进缺项统计、不问责）。
+     *   产品标准证号 standard_no 与 执行标准 exec_standard 视为同一件事，任一有值即算已填。
      *   进口单证仍按 is_import=1 条件必填（见 conditionalRequiredFields）。
-     *   兼容：旧 1.0.272 客户端 payload 无 storage/exec_standard 键，调用方按 legacy 口径（净含量/保质期）放行。
+     *   兼容：旧 1.0.272 客户端 payload 无 storage 键，调用方按 legacy 口径（仅保质期）放行。
      * 依据《食品安全法》预包装食品标签要求。
      */
     public function requiredComplianceFields(): array
     {
-        return ['net_content', 'shelf_life', 'storage'];
+        return ['shelf_life', 'storage'];
+    }
+
+    /**
+     * 合并显示/合并判空的同义字段组（组内任一有值 = 已填；展示只出一行）。
+     * standard_no（产品标准证号）与 exec_standard（执行标准）是同一件事：生产库 628 条里
+     * 51 条填了 standard_no、131 条填了 exec_standard，只填 exec_standard 的有 80 条、
+     * 只填 standard_no 的 0 条 —— 所以按 standard_no 单字段判空会对那 80 条永远误报「没填产品标准证号」。
+     * @return array<string,string[]> 主字段 => 同义字段（主字段优先取主字段值）
+     */
+    public function complianceAliasGroups(): array
+    {
+        return [
+            'exec_standard' => ['exec_standard', 'standard_no'],
+            'standard_no' => ['standard_no', 'exec_standard'],
+        ];
+    }
+
+    /** 同义换算：给定字段值表，返回「该字段按同义组兜底后」的值（无同义组则原值） */
+    public function aliasValue(string $key, array $values): string
+    {
+        foreach (($this->complianceAliasGroups()[$key] ?? [$key]) as $k) {
+            $v = trim((string)($values[$k] ?? ''));
+            if ($v !== '') return $v;
+        }
+        return '';
     }
 
     /** 外部合规 key → ext 列映射（storage → storage_temp；其余同名；用于读写/回填/DTO） */
@@ -86,7 +113,7 @@ class ProductSchemaService
         ];
     }
 
-    /** 由 ext 行归一为外部 compliance 值（3 必填 + 选填 + 条件项；storage 取 storage_temp） */
+    /** 由 ext 行归一为外部 compliance 值（2 必填 + 选填 + 条件项；storage 取 storage_temp） */
     public function complianceValuesFromExt(array $ext): array
     {
         $isImport = (int)($ext['is_import'] ?? 0) === 1 ? 1 : 0;
@@ -98,6 +125,10 @@ class ProductSchemaService
             'storage' => $ext['storage_temp'] ?? '',
             'license_no' => $ext['license_no'] ?? '',
             'exec_standard' => $ext['exec_standard'] ?? '',
+            'standard_no' => $ext['standard_no'] ?? '',
+            'variety' => $ext['variety'] ?? '',
+            'brand_name' => $ext['brand_name'] ?? '',
+            'glaze_rate' => $ext['glaze_rate'] ?? '',
             'packaging_image' => $ext['packaging_image'] ?? '',
             'box_spec' => $ext['box_spec'] ?? '',
             'is_import' => $isImport,
@@ -143,8 +174,17 @@ class ProductSchemaService
         return $v === null || trim((string)$v) === '';
     }
 
+    /** 判空（同义组内的字段一律按「组内任一有值 = 已填」判；见 complianceAliasGroups） */
+    private function isEmptyForKey(string $key, array $values): bool
+    {
+        if (!isset($this->complianceAliasGroups()[$key])) {
+            return $this->isEmptyValue($values[$key] ?? null);
+        }
+        return $this->aliasValue($key, $values) === '';
+    }
+
     /**
-     * 提交审核前必填校验：核心 4 项 + 预包装合规必填 3 项（legacy=true 时净含量/保质期 2 项）+ 条件必填（进口单证）。
+     * 提交审核前必填校验：核心 4 项 + 预包装合规必填 2 项（legacy=true 时仅保质期 1 项）+ 条件必填（进口单证）。
      * @return string[] 缺失字段的中文名（空数组=通过）
      */
     public function missingRequiredFields(array $values, bool $legacyFour = false): array
@@ -158,7 +198,7 @@ class ProductSchemaService
         );
         $missing = [];
         foreach (array_unique($keys) as $k) {
-            if ($this->isEmptyValue($values[$k] ?? null)) {
+            if ($this->isEmptyForKey($k, $values)) {
                 $missing[] = $conf['fields'][$k]['name'] ?? $k;
             }
         }
@@ -177,7 +217,7 @@ class ProductSchemaService
         $keys = array_merge($requiredCompliance, $this->conditionalRequiredFields($values));
         $missing = [];
         foreach (array_unique($keys) as $k) {
-            if ($this->isEmptyValue($values[$k] ?? null)) {
+            if ($this->isEmptyForKey($k, $values)) {
                 $missing[] = $conf['fields'][$k]['name'] ?? $k;
             }
         }
@@ -185,26 +225,26 @@ class ProductSchemaService
     }
 
     /**
-     * 缺失字段按组返回（key 维度）：core=核心必填 / compliance=合规必填 3 项（legacy=true 时净含量/保质期 2 项）/ conditional=条件必填
+     * 缺失字段按组返回（key 维度）：core=核心必填 / compliance=合规必填 2 项（legacy=true 时仅保质期 1 项）/ conditional=条件必填
      * 供「存量商品合规白名单」判断：仅 compliance 缺失时可豁免，core/conditional 缺失仍拦。
-     * 2026-12-20 3+：compliance=净含量/保质期/贮存条件（产地/生产商/SC/执行标准/包装图选填，不参与缺项判断/不拦提交）。
+     * 2026-12-23：compliance=保质期/储存温度（包装图、净含量、产地、生产商、SC、执行标准/产品标准证号、品种、品牌等全部选填，不参与缺项判断/不拦提交）。
      */
     public function missingRequiredGroups(array $values, bool $legacyFour = false): array
     {
         $groups = ['core' => [], 'compliance' => [], 'conditional' => []];
         $requiredCompliance = $legacyFour ? $this->legacyRequiredComplianceFields() : $this->requiredComplianceFields();
         foreach ($this->requiredCoreFields() as $k) {
-            if ($this->isEmptyValue($values[$k] ?? null)) {
+            if ($this->isEmptyForKey($k, $values)) {
                 $groups['core'][] = $k;
             }
         }
         foreach ($requiredCompliance as $k) {
-            if ($this->isEmptyValue($values[$k] ?? null)) {
+            if ($this->isEmptyForKey($k, $values)) {
                 $groups['compliance'][] = $k;
             }
         }
         foreach ($this->conditionalRequiredFields($values) as $k) {
-            if ($this->isEmptyValue($values[$k] ?? null)) {
+            if ($this->isEmptyForKey($k, $values)) {
                 $groups['conditional'][] = $k;
             }
         }

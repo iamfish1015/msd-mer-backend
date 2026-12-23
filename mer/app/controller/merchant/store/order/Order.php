@@ -250,7 +250,7 @@ class Order extends BaseController
                 break;
         }
         $res = $this->repository->runDelivery($id, $this->request->merId(), $data, $split, $method);
-        return app('json')->success($type == OrderStatus::DELIVER_TYPE_SHIP_MENT ?'商家寄件订单创建成功' : '发货成功', $res);
+        return app('json')->success($type == OrderStatus::DELIVER_TYPE_SHIP_MENT ?'品牌寄件订单创建成功' : '发货成功', $res);
     }
 
     /**
@@ -769,14 +769,14 @@ class Order extends BaseController
             throw new ValidateException('取消的订单不存在');
         }
         if (!$orderInfo->task_id || !$orderInfo->kuaidi_order_id) {
-            throw new ValidateException('商家寄件订单信息不存在，无法取消');
+            throw new ValidateException('品牌寄件订单信息不存在，无法取消');
         }
         if ($orderInfo->is_stock_up != 1) {
             throw new ValidateException('订单状态不正确，无法取消寄件');
         }
 
         $this->repository->cancelShipment($orderInfo,$this->request->merId(),$msg);
-        return app('json')->success('商家寄件已取消');
+        return app('json')->success('品牌寄件已取消');
     }
 
     public function shipmentList()

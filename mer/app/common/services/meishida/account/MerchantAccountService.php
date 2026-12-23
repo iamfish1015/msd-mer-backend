@@ -180,7 +180,7 @@ class MerchantAccountService
     {
         return [
             'value' => null,
-            'reason' => '无"已签收未入账应收"真源：流水表只记已入账；分润表为分配快照非商户应收；订单表无签收应收金额字段。',
+            'reason' => '无"已签收未入账应收"真源：流水表只记已入账；分润表为分配快照非品牌应收；订单表无签收应收金额字段。',
         ];
     }
 
@@ -197,7 +197,7 @@ class MerchantAccountService
             return ['value' => null, 'reason' => 'eb_merchant.mer_money 字段不存在或不可读'];
         }
         if (!is_array($row) || !array_key_exists('mer_money', $row) || $row['mer_money'] === null) {
-            return ['value' => null, 'reason' => '商户不存在或 mer_money 为空'];
+            return ['value' => null, 'reason' => '品牌不存在或 mer_money 为空'];
         }
         return ['value' => self::money($row['mer_money']), 'reason' => ''];
     }

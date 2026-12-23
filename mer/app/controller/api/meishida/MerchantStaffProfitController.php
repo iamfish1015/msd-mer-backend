@@ -33,7 +33,7 @@ class MerchantStaffProfitController extends BaseController
     private function admin(): array
     {
         $staff = $this->staff();
-        if ((int)$staff['role'] !== 1) throw new ValidateException('仅商户管理员可设置业务员分润');
+        if ((int)$staff['role'] !== 1) throw new ValidateException('仅品牌管理员可设置业务员分润');
         return $staff;
     }
 

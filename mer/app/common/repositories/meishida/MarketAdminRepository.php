@@ -238,7 +238,7 @@ class MarketAdminRepository
     public function quoteBlacklistSave(array $data, int $adminId): array
     {
         $merId = (int)($data['mer_id'] ?? 0);
-        if ($merId <= 0) throw new ValidateException('缺少商户ID');
+        if ($merId <= 0) throw new ValidateException('缺少品牌ID');
         $status = (int)($data['status'] ?? 1);
         if (!in_array($status, [0, 1], true)) throw new ValidateException('状态不合法');
         $reason = mb_substr(trim((string)($data['reason'] ?? '')), 0, 255);

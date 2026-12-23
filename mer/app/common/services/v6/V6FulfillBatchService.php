@@ -741,7 +741,7 @@ class V6FulfillBatchService
             $merNames = $this->merchantNames([['mer_ids' => implode(',', $merIds)]]);
             $names = [];
             foreach ($merIds as $mid) $names[] = (string)($merNames[$mid] ?? ('商户#' . $mid));
-            throw new V6WriteException(403, 'CROSS_MERCHANT_FORBIDDEN', '该批次含多个商户的订单（' . implode('、', array_slice($names, 0, 5)) . '），不能整批派单；请拆批后按商户分别派单', [
+            throw new V6WriteException(403, 'CROSS_MERCHANT_FORBIDDEN', '该批次含多个品牌的订单（' . implode('、', array_slice($names, 0, 5)) . '），不能整批派单；请拆批后按品牌分别派单', [
                 'batch_no' => $batchNo,
                 'mer_ids' => $merIds,
                 'merchant_cnt' => count($merIds),
@@ -750,7 +750,7 @@ class V6FulfillBatchService
         $staffMerId = (int)($staff['mer_id'] ?? 0);
         $ownerType = (string)($staff['owner_type'] ?? '');
         if ($ownerType === 'merchant_self' && $staffMerId > 0 && $merIds && !in_array($staffMerId, $merIds, true)) {
-            throw new V6WriteException(403, 'CROSS_MERCHANT_FORBIDDEN', '该配送员属于其他商户，不能接本批次订单（商户自建配送员只能送自家订单）', [
+            throw new V6WriteException(403, 'CROSS_MERCHANT_FORBIDDEN', '该配送员属于其他品牌，不能接本批次订单（品牌自建配送员只能送自家订单）', [
                 'batch_no' => $batchNo,
                 'staff_id' => $staffId,
                 'staff_mer_id' => $staffMerId,

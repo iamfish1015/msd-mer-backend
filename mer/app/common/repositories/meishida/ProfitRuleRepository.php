@@ -486,7 +486,7 @@ class ProfitRuleRepository
                 'enabled' => in_array($level, ['L0', 'L1'], true),
                 'min' => $overrideMin,
                 'max' => $overrideMax,
-                'note' => '上级仅可为直接下属分销员设置 10%–60%，且不得超出商户/平台已设上限',
+                'note' => '上级仅可为直接下属分销员设置 10%–60%，且不得超出品牌/平台已设上限',
             ],
         ];
         $config['default_items'] = $this->defaultItems($config);
@@ -920,14 +920,14 @@ class ProfitRuleRepository
     {
         if (!isset(self::LEVEL_NAMES[$level])) $level = 'L0';
         $scope = [
-            'L0' => ['type' => 'all', 'label' => '全部范围（全局/商户级/商品级）'],
-            'L1' => ['type' => 'authorized', 'label' => '平台下发授权范围（商户级/商品级，不含全局规则）'],
+            'L0' => ['type' => 'all', 'label' => '全部范围（全局/品牌级/商品级）'],
+            'L1' => ['type' => 'authorized', 'label' => '平台下发授权范围（品牌级/商品级，不含全局规则）'],
             'L2' => [
                 'type' => 'region',
-                'label' => '本区域商户范围',
+                'label' => '本区域品牌范围',
                 'region_ids' => array_map('intval', (array)($ctx['region_ids'] ?? [])),
             ],
-            'L3' => ['type' => 'merchant', 'label' => '本店范围', 'mer_id' => (int)($ctx['mer_id'] ?? 0)],
+            'L3' => ['type' => 'merchant', 'label' => '本品牌范围', 'mer_id' => (int)($ctx['mer_id'] ?? 0)],
             'L4' => [
                 'type' => 'subordinate',
                 'label' => '直接下属分销员范围',
@@ -1014,25 +1014,25 @@ class ProfitRuleRepository
         }
         if ($level === 'L1') {
             if ($merId <= 0) {
-                throw new ValidateException('平台运营仅可在平台下发授权范围内调整商户级/商品级规则，全局规则仅平台超管可设');
+                throw new ValidateException('平台运营仅可在平台下发授权范围内调整品牌级/商品级规则，全局规则仅平台超管可设');
             }
             return;
         }
         if ($level === 'L2') {
             if ($merId <= 0) {
-                throw new ValidateException('区域合伙人仅可调整本区域商户的规则，不能设置全局规则');
+                throw new ValidateException('区域合伙人仅可调整本区域品牌的规则，不能设置全局规则');
             }
             $regionIds = array_map('intval', (array)($identity['region_ids'] ?? []));
             $merchantRegion = (int)Db::name('merchant')->where('mer_id', $merId)->value('region_id');
             if (!$regionIds || !in_array($merchantRegion, $regionIds, true)) {
-                throw new ValidateException('商户（ID:' . $merId . '）不在您的区域范围内，无权调整');
+                throw new ValidateException('品牌（ID:' . $merId . '）不在您的区域范围内，无权调整');
             }
             return;
         }
         if ($level === 'L3') {
             $ownMerId = (int)($identity['mer_id'] ?? 0);
             if ($ownMerId > 0 && $merId !== $ownMerId) {
-                throw new ValidateException('商户管理员只能设置本店分润规则');
+                throw new ValidateException('品牌管理员只能设置本品牌分润规则');
             }
         }
     }
@@ -1165,7 +1165,7 @@ class ProfitRuleRepository
         if ($productId > 0) {
             $product = Db::name('store_product')->where('product_id', $productId)->field('mer_id')->find();
             if (!$product) throw new ValidateException('商品不存在');
-            if ($merId > 0 && (int)$product['mer_id'] !== $merId) throw new ValidateException('商品不属于当前商户');
+            if ($merId > 0 && (int)$product['mer_id'] !== $merId) throw new ValidateException('商品不属于当前品牌');
             if ($skuUnique !== '' && !Db::name('store_product_attr_value')
                 ->where('product_id', $productId)->where('unique', $skuUnique)->count()) {
                 throw new ValidateException('SKU 不存在：' . $skuUnique);

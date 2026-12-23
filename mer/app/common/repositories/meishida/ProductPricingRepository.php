@@ -396,7 +396,7 @@ class ProductPricingRepository
         $rules = [
             ['key' => 'city', 'title' => '南宁邮政 · 同城配送', 'desc' => '平台统一安排南宁邮政配送；每天 08:00、13:00 截单，截单前下单当天送达，13:00 后次日送达（以结算页为准）。'],
             ['key' => 'express', 'title' => '全国物流', 'desc' => '按订单安排快递发货（顺丰/邮政等），运费与时效以结算页及物流为准。'],
-            ['key' => 'self', 'title' => '自配送', 'desc' => '商户自行配送；配送范围与送达时间以商户约定为准。'],
+            ['key' => 'self', 'title' => '自配送', 'desc' => '品牌自行配送；配送范围与送达时间以品牌约定为准。'],
         ];
         $ack = Db::name(self::RULE_ACK_TABLE)
             ->where('mer_id', $merId)
@@ -413,7 +413,7 @@ class ProductPricingRepository
     /** 商户确认配送规则（mer_id + 版本唯一，留痕） */
     public function ackDeliveryRule(int $merId, int $adminId = 0): array
     {
-        if ($merId <= 0) throw new ValidateException('商户信息缺失');
+        if ($merId <= 0) throw new ValidateException('品牌信息缺失');
         $now = date('Y-m-d H:i:s');
         $exists = Db::name(self::RULE_ACK_TABLE)
             ->where('mer_id', $merId)

@@ -77,7 +77,7 @@ class LogisticsNode extends BaseController
     {
         $merId = (int)$this->request->merId();
         if ($merId <= 0) {
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '商户身份无效，请重新登录');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '品牌身份无效，请重新登录');
         }
         $adminId = (int)$this->request->adminId();
         $level = $this->adminLevel($adminId);
@@ -159,7 +159,7 @@ class LogisticsNode extends BaseController
         $ownerType = (string)($staff['owner_type'] ?? 'own');
         if ($ownerType === 'merchant_self') {
             if ((int)($staff['mer_id'] ?? 0) !== $merId) {
-                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该配送员不属于本商户');
+                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该配送员不属于本品牌');
             }
             return;
         }
@@ -195,6 +195,6 @@ class LogisticsNode extends BaseController
         } catch (\Throwable $e) {
             // 查询异常 → fail-closed
         }
-        throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该配送员未接过本商户的订单，不能选择');
+        throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '该配送员未接过本品牌的订单，不能选择');
     }
 }

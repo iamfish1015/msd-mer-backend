@@ -1,11 +1,12 @@
 <?php
 // +----------------------------------------------------------------------
-// | 每食达 V6 · 平台端「系统」控制器（C 域，4 条）
+// | 每食达 V6 · 平台端「系统」控制器（C 域，5 条）
 // +----------------------------------------------------------------------
 // | GET sys/operator/list  操作日志（6 筛选 + 分页；export=1 返回 CSV 文本）
 // | GET sys/admin/list     平台账号列表（只读；永不返回 pwd/盐）    ← 仅超管
 // | GET sys/role/list      角色列表（rules 数量 + 权限码数量）      ← 仅超管
 // | GET sys/config/list    系统配置只读（只回白名单 key；敏感 ***） ← 仅超管
+// | GET sys/serve/account  一号通账户与余额只读（serve_token 永不返回）  ← 仅超管
 // | 红线：三条 sys 列表非超管 403（Service 内 superOnly 闸），即使被授予 sys.*.view 码。
 // +----------------------------------------------------------------------
 
@@ -88,6 +89,17 @@ class System extends BaseController
         $params = $this->params(['group']);
         $res = $this->svc->configList($params, $this->adminInfo());
         return $this->respond('v6/sys/config/list', $res);
+    }
+
+    /**
+     * GET /v6/api/sys/serve/account
+     * 一号通账户/余额/短信余量（只读）。一号通调不通也回 200：
+     * 用 data.remote.ok=false + code + message 说明原因，余额类字段为 null。
+     */
+    public function serveAccount()
+    {
+        $res = $this->svc->serveAccount($this->adminInfo());
+        return $this->respond('v6/sys/serve/account', $res);
     }
 
     // ------------------------------------------------------------------

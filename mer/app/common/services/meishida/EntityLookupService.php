@@ -155,7 +155,7 @@ class EntityLookupService
             if ($exact) {
                 $this->logSlow('merchants', $t0, $kw);
                 return ['list' => [], 'has_more' => false,
-                    'hint' => '请输入要精确匹配的商户ID / 统一社会信用代码 / 手机号 / 公司全称'];
+                    'hint' => '请输入要精确匹配的品牌ID / 统一社会信用代码 / 手机号 / 公司全称'];
             }
             $rows = [];
             foreach ($pool as $m) {
@@ -432,7 +432,7 @@ class EntityLookupService
         $exact = $this->toBool($params['exact'] ?? false);
         if ($merId > 0) {
             $m = Db::name('merchant')->where('mer_id', $merId)->field('mer_id,is_del')->find();
-            if (!$m || (int)$m['is_del'] !== 0) throw new ValidateException('商户不存在或已删除，请重新选择');
+            if (!$m || (int)$m['is_del'] !== 0) throw new ValidateException('品牌不存在或已删除，请重新选择');
         }
         $users = $this->loadAllUsers();
         $qual = app()->make(OwnerQualificationService::class);

@@ -720,7 +720,7 @@ class Auth extends BaseController
             return $item !== '';
         }));
         if (!count($certificate))
-            return app('json')->fail('该商户未上传证书');
+            return app('json')->fail('该品牌未上传证书');
         return app('json')->success($certificate);
     }
 

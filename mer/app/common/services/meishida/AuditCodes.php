@@ -287,7 +287,7 @@ class AuditCodes
             ],
             self::MERCHANT_STATUS_UPDATE => [
                 'domain' => 'merchant', 'module' => 'merchant', 'action' => 'status.update',
-                'label' => '商户启用/暂停/关闭', 'target_type' => 'merchant',
+                'label' => '品牌启用/暂停/关闭', 'target_type' => 'merchant',
                 'fields' => ['status', 'is_del', 'mer_name', 'contact_phone'],
                 'sensitive' => ['contact_phone', 'phone'], 'priority' => 'P0',
             ],
@@ -298,7 +298,7 @@ class AuditCodes
             // 不含手机号等 PII；sensitive 保留兜底擦除。
             self::MERCHANT_DISABLE => [
                 'domain' => 'merchant', 'module' => 'merchant', 'action' => 'disable',
-                'label' => '平台停用商户（仅超管）', 'target_type' => 'merchant',
+                'label' => '平台停用品牌（仅超管）', 'target_type' => 'merchant',
                 'fields' => [
                     'status', 'status_text', 'mer_state', 'state', 'mer_name',
                     'platform_disabled', 'prev_status', 'off_shelf_count',
@@ -308,7 +308,7 @@ class AuditCodes
             ],
             self::MERCHANT_ENABLE => [
                 'domain' => 'merchant', 'module' => 'merchant', 'action' => 'enable',
-                'label' => '平台启用商户（仅超管）', 'target_type' => 'merchant',
+                'label' => '平台启用品牌（仅超管）', 'target_type' => 'merchant',
                 'fields' => [
                     'status', 'status_text', 'mer_state', 'state', 'mer_name',
                     'platform_disabled', 'prev_status', 'off_shelf_count',

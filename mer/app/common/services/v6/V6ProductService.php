@@ -28,21 +28,35 @@
 namespace app\common\services\v6;
 
 use app\common\services\meishida\TestDataIsolationService;
+use app\common\services\meishida\SkuUnitService;
 use think\facade\Db;
 
 class V6ProductService
 {
-    /** 合规字段（9 项必填 + 单位/产地等辅助项）；顺序即前端展示顺序 */
+    /**
+     * 合规字段（顺序即前端展示顺序：必填 2 项在前，其余选填在后）。
+     *   required=true 只有 2 项：保质期 / 储存温度（2026-12-23 老板最终口径；包装图已改选填）；
+     *     缺项统计（missingFields/missingDetails）、审核风险标签（missing_cert）与 SQL 下推只认 required=true，
+     *     选填项缺失不阻塞提交、不进「缺资质/缺合规必填」统计、不出现问责文案。
+     *   fallback：同义兜底字段（exec_standard ← standard_no）。生产库 628 条里只填 exec_standard 的有 80 条、
+     *     只填 standard_no 的 0 条，所以「产品标准证号」按单字段判空会把这 80 条永远误报成没填。
+     *   merged_into：该字段不单独出展示行（并在 fallback 所指字段的取值里兜底），避免商户在两个近似字段间猜。
+     */
     public const COMPLIANCE_FIELDS = [
-        'variety' => ['label' => '品种', 'missing' => '没填品种', 'fix' => '填具体品种（如：带鱼段/虾仁）', 'impact' => '买家搜不到、审核不过'],
-        'brand_name' => ['label' => '品牌', 'missing' => '没填品牌', 'fix' => '填包装品牌名（无品牌填「无品牌」）', 'impact' => '审核要求品牌可追溯'],
-        'standard_no' => ['label' => '产品标准证号', 'missing' => '没填执行标准号', 'fix' => '填产品标准号（如 GB 2733）', 'impact' => '合规审核不通过'],
-        'shelf_life' => ['label' => '保质期', 'missing' => '没填保质期', 'fix' => '填保质期（如 12 个月）', 'impact' => '买家不敢下单、售后易纠纷'],
-        'storage_temp' => ['label' => '储存温度', 'missing' => '没填储存温度', 'fix' => '填储存温度（如 -18℃冷冻）', 'impact' => '冷链合规缺失'],
-        'exec_standard' => ['label' => '执行标准', 'missing' => '没填执行标准', 'fix' => '填执行标准（如 GB 19295）', 'impact' => '合规审核不通过'],
-        'producer' => ['label' => '生产商', 'missing' => '没填生产商', 'fix' => '填生产商全称（预包装食品必填）', 'impact' => '预包装合规缺失、平台被罚风险'],
-        'license_no' => ['label' => '生产许可证号', 'missing' => '没填 SC 许可证号', 'fix' => '填 SC 开头生产许可证号', 'impact' => '预包装合规缺失、不可上架'],
-        'packaging_image' => ['label' => '包装图', 'missing' => '没上传包装图', 'fix' => '上传含标签信息的包装正面图', 'impact' => '审核无法核验标签'],
+        'shelf_life' => ['label' => '保质期', 'required' => true,
+            'hint' => '必填：如 12 个月', 'missing' => '没填保质期', 'fix' => '填保质期（如 12 个月）', 'impact' => '买家不敢下单、售后易纠纷'],
+        'storage_temp' => ['label' => '储存温度', 'required' => true,
+            'hint' => '必填：如 -18℃冷冻', 'missing' => '没填储存温度', 'fix' => '填储存温度（如 -18℃冷冻）', 'impact' => '冷链合规缺失'],
+        'packaging_image' => ['label' => '包装图', 'required' => false,
+            'hint' => '选填（建议上传含标签的正面图，通过率更高）'],
+        'exec_standard' => ['label' => '执行标准 / 产品标准号', 'required' => false, 'fallback' => 'standard_no',
+            'hint' => '选填：与产品标准号是同一件事，填一个即可'],
+        'standard_no' => ['label' => '产品标准证号', 'required' => false, 'merged_into' => 'exec_standard',
+            'hint' => '选填：与「执行标准」同义，任一有值即算已填（界面合并成一行显示）'],
+        'producer' => ['label' => '生产商', 'required' => false, 'hint' => '选填：包装标签上的生产者名称'],
+        'license_no' => ['label' => '生产许可证号', 'required' => false, 'hint' => '选填：包装上有就填 SC 编号'],
+        'variety' => ['label' => '品种', 'required' => false, 'hint' => '选填：如 带鱼段/虾仁'],
+        'brand_name' => ['label' => '品牌', 'required' => false, 'hint' => '选填：包装品牌名（无品牌可留空）'],
     ];
 
     /** 状态文案（eb_store_product.status / is_show） */
@@ -332,8 +346,24 @@ class V6ProductService
      */
     private function normalizePlatformFilters(array $params): array
     {
+        // 2026-12-23 B1：商户名筛选契约名 mer_name_like（优先）；老参数 mer_name 未传新名时照旧生效。
+        //   长度上限 64（与 ListFilter::TEXT_MAX 同值）：Service 被直接调用时也守住这条边界。
+        $merNameLikeRaw = $params['mer_name_like'] ?? null;
+        $merNameLike = is_scalar($merNameLikeRaw) ? trim((string)$merNameLikeRaw) : '';
+        if ($merNameLike !== '' && mb_strlen($merNameLike, 'UTF-8') > 64) {
+            return [
+                'mer_name' => '', 'min_price' => null, 'max_price' => null, 'stock_state' => '',
+                'updated_within' => null, 'updated_from' => null, 'updated_to' => null,
+                'error' => [
+                    'http' => 400,
+                    'code' => 'PARAM_INVALID',
+                    'message' => 'mer_name_like 最长 64 个字符',
+                    'data' => ['field' => 'mer_name_like'],
+                ],
+            ];
+        }
         $out = [
-            'mer_name' => trim((string)($params['mer_name'] ?? '')),
+            'mer_name' => $merNameLike !== '' ? $merNameLike : trim((string)($params['mer_name'] ?? '')),
             'min_price' => null,
             'max_price' => null,
             'stock_state' => '',
@@ -779,12 +809,20 @@ class V6ProductService
 
         // SKU 表
         try {
+            // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（列未就绪时不查，格式层回退商品级）
+            $skuUnitColsReady = SkuUnitService::available();
             $skuRows = Db::name('store_product_attr_value')->where('product_id', $productId)
-                ->field('value_id,sku,stock,sales,price,cost,ot_price,image,bar_code,unique,weight,volume,min_price')
+                ->field('value_id,sku,stock,sales,price,cost,ot_price,image,bar_code,unique,weight,volume,min_price'
+                    . ($skuUnitColsReady ? ',unit,box_spec' : ''))
                 ->order('value_id', 'asc')->select()->toArray();
             $attrs = Db::name('store_product_attr')->where('product_id', $productId)
                 ->field('attr_name,attr_values')->select()->toArray();
-            $item['sku_list'] = $this->formatSkus($skuRows, $degraded);
+            $item['sku_list'] = $this->formatSkus(
+                $skuRows,
+                $degraded,
+                (string)($r['unit_name'] ?? ''),
+                (string)($ext['box_spec'] ?? '')
+            );
             $item['attr_list'] = array_map(static function ($a) {
                 return [
                     'name' => (string)$a['attr_name'],
@@ -800,38 +838,10 @@ class V6ProductService
             $degraded[] = 'product.sku';
         }
 
-        // 档位价（阶梯价/客户类型价 808 行；档位浮动规则）
-        try {
-            $tierRows = Db::name('product_tier_price')->where('product_id', $productId)
-                ->where('status', 1)
-                ->field('tier_price_id,attr_unique,customer_type,min_qty,price,price_version')
-                ->order('min_qty', 'asc')->select()->toArray();
-            $item['tier_prices'] = array_map(static function ($t) {
-                return [
-                    'id' => (int)$t['tier_price_id'],
-                    'sku_unique' => (string)($t['attr_unique'] ?? ''),
-                    'customer_type' => (string)($t['customer_type'] ?? ''),
-                    'min_qty' => (int)($t['min_qty'] ?? 0),
-                    'price' => V6Support::moneyOrNull($t['price'] ?? null),
-                    'price_version' => (int)($t['price_version'] ?? 0),
-                ];
-            }, $tierRows);
-            $ruleRows = Db::name('meishida_price_tier')->where('product_id', $productId)->where('status', 1)
-                ->field('tier_id,sku_unique,tier_no,mode,value')->order('tier_no', 'asc')->select()->toArray();
-            $item['tier_rules'] = array_map(static function ($t) {
-                return [
-                    'tier_no' => (int)$t['tier_no'],
-                    'sku_unique' => (string)($t['sku_unique'] ?? ''),
-                    'mode' => (int)$t['mode'],
-                    'mode_text' => (int)$t['mode'] === 1 ? '按点数浮动%' : '固定金额',
-                    'value' => V6Support::moneyOrNull($t['value'] ?? null),
-                ];
-            }, $ruleRows);
-        } catch (\Throwable $e) {
-            $item['tier_prices'] = null;
-            $item['degraded'][] = 'product.tiers';
-            $degraded[] = 'product.tiers';
-        }
+        // 2026-12-23 取消多档位价：不再读 eb_product_tier_price / eb_meishida_price_tier，
+        // 档位数据恒为空数组（历史 1043 行保留归档，不物理删除）
+        $item['tier_prices'] = [];
+        $item['tier_rules'] = [];
 
         // 合规字段 + 缺失清单
         $item['compliance'] = $this->compliance($ext);
@@ -924,6 +934,43 @@ class V6ProductService
         // 缺成本筛选（运营最常查）
         if (!empty($params['missing_cost'])) {
             $q->where('p.cost', '<=', 0);
+        }
+
+        // ===== 2026-12-23 B1：商户商品列表统一筛选（与平台商品库同口径、同 SQL 片段）=====
+        //   售卖态多选 status[]：单值 status 仍走上面那段老逻辑（含 on_sale 派生），多选才进这里
+        $statusList = array_values(array_unique(array_filter(array_map('intval', (array)($params['status_list'] ?? [])), static function ($v) {
+            return $v >= 0;
+        })));
+        if ($statusList) {
+            $q->whereIn('p.status', $statusList);
+        }
+        //   审核态多选 audit_status[]（真源 ext.audit_status；on_sale 派生口径下不再叠加，避免自相矛盾）
+        $auditList = array_values(array_unique(array_filter(array_map('intval', (array)($params['audit_status_list'] ?? [])), static function ($v) {
+            return $v >= 0 && $v <= 3;
+        })));
+        if ($auditList && !$onSale) {
+            $q->whereIn('e.audit_status', $auditList);
+        }
+        //   售价区间：口径与列表展示完全一致（min_price>0 取 min_price，否则 price）
+        if (isset($params['price_min']) && $params['price_min'] !== null) {
+            $q->whereRaw(self::SALE_PRICE_SQL . ' >= ?', [(float)$params['price_min']]);
+        }
+        if (isset($params['price_max']) && $params['price_max'] !== null) {
+            $q->whereRaw(self::SALE_PRICE_SQL . ' <= ?', [(float)$params['price_max']]);
+        }
+        //   库存区间（p.stock）
+        if (isset($params['stock_min']) && $params['stock_min'] !== null) {
+            $q->where('p.stock', '>=', (int)$params['stock_min']);
+        }
+        if (isset($params['stock_max']) && $params['stock_max'] !== null) {
+            $q->where('p.stock', '<=', (int)$params['stock_max']);
+        }
+        //   更新时间区间（真源 ext.update_time；无 ext 行 = 无更新时间，区间内筛不到）
+        if (!empty($params['updated_from'])) {
+            $q->where('e.update_time', '>=', (string)$params['updated_from']);
+        }
+        if (!empty($params['updated_to'])) {
+            $q->where('e.update_time', '<=', (string)$params['updated_to']);
         }
 
         $total = (clone $q)->count();
@@ -1102,7 +1149,7 @@ class V6ProductService
         ];
     }
 
-    private function formatSkus(array $rows, array &$degraded): array
+    private function formatSkus(array $rows, array &$degraded, string $fbUnit = '', string $fbBoxSpec = ''): array
     {
         if (!$rows) return [];
         $out = [];
@@ -1124,6 +1171,9 @@ class V6ProductService
                 'bar_code' => (string)($s['bar_code'] ?? '') ?: null,
                 'image' => (string)($s['image'] ?? '') ?: null,
                 'weight' => (float)($s['weight'] ?? 0),
+                // 2026-12-23 B1：审核台按「规格自己的单位/包装规格」核对，缺失回退商品级
+                'unit' => SkuUnitService::unitOf($s, $fbUnit),
+                'box_spec' => SkuUnitService::boxSpecOf($s, $fbBoxSpec),
             ];
         }
         return $out;
@@ -1410,10 +1460,15 @@ class V6ProductService
     /**
      * 审核台状态页签计数：与列表同一 where（只去掉状态维度），一次聚合查询。
      * 硬断言：pending + approved + rejected + draft == all（4 个 audit_status 值互斥且穷尽 0–3）。
+     *
+     * 2026-12-23 B2：状态维度有两个入参（status 单值 / status_list 多选），两个都必须去掉，
+     *   否则 status 走多选写法时 tab_counts 会被收窄成「当前状态」，页签数字全塌。
      */
     private function auditTabCounts(array $params, array $f): array
     {
-        $q = $this->auditBaseQuery($params, $f, -1);
+        $fNoStatus = $f;
+        $fNoStatus['status_list'] = [];
+        $q = $this->auditBaseQuery($params, $fNoStatus, -1);
         $row = $q->field("COUNT(*) AS all_c,
             SUM(CASE WHEN e.audit_status = 1 THEN 1 ELSE 0 END) AS pending,
             SUM(CASE WHEN e.audit_status = 3 THEN 1 ELSE 0 END) AS approved,
@@ -1457,7 +1512,7 @@ class V6ProductService
     /**
      * 把单个风险条件下推到 SQL。返回 false = 不认识的风险码（调用方 fail-open + degraded）。
      * 条件必须与 riskTags() 一一对应：
-     *   missing_cert          ⇔ missingFields($ext) 非空（9 项合规字段任一为空/全空白）
+     *   missing_cert          ⇔ missingFields($ext) 非空（必填 2 项任一为空/全空白；选填不计）
      *   missing_cost          ⇔ (float)p.cost <= 0
      *   negotiable            ⇔ (int)p.is_price_negotiable === 1
      *   audit_timeout/timeout ⇔ 待审（基座已限定 audit_status=1）且 create_time 早于 24 小时
@@ -1472,6 +1527,10 @@ class V6ProductService
             case 'missing_cert':
                 $parts = [];
                 foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
+                    // 只认必填 2 项：选填项（含包装图）缺失不进「缺合规必填/缺资质」统计（2026-12-23 老板最终口径）
+                    if (empty($meta['required'])) {
+                        continue;
+                    }
                     // 字段名来自类内常量，仍做白名单自证，绝不拼外部输入
                     if (!preg_match('/^[a-z][a-z0-9_]{1,31}$/', $field)) {
                         continue;
@@ -1523,6 +1582,9 @@ class V6ProductService
      */
     private function riskCounts(array $params, array $f): array
     {
+        // 2026-12-23 B2：口径固定 = 待审队列，状态维度一律由这里的 $status=1 决定；
+        //   status_list（多选写法）必须清掉，否则会把风险 Tab 的计数算成多选状态的件数。
+        $f['status_list'] = [];
         $cutoff = $this->riskCutoff();
         $tags = [
             'missing_cert',
@@ -1648,41 +1710,66 @@ class V6ProductService
         return array_values(array_unique($tags));
     }
 
-    /** 合规字段取值表（缺失返回 []) */
+    /** 合规字段取值（含同义兜底；缺失返回 null） */
+    private function complianceValue(?array $ext, string $field, array $meta)
+    {
+        $keys = [$field];
+        if (!empty($meta['fallback'])) {
+            $keys[] = (string)$meta['fallback'];
+        }
+        foreach ($keys as $k) {
+            $v = $ext[$k] ?? null;
+            $v = is_string($v) ? trim($v) : $v;
+            if (!($v === '' || $v === null)) {
+                return $v;
+            }
+        }
+        return null;
+    }
+
+    /** 合规字段取值表（缺失返回 null；required=true 即提交必填 2 项，其余为选填） */
     private function compliance(?array $ext): array
     {
         $out = [];
         foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
-            $v = $ext[$field] ?? null;
-            $v = is_string($v) ? trim($v) : $v;
+            // 同义字段只出一行（standard_no 合到 exec_standard），避免商户在两个近似字段间猜
+            if (!empty($meta['merged_into'])) {
+                continue;
+            }
+            $v = $this->complianceValue($ext, $field, $meta);
             $out[$field] = [
                 'label' => $meta['label'],
-                'value' => ($v === '' || $v === null) ? null : $v,
-                'filled' => !($v === '' || $v === null),
+                'value' => $v,
+                'filled' => $v !== null,
+                'required' => !empty($meta['required']),
+                'hint' => (string)($meta['hint'] ?? ''),
             ];
         }
-        // 辅助项
+        // 辅助项（全部选填）
         foreach (['origin' => '产地', 'net_content' => '净含量', 'box_spec' => '箱规', 'glaze_rate' => '包冰率', 'is_import' => '是否进口'] as $f => $label) {
             $v = $ext[$f] ?? null;
-            $out[$f] = ['label' => $label, 'value' => ($v === '' || $v === null) ? null : $v, 'filled' => !($v === '' || $v === null)];
+            $out[$f] = ['label' => $label, 'value' => ($v === '' || $v === null) ? null : $v,
+                'filled' => !($v === '' || $v === null), 'required' => false, 'hint' => ''];
         }
         return $out;
     }
 
+    /** 缺项 key 列表（只算必填 2 项；选填缺失不算缺项） */
     private function missingFields(?array $ext): array
     {
         $missing = [];
         foreach (self::COMPLIANCE_FIELDS as $field => $meta) {
-            $v = $ext[$field] ?? null;
-            if (is_string($v)) $v = trim($v);
-            if ($v === '' || $v === null) {
+            if (empty($meta['required'])) {
+                continue;
+            }
+            if ($this->complianceValue($ext, $field, $meta) === null) {
                 $missing[] = $field;
             }
         }
         return $missing;
     }
 
-    /** 缺失项清单：每项含「缺什么 → 补什么 → 影响」 */
+    /** 缺失项清单：每项含「缺什么 → 补什么 → 影响」（只列必填 2 项） */
     private function missingDetails(?array $ext): array
     {
         $out = [];
@@ -1691,6 +1778,7 @@ class V6ProductService
             $out[] = [
                 'field' => $field,
                 'label' => $meta['label'],
+                'required' => true,
                 'missing' => $meta['missing'],
                 'fix' => $meta['fix'],
                 'impact' => $meta['impact'],
@@ -1928,7 +2016,7 @@ class V6ProductService
             'product_filters' => '商品库筛选项（2026-12-20）：mer_name 为商户名模糊（先查 eb_merchant 拿 mer_id 集合再 whereIn）；min_price/max_price 按「售价」= min_price>0?min_price:price（与列表展示同口径）；stock_state：out=stock<=0 / low=1–10 / in=>10（stock 为 NULL 三种都不命中）；updated_within：d1/d7/d30/old，真源 eb_meishida_product_ext.update_time（无 ext 行不命中）',
             'product_sort' => '商品库排序白名单：create_time/price/min_price/stock/sales/sort/product_id + quality_score/audit_status/update_time（ext 维度，缺值恒排最后）；非法 sort/order 一律 400 PARAM_INVALID',
             'update_time' => '列表「最后更新时间」真源 = eb_meishida_product_ext.update_time（MySQL ON UPDATE 维护；eb_store_product 无该列）；无 ext 行 → null（显示「—」，不拿 create_time 冒充）',
-            'compliance' => '9 项必填合规字段来自 eb_meishida_product_ext',
+            'compliance' => '合规字段来自 eb_meishida_product_ext；每行带 required（true=必填 2 项：保质期/储存温度，false=选填含包装图），missing[]/missing_count 只算 required=true 的项',
             'audit_status_dim' => '审核队列状态维度（2026-12-20）：status=1 待审（默认，保持改造前行为）/3 已通过/2 已驳回/0 草稿/all 全部；非法值 400；INNER JOIN ext：无 ext 行的商品进不了审核台',
             'audit_filters' => '审核队列筛选项：mer_id 精确 / mer_name 模糊 / cate_code+cate_codes（msd_cate_def 按 parent_code 展开含子类，多值逗号分隔）/ cate_id+cate_ids（eb_store_category 平台分类树，含子类）/ keyword（商品名+编码）/ date_from+date_to（默认按状态推导：待审与草稿用 submit_time，缺失回退 create_time；已通过/已驳回用 audit_time；all 用 COALESCE(audit_time, submit_time, create_time)；可用 date_field 显式指定）',
             'audit_sort' => '审核队列排序：submit_time/audit_time/wait_hours + 兼容旧 create_time；status=3/2 未显式传 sort 时默认 audit_time desc；wait_hours 待审=now-create_time、已审结=audit_time-submit_time（表达式排序，空值最后）',

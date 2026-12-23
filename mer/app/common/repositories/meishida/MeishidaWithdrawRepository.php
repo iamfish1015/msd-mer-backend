@@ -115,7 +115,7 @@ class MeishidaWithdrawRepository
             $staffMerId = $staffRepo->staffMerId($uid);
             // 离职后不再产生新提成，但钱包里的历史已生效提成仍可提取（设计 §2.9 离职口径）
             if ($staffMerId <= 0) $staffMerId = app()->make(StaffWalletRepository::class)->merIdOf($uid);
-            if ($staffMerId <= 0) throw new ValidateException('您不是商户销售员，无法申请提成提现');
+            if ($staffMerId <= 0) throw new ValidateException('您不是品牌销售员，无法申请提成提现');
         }
         $amount = round($amount, 2);
         $cfg = app()->make(MeishidaCommissionConfigRepository::class);
@@ -311,7 +311,7 @@ class MeishidaWithdrawRepository
         $openid = $this->routineOpenid((int)$row['uid']);
         if ($openid === '') throw new ValidateException('用户未绑定小程序微信，无法转账到零钱');
         if (!systemConfig('transfer_scene_id')) {
-            throw new ValidateException('请先在支付设置中配置商家转账场景ID');
+            throw new ValidateException('请先在支付设置中配置品牌转账场景ID');
         }
 
         $retry = (int)($row['pay_retry'] ?? 0);

@@ -7,10 +7,14 @@
 // | 2026-12-21（只增不删）：
 // |   /m6/api/product/list      + cate_ids / cate_codes（多值、含子类）+ on_sale + with_sum（合计行）
 // |   /m6/api/product/category/list  分类树 + 本店件数（含子类；父类 = 自己 + 全部后代）
+// | 2026-12-23 B1：接统一筛选/排序入参（同一份 ListFilter 口径）
+// |   name_like / status[] / audit_status[] / price_min|max / stock_min|max /
+// |   updated_from|to / cate_id|cate_ids / sort+order；响应带 filter_applied / filter_ignored
 // +----------------------------------------------------------------------
 
 namespace app\controller\m6;
 
+use app\common\services\meishida\ListFilter;
 use app\common\services\v6\V6MerchantContextService;
 use app\common\services\v6\V6ProductService;
 use app\common\services\v6\V6Support;
@@ -19,7 +23,18 @@ use think\App;
 
 class Product extends BaseController
 {
-    private const SORT_WHITELIST = ['create_time', 'price', 'min_price', 'stock', 'sales', 'sort', 'product_id'];
+    /** 排序白名单：请求值 => 库列名（右值只来自这里；带 p. 前缀由服务统一拼） */
+    private const SORT_MAP = [
+        'create_time' => 'create_time',
+        'createdAt' => 'create_time',
+        'price' => 'price',
+        'min_price' => 'min_price',
+        'salePrice' => 'min_price',
+        'stock' => 'stock',
+        'sales' => 'sales',
+        'sort' => 'sort',
+        'product_id' => 'product_id',
+    ];
 
     public function __construct(App $app)
     {
@@ -29,6 +44,9 @@ class Product extends BaseController
     public function lst()
     {
         $merId = (int)$this->request->merId();
+        if ($merId <= 0) {
+            return V6Support::unauthorized('未登录或登录已过期');
+        }
         $ctx = (array)$this->request->v6Merchant();
         /** @var V6MerchantContextService $ctxSvc */
         $ctxSvc = app()->make(V6MerchantContextService::class);
@@ -44,25 +62,68 @@ class Product extends BaseController
         }
 
         [$page, $pageSize] = V6Support::pageParams($this->request);
-        [$sort, $dir] = V6Support::sortField($this->request, self::SORT_WHITELIST, 'create_time', 'desc');
+
+        $lf = new ListFilter((array)$this->request->param());
+
+        $sort = $lf->sort(self::SORT_MAP, 'create_time', 'desc');
+        if ($sort['error'] !== null) {
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        $nameLike = $lf->text('name_like');
+        $priceMin = $lf->money('price_min');
+        $priceMax = $lf->money('price_max');
+        $lf->rangeOk('price', $priceMin, $priceMax);
+        $stockMin = $lf->num('stock_min');
+        $stockMax = $lf->num('stock_max');
+        $lf->rangeOk('stock', $stockMin, $stockMax);
+
+        $upFrom = $lf->dateFrom('updated_from');
+        $upTo = $lf->dateTo('updated_to');
+        $lf->dateRangeOk('updated', $upFrom, $upTo);
+
+        $statusList = $lf->ints('status');
+        // audit_status 老口径同时认页签词（draft/pending/rejected/passed）；只有纯数字/逗号串才按多选解析，
+        // 否则原样透传给服务里的 mapAuditStatus（不在这里 400，避免把已上线的审核态页签打坏）
+        $auditRaw = trim((string)$this->request->param('audit_status', ''));
+        $auditList = ($auditRaw !== '' && preg_match('/^-?\d+(,-?\d+)*$/', $auditRaw)) ? $lf->ints('audit_status') : [];
+        $cateIds = $lf->ints('cate_ids');
+
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        // 老参数 keyword / cate_id / cate_ids / cate_codes 全部保留（新参数优先）
+        $cateId = (int)$this->request->param('cate_id', 0);
+
         $params = [
             'page' => [$page, $pageSize],
-            'sort' => [$sort, $dir],
-            'keyword' => trim((string)$this->request->param('keyword', '')),
-            'cate_id' => (int)$this->request->param('cate_id', 0),
-            // 2026-12-21 分类多值 + 含子类（与平台商品库同款参数名）
-            'cate_ids' => trim((string)$this->request->param('cate_ids', '')),
+            'sort' => [$sort['field'], $sort['dir']],
+            'keyword' => $nameLike !== null ? $nameLike : trim((string)$this->request->param('keyword', '')),
+            'cate_id' => $cateId,
+            // 分类多值 + 含子类（与平台商品库同款参数名）
+            'cate_ids' => $cateIds ? implode(',', $cateIds) : trim((string)$this->request->param('cate_ids', '')),
             'cate_codes' => trim((string)$this->request->param('cate_codes', '')),
             'with_children' => $this->request->param('with_children', ''),
             // 在售口径（老板 2026-12-21 拍板）：on_sale=1 = 审核通过 + 已上架 + 有库存
             'on_sale' => $this->request->param('on_sale', ''),
             'with_sum' => $this->request->param('with_sum', '1'),
-            'status' => $this->request->param('status', ''),
+            // 单值 status 只在没传 status[] 时生效（老语义保留）
+            'status' => $statusList ? '' : $this->request->param('status', ''),
+            'status_list' => $statusList,
             'is_show' => $this->request->param('is_show', ''),
             'missing_cost' => (int)$this->request->param('missing_cost', 0),
             // 审核状态筛选（2026-12-19 修复：此前该参数被忽略，审核状态页筛不出数据）
             //   接受 0/1/2/3 与页签名 draft/pending/rejected/passed，非法值 400
-            'audit_status' => (string)$this->request->param('audit_status', ''),
+            'audit_status' => $auditList ? '' : $auditRaw,
+            'audit_status_list' => $auditList,
+            'price_min' => $priceMin,
+            'price_max' => $priceMax,
+            'stock_min' => $stockMin,
+            'stock_max' => $stockMax,
+            'updated_from' => $upFrom,
+            'updated_to' => $upTo,
         ];
 
         /** @var V6ProductService $svc */
@@ -77,7 +138,14 @@ class Product extends BaseController
                 $e['data'] ?? null
             );
         }
-        return V6Support::ok($res['data'], (array)$res['degraded']);
+
+        $data = $res['data'];
+        if (is_array($data)) {
+            $meta = $lf->meta();
+            $data['filter_applied'] = $meta['filter_applied'];
+            $data['filter_ignored'] = $meta['filter_ignored'];
+        }
+        return V6Support::ok($data, (array)$res['degraded']);
     }
 
     /**

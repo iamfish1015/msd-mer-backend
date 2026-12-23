@@ -246,7 +246,7 @@ class ProductImport extends Command
                 $this->merchantCategoryMap[$name] = $categoryId;
                 $output->writeln("  创建商户分类: {$name} (ID: {$categoryId})");
             } catch (\Exception $e) {
-                $output->error("  商户分类创建失败: {$name} - " . $e->getMessage());
+                $output->error("  品牌分类创建失败: {$name} - " . $e->getMessage());
             }
         }
     }

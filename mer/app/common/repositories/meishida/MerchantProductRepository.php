@@ -19,6 +19,8 @@ use app\common\service\meishida\SpuSyncService;
 use app\common\repositories\system\merchant\MerchantRepository;
 use app\common\services\meishida\ProductAuditOperatorService;
 use app\common\services\meishida\ProductPublishGuardService;
+use app\common\services\meishida\SkuNameService;
+use app\common\services\meishida\SkuUnitService;
 use think\exception\ValidateException;
 use think\facade\Cache;
 use think\facade\Db;
@@ -51,7 +53,7 @@ class MerchantProductRepository
     ];
     /**
      * P0-2 预包装合规字段（落 eb_meishida_product_ext；小程序端 compliance 子对象提交）
-     * 必填校验见 ProductSchemaService::requiredComplianceFields()（2026-12-20 3+：3 必填/5 选填/进口条件项）
+     * 必填校验见 ProductSchemaService::requiredComplianceFields()（2026-12-23：必填 2 项=保质期/储存温度，其余全部选填（含包装图）/进口条件项）
      * 外部 key：storage（→ ext.storage_temp）、exec_standard、box_spec、shelf_life；其余同名。
      */
     const COMPLIANCE_FIELDS = [
@@ -110,7 +112,7 @@ class MerchantProductRepository
         $query = Db::name(self::STAFF_TABLE)->where('uid', $uid)->where('is_del', 0);
         if ($merId > 0) $query->where('mer_id', $merId);
         $row = $query->order('role asc,id asc')->find();
-        if (!$row) throw new ValidateException('您不是该商家的员工');
+        if (!$row) throw new ValidateException('您不是该品牌的员工');
         if ($need) {
             if ((int)$row['role'] === 1) return $row; // 管理员全权
             // V5.1 P0（2026-12-18 商户员工权限）：签名不变，$need 支持三类取值：
@@ -128,7 +130,7 @@ class MerchantProductRepository
                 if (substr($need, -5) === '_view') return $row;
                 throw new ValidateException('当前员工分组无此权限（只读）：只读员工不能执行该操作，请主账号处理');
             }
-            throw new ValidateException('仅商家管理员可操作商品');
+            throw new ValidateException('仅品牌管理员可操作商品');
         }
         return $row;
     }
@@ -219,18 +221,16 @@ class MerchantProductRepository
         // ---- M1 双轨（2026-12-19）：在售商品「资料变更」→ 新值进 ext.pending_payload 待审区，
         // 主表/内容表/SPU 一律保持旧值、商品不下架；审核通过 apply、驳回 discard（仍售）。
         // 复审判定所需的快照全部在 edit() 之前取好，因此这里可以先判后写（避免"先写新值再回滚"）。
-        $wasLive = (int)($product['is_show'] ?? 0) === 1;
-        $wasApproved = $this->approvedAudit($extBefore) || $wasLive;
-        $reaudit = $wasApproved && $this->contentChanged($payload, $product, $extBefore, $attrBefore, $contentBefore);
+        // 判定逻辑整段收在 auditDecision()（纯函数、不碰 DB），改口径只改那一处，断言脚本也直接复跑它。
         $auditRequired = \app\common\services\meishida\ProductAuditConfig::required();
-        // 规格结构（规格组/规格值/spec_type）变更不做双轨：结构差异无法逐字段并排审核，
-        // 且 SKU 行是 C 端交易真源，误挡会直接挂单；这类变更仍走「下架转待审」旧路径（见 05-未做与风险）。
-        $structureChanged = (array_key_exists('attr', $payload)
-                && $this->attrSignature((array)$payload['attr']) !== $this->attrSignature($attrBefore))
-            || (array_key_exists('spec_type', $payload)
-                && (int)($product['spec_type'] ?? 0) !== (int)$payload['spec_type']);
         $pendingSupported = \app\common\services\meishida\ProductMaterialPendingService::supported();
-        $usePending = $reaudit && $auditRequired && $wasLive && !$structureChanged && $pendingSupported;
+        $decision = $this->auditDecision(
+            $payload, $product, $extBefore, $attrBefore, $contentBefore, $auditRequired, $pendingSupported
+        );
+        $wasLive = $decision['live'];
+        $wasApproved = $decision['approved'];
+        $reaudit = $decision['reaudit'];
+        $usePending = $decision['use_pending'];
         // 2026-12-20 P0 + G8「供货价修改需平台审核」：只要商品有「对外生效版本」（在售 或 审核已通过，含已下架），
         // 小程序链改供货价 → fail-closed 拦下并指路电脑端（小程序本期不做待审 UI，绝不静默直改分润基数）。
         if ($wasApproved && $auditRequired && $pendingSupported) {
@@ -306,12 +306,11 @@ class MerchantProductRepository
         // 名称/图片/类目/详情/规格/合规参数等「内容」变更需重新审核。
         // 已在售（含存量无 ext 行/历史 audit_time 为空的老商品）一律视为「已审核基线」，
         // 内容变更即转复审；这样存量 195 条在售商品不会因缺少审核行而绕过复审。
-        // 说明：$reaudit / $wasLive / $wasApproved / $auditRequired 已在 edit() 之前算好（双轨判定需要）。
-        $autoKeptOnline = false;
-        if ($reaudit && !$auditRequired) {
+        // 说明：$reaudit / $wasLive / $wasApproved / $auditRequired / $usePending 都在 edit() 之前
+        // 由 auditDecision() 算好（双轨判定需要）；这里只按判定结果落库。
+        $autoKeptOnline = $decision['keep_approved'];
+        if ($autoKeptOnline) {
             // 1.0.271 免审核开关：内容变更不触发复审、不下架；保持已通过状态（补 audit_time 以便后续 approvedAudit 判定）
-            $reaudit = false;
-            $autoKeptOnline = true;
             $keepTime = (string)($extBefore['audit_time'] ?? '');
             $this->saveAuditStatus($id, self::AUDIT_APPROVED, [
                 'audit_time' => $keepTime !== '' ? $keepTime : date('Y-m-d H:i:s'),
@@ -341,11 +340,8 @@ class MerchantProductRepository
                 $this->saveAuditStatus($id, self::AUDIT_DRAFT, ['reject_reason' => '']);
             }
         }
-        $auditAfter = $usePending
-            ? self::AUDIT_PENDING
-            : ($reaudit
-                ? ($wasLive ? self::AUDIT_PENDING : self::AUDIT_DRAFT)
-                : ($autoKeptOnline ? self::AUDIT_APPROVED : (isset($extBefore['audit_status']) ? (int)$extBefore['audit_status'] : null)));
+        // 落库后的审核状态与上下架一律取 auditDecision() 的预判，不在这里二次判断（避免两套口径）
+        $auditAfter = $decision['audit_after'];
         if ($usePending) {
             $message = '已保存并提交资料变更审核；审核期间买家继续看到当前信息，商品不会下架';
         } elseif ($reaudit) {
@@ -370,7 +366,7 @@ class MerchantProductRepository
         $this->recalcQuality($id);
         return [
             'product_id' => $id, 'mer_id' => $merId, 'reaudit' => $reaudit,
-            'is_show' => $usePending ? 1 : ($reaudit && $wasLive ? 0 : (int)($product['is_show'] ?? 0)),
+            'is_show' => $decision['is_show_after'],
             'kept_online' => $usePending ? 1 : 0,
             'pending_fields' => array_keys($pendingMaterial),
             // 2026-12-20 13:35 免审口径：主图/图集已即时写主表 + 回刷 SPU
@@ -467,17 +463,7 @@ class MerchantProductRepository
             ->where('is_show', 1)
             ->column('unique');
         if (!$uniques) throw new ValidateException('请先添加可售规格');
-        if (empty($product['is_price_negotiable'])) {
-            $has = Db::name(self::TIER_TABLE)
-                ->where('product_id', $id)
-                ->where('status', 1)
-                ->whereIn('attr_unique', $uniques)
-                ->group('attr_unique')
-                ->column('attr_unique');
-            if (count($has) < count($uniques)) {
-                throw new ValidateException('请为每个规格配置档位价');
-            }
-        }
+        // 2026-12-23 取消多档位价：不再校验「每个规格需配置档位价」（一个规格一个价，售价即成交价）
         // 成本价（供货价/最低成本价）必填：每 SKU >0 且 <= 售价（分润/毛利基数；避免 0 成本过审）
         \app\common\services\meishida\ProductPublishGuardService::assertCosts($id, $product, 'merchant');
 
@@ -649,27 +635,31 @@ class MerchantProductRepository
         $product['attr'] = $attr;
 
         $skus = Db::name('store_product_attr_value')->where('product_id', $id)
-            ->field('value_id,sku,unique,price,ot_price,cost,stock,image,is_show,is_default_select,weight,volume,bar_code')
+            ->field('value_id,sku,unique,detail,price,ot_price,cost,stock,image,is_show,is_default_select,weight,volume,bar_code'
+                . (SkuUnitService::available() ? ',unit,box_spec' : ''))
             ->order('value_id asc')->select()->toArray();
         $skuByUnique = [];
         $basePrice = [];
+        // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格；SKU 未填则回退商品级
+        $unitFallback = (string)($product['unit_name'] ?? '');
+        $boxSpecFallback = SkuUnitService::productBoxSpec($id);
         foreach ($skus as &$sku) {
-            $sku['detail'] = $sku['sku'] !== '' ? explode(',', (string)$sku['sku']) : [];
+            // 规格名可自由命名后，sku 列不再等于规格值拼串 —— detail（规格值组合）单独取库里的 detail 列，
+            // 编辑页回传的 detail 才不会把组合逻辑改掉（改了就是「规格结构变更」→ 下架重审 + unique 漂移）。
+            $combo = SkuNameService::comboOfRow($sku);
+            $sku['detail'] = $combo === '' ? [] : explode(',', $combo);
+            $sku['combo'] = $combo;
+            $sku['name'] = (string)$sku['sku'];
+            $sku['unit'] = SkuUnitService::unitOf($sku, $unitFallback);
+            $sku['box_spec'] = SkuUnitService::boxSpecOf($sku, $boxSpecFallback);
             $skuByUnique[(string)$sku['unique']] = $sku['sku'];
             $basePrice[(string)$sku['unique']] = (float)$sku['price'];
         }
         unset($sku);
         $product['attrValue'] = $skus;
 
-        $tiers = Db::name(self::TIER_TABLE)->where('product_id', $id)->where('status', 1)
-            ->order('attr_unique asc,min_qty asc')->select()->toArray();
-        foreach ($tiers as &$tier) {
-            $unique = (string)$tier['attr_unique'];
-            $tier['sku'] = $skuByUnique[$unique] ?? '';
-            unset($tier['price_version'], $tier['status'], $tier['create_time'], $tier['update_time']);
-        }
-        unset($tier);
-        $product['tier_prices'] = $tiers;
+        // 2026-12-23 取消多档位价：档位数据不再下发（前端拿到空则按规格售价展示）
+        $product['tier_prices'] = [];
 
         $frozenRow = Db::name(self::EXT_TABLE)->where('product_id', $id)->find() ?: [];
         // D-462 视频封面与冻品属性同表，独立字段下发
@@ -877,7 +867,7 @@ class MerchantProductRepository
             if (count($owners) === 1) {
                 return (int)$this->staff($uid, $owners[0], $need)['mer_id'];
             }
-            throw new ValidateException('当前账号绑定多家店铺，请在商户端选择店铺后重试（MERCHANT_AMBIGUOUS）');
+            throw new ValidateException('当前账号绑定多家店铺，请在品牌端选择店铺后重试（MERCHANT_AMBIGUOUS）');
         }
         // 无绑定：沿用 staff() 的「您不是该商家的员工」口径（fail-closed）
         return (int)$this->staff($uid, 0, $need)['mer_id'];
@@ -1117,8 +1107,11 @@ class MerchantProductRepository
         return $out;
     }
 
-    /** 规格结构签名：组名 + 规格值（排序后），不含价格/库存；payload 与 DB 两种结构统一 */
-    private function attrSignature(array $attr): string
+    /**
+     * 规格分组归一：[维度名 => [值a, 值b…]]（值去空、排序）。
+     * 同时吃 payload 结构（attr/attrs：attr_name|value + attr_values|detail）与 DB 行（attr_name + attr_values）。
+     */
+    private function attrGroups(array $attr): array
     {
         $groups = [];
         foreach ($attr as $row) {
@@ -1137,15 +1130,43 @@ class MerchantProductRepository
             }
             $values = array_values(array_filter(array_map('trim', array_map('strval', $values)), 'strlen'));
             sort($values);
-            $groups[$name] = implode(',', $values);
+            $groups[$name] = $values;
         }
         ksort($groups);
+        return $groups;
+    }
+
+    /** 规格结构签名：组名 + 规格值（排序后），不含价格/库存；payload 与 DB 两种结构统一 */
+    private function attrSignature(array $attr): string
+    {
+        $groups = [];
+        foreach ($this->attrGroups($attr) as $name => $values) {
+            $groups[$name] = implode(',', $values);
+        }
         return (string)json_encode($groups, JSON_UNESCAPED_UNICODE);
+    }
+
+    /**
+     * 规格「形状」签名：维度名 + 每个维度的值个数，**不含值文本**。
+     *
+     * 2026-12-23 老板口径：改规格名（含多维度里第一维度的值标签）属于经营信息，不下架重审；
+     * 只有增删维度、增删规格值（形状变了）才算规格结构变更，仍走既有的「下架转待审」旧路径。
+     * 值文本改名时 attrSignature() 会变、attrShape() 不变 —— 两者的差异就是「纯改名」的判据。
+     */
+    private function attrShape(array $attr): string
+    {
+        $shape = [];
+        foreach ($this->attrGroups($attr) as $name => $values) {
+            $shape[$name] = count(array_unique($values));
+        }
+        return (string)json_encode($shape, JSON_UNESCAPED_UNICODE);
     }
 
     /**
      * P0-3 内容变更检测：命中即需重新审核。
      * 免审（不在此方法内）：售价/划线价/供货价/库存/档位价/起批量/限购/配送方式/排序。
+     * 2026-12-23 老板口径追加免审（经营信息，改了下架不了）：规格名（含多维度第一维度的值标签）、
+     *   售卖单位 unit_name、包装规格 box_spec。商品名/分类/合规资料等仍按原判。
      */
     private function contentChanged(array $payload, array $product, array $ext, array $attrRows, string $contentBefore): bool
     {
@@ -1153,7 +1174,9 @@ class MerchantProductRepository
             return trim((string)$a) === trim((string)$b);
         };
         // 基础内容字段
-        foreach (['store_name', 'store_info', 'keyword', 'unit_name', 'video_link'] as $key) {
+        // 2026-12-23：unit_name（售卖单位）从「内容变更」里摘出来 —— 老板口径「改单位不下架重审」，
+        // 它是经营信息（按件/箱/包卖），改它不影响商品是什么、也不改合规资料。
+        foreach (['store_name', 'store_info', 'keyword', 'video_link'] as $key) {
             if (!array_key_exists($key, $payload)) continue;
             if (!$same($product[$key] ?? '', $payload[$key])) return true;
         }
@@ -1174,7 +1197,10 @@ class MerchantProductRepository
             if (!$same($contentBefore, $this->trimContentLines((string)$payload['content_text']))) return true;
         }
         // 规格结构（组名/规格值；仅改价改库存不触发）
-        if (array_key_exists('attr', $payload) && $this->attrSignature((array)$payload['attr']) !== $this->attrSignature($attrRows)) {
+        // 2026-12-23 老板口径：值标签改名（含多维度第一维度的值标签）是经营信息 → 不下架重审。
+        // 判据用 attrShape()（维度名 + 每个维度的值个数）：增删维度/增删规格值才算结构变更，
+        // 纯改名时形状不变 → 不转复审；attrSignature() 仍保留给「平台受限编辑」等需要逐值比对的场景。
+        if (array_key_exists('attr', $payload) && $this->attrShape((array)$payload['attr']) !== $this->attrShape($attrRows)) {
             return true;
         }
         if (array_key_exists('spec_type', $payload) && (int)($product['spec_type'] ?? 0) !== (int)$payload['spec_type']) {
@@ -1183,6 +1209,8 @@ class MerchantProductRepository
         // 冻品/合规属性
         if (isset($payload['frozen_attrs']) && is_array($payload['frozen_attrs'])) {
             foreach (self::FROZEN_FIELDS as $key => $_maxLength) {
+                // 包装规格（箱规）是经营信息：改它不下架重审（与 compliance.box_spec 同口径）
+                if ($key === 'box_spec') continue;
                 if (!array_key_exists($key, $payload['frozen_attrs'])) continue;
                 if (!$same($ext[$key] ?? '', $payload['frozen_attrs'][$key])) return true;
             }
@@ -1195,6 +1223,9 @@ class MerchantProductRepository
                 $compIn['storage'] = $compIn['storage_temp'];
             }
             foreach (self::COMPLIANCE_FIELDS as $key => $_maxLength) {
+                // 2026-12-23 老板口径：包装规格（box_spec / 箱规）属经营信息 → 改它不重审；
+                // 其余合规字段（净含量/保质期/储存条件/产地/生产商/SC/执行标准/包装图/进口单证）保持原判。
+                if ($key === 'box_spec') continue;
                 if (!array_key_exists($key, $compIn)) {
                     if (!array_key_exists($key, $payload)) continue;
                     $compIn[$key] = $payload[$key];
@@ -1220,6 +1251,63 @@ class MerchantProductRepository
         return false;
     }
 
+    /**
+     * 资料变更 → 「是否重审 / 是否走双轨 / 落库后的审核态与上下架」的唯一判定（纯函数，不碰 DB）。
+     *
+     * 2026-12-23 抽出来的两个目的：
+     *   ① 口径只写一处（改规则改这里），updateProduct() 只按结果落库；
+     *   ② 断言脚本用反射直接复跑同一套判定，不必在测试里另写一份「判断」。
+     *
+     * 本方法同时负责：
+     *   - 规格结构变更（增删维度/增删规格值 = attrShape 变了）→ 不做双轨，仍走「下架转待审」旧路径；
+     *   - 免审核开关关闭（!auditRequired）→ 内容变更不重审、不下架，保持已通过（keep_approved）；
+     *   - 与落库结果一致的 audit_after / is_show_after。
+     *
+     * @return array{live:bool,approved:bool,reaudit:bool,structure_changed:bool,use_pending:bool,keep_approved:bool,audit_after:int|null,is_show_after:int}
+     */
+    private function auditDecision(array $payload, array $product, array $ext, array $attrRows,
+                                    string $contentBefore, bool $auditRequired, bool $pendingSupported): array
+    {
+        $live = (int)($product['is_show'] ?? 0) === 1;
+        $approved = $this->approvedAudit($ext) || $live;
+        $changed = $approved && $this->contentChanged($payload, $product, $ext, $attrRows, $contentBefore);
+        // 规格结构变更不做双轨：结构差异无法逐字段并排审核，且 SKU 行是 C 端交易真源，误挡会直接挂单；
+        // 这类变更仍走「下架转待审」旧路径（见 05-未做与风险）。
+        // 2026-12-23：纯值标签改名（attrShape 未变）不再算结构变更 —— 这正是「改规格名被下架」的修复点。
+        $structureChanged = false;
+        if ($changed) {
+            if (array_key_exists('attr', $payload)
+                && $this->attrShape((array)$payload['attr']) !== $this->attrShape($attrRows)) {
+                $structureChanged = true;
+            }
+            if (array_key_exists('spec_type', $payload)
+                && (int)($product['spec_type'] ?? 0) !== (int)$payload['spec_type']) {
+                $structureChanged = true;
+            }
+        }
+        $usePending = $changed && $auditRequired && $live && !$structureChanged && $pendingSupported;
+        $keepApproved = $changed && !$auditRequired;
+        $reaudit = $changed && $auditRequired;
+        $auditAfter = $usePending
+            ? self::AUDIT_PENDING
+            : ($reaudit
+                ? ($live ? self::AUDIT_PENDING : self::AUDIT_DRAFT)
+                : ($keepApproved
+                    ? self::AUDIT_APPROVED
+                    : (isset($ext['audit_status']) ? (int)$ext['audit_status'] : null)));
+        $isShowAfter = $usePending ? 1 : ($reaudit && $live ? 0 : (int)($product['is_show'] ?? 0));
+        return [
+            'live' => $live,
+            'approved' => $approved,
+            'reaudit' => $reaudit,
+            'structure_changed' => $structureChanged,
+            'use_pending' => $usePending,
+            'keep_approved' => $keepApproved,
+            'audit_after' => $auditAfter,
+            'is_show_after' => $isShowAfter,
+        ];
+    }
+
     private function validateVideo($value): string
     {
         $value = trim((string)$value);
@@ -1240,159 +1328,15 @@ class MerchantProductRepository
      *  - 兼容旧客户端/旧后台提交的四类客户 payload：仅取 restaurant 基线可选的 2/3 档，其余类型忽略；
      *    1 件档始终以 SKU price（对外批发价）为准。
      */
+    /**
+     * 2026-12-23 老板拍板取消多档位价：本方法保留签名但不再写 eb_product_tier_price。
+     * 老客户端/旧后台仍会提交 tier_prices，一律忽略、不报错，并累积一条说明供 pullTierWarnings() 取走。
+     * 历史档位数据（1043 行 / 616 个商品）保留归档，不物理删除。
+     */
     private function saveTiers(int $productId, array $tiers, bool $forceTier = false): void
     {
-        $skus = Db::name('store_product_attr_value')->where('product_id', $productId)
-            ->field('sku,unique,price,cost')->select()->toArray();
-        if (!$skus) return;
-        $bySku = [];
-        $byUnique = [];
-        foreach ($skus as $row) {
-            $bySku[(string)$row['sku']] = $row;
-            $byUnique[(string)$row['unique']] = $row;
-        }
-
-        $legacyTypes = ['wholesale', 'chain', 'canteen'];
-        $isLegacy = false;
-        $raw = []; // unique => [['ct'=>, 'q'=>, 'p'=>], ...]
-        foreach ($tiers as $tier) {
-            if (!is_array($tier)) continue;
-            $unique = (string)($tier['unique'] ?? '');
-            if ($unique === '' || !isset($byUnique[$unique])) {
-                $sku = (string)($tier['sku'] ?? '');
-                $unique = isset($bySku[$sku]) ? (string)$bySku[$sku]['unique'] : '';
-            }
-            if ($unique === '' || !isset($byUnique[$unique])) {
-                throw new ValidateException('档位价 SKU 不存在');
-            }
-            $ct = (string)($tier['customer_type'] ?? '');
-            if (in_array($ct, $legacyTypes, true)) $isLegacy = true;
-            $minQty = (int)($tier['min_qty'] ?? 1);
-            $price = (float)($tier['price'] ?? 0);
-            if ($minQty < 1) throw new ValidateException('起订量必须大于 0');
-            $raw[$unique][] = ['ct' => $ct, 'q' => $minQty, 'p' => $price];
-        }
-
-        $version = ((int)Db::name(self::TIER_TABLE)->max('price_version')) + 1;
-        $rows = [];
-        if ($isLegacy) {
-            // 旧客户端/旧后台兼容（迁移完成前）：原样保留四类档位价，避免老版本编辑页丢档/无法提交。
-            // 新买家取价只读 restaurant（产品升级前的过渡）；迁移完成后旧类型行会被归档清理。
-            $legacyRows = [];
-            $legacySeen = [];
-            $legacyQty = [];
-            foreach ($tiers as $tier) {
-                if (!is_array($tier)) continue;
-                $unique = (string)($tier['unique'] ?? '');
-                if ($unique === '' || !isset($byUnique[$unique])) {
-                    $sku = (string)($tier['sku'] ?? '');
-                    $unique = isset($bySku[$sku]) ? (string)$bySku[$sku]['unique'] : '';
-                }
-                if ($unique === '' || !isset($byUnique[$unique])) throw new ValidateException('档位价 SKU 不存在');
-                $ct = (string)($tier['customer_type'] ?? '');
-                if (!in_array($ct, self::CUSTOMER_TYPES, true)) throw new ValidateException('客户类型错误');
-                $q = (int)($tier['min_qty'] ?? 1);
-                $p = round((float)($tier['price'] ?? 0), 2);
-                if ($q < 1) throw new ValidateException('起订量必须大于 0');
-                // 2026-12-22 B1：空价/0 价档位行跳过（不落库），不整单抛错
-                if ($p <= 0) {
-                    $this->tierWarnings[] = 'SKU ' . ($unique !== '' ? $unique : '-') . ' 第 ' . $q . ' 件档';
-                    continue;
-                }
-                $key = $unique . '|' . $ct . '|' . $q;
-                if (isset($legacySeen[$key])) throw new ValidateException('档位重复');
-                $legacySeen[$key] = true;
-                $legacyQty[$unique][$ct][$q] = true;
-                $legacyRows[] = [
-                    'product_id' => $productId, 'attr_unique' => $unique, 'customer_type' => $ct,
-                    'min_qty' => $q, 'price' => $p, 'status' => 1, 'price_version' => $version,
-                ];
-            }
-            foreach ($legacyQty as $unique => $byCt) {
-                foreach ($byCt as $ct => $qtys) {
-                    if (count($qtys) > 3) throw new ValidateException('每个 SKU 最多 3 档');
-                }
-                // 兜底：若旧 payload 没带 restaurant 1 件档，按对外批发价补一条（保证新取价可用）
-                if (empty($byCt[self::TIER_UNIVERSAL_TYPE][1]) && (float)$byUnique[$unique]['price'] > 0) {
-                    $legacyRows[] = [
-                        'product_id' => $productId, 'attr_unique' => $unique,
-                        'customer_type' => self::TIER_UNIVERSAL_TYPE, 'min_qty' => 1,
-                        'price' => round((float)$byUnique[$unique]['price'], 2),
-                        'status' => 1, 'price_version' => $version,
-                    ];
-                }
-            }
-            Db::name(self::TIER_TABLE)->where('product_id', $productId)->delete();
-            if ($legacyRows) Db::name(self::TIER_TABLE)->insertAll($legacyRows);
-            return;
-        }
-        foreach ($byUnique as $unique => $sk) {
-            $skuPrice = round((float)$sk['price'], 2);
-            $cost = (float)$sk['cost'];
-            $src = $raw[$unique] ?? [];
-            if ($isLegacy) {
-                // 旧四类 payload：只取 restaurant（餐饮门店基线）；若该 SKU 没有 restaurant 行则取首个旧类型
-                $pick = array_values(array_filter($src, function ($x) { return $x['ct'] === self::TIER_UNIVERSAL_TYPE; }));
-                if (!$pick) {
-                    foreach ($legacyTypes as $lt) {
-                        $pick = array_values(array_filter($src, function ($x) use ($lt) { return $x['ct'] === $lt; }));
-                        if ($pick) break;
-                    }
-                }
-                $src = $pick;
-            }
-            $opt = [];
-            foreach ($src as $x) {
-                if ($x['q'] <= 1) continue; // 1 件档统一由 SKU 对外批发价生成
-                if (!isset($opt[$x['q']])) $opt[$x['q']] = $x['p'];
-            }
-            ksort($opt);
-            if (count($opt) > 2) {
-                throw new ValidateException('每个 SKU 最多 3 档（起订 1 件 + 最多 2 个更多件数档）');
-            }
-            if ($skuPrice > 0) {
-                $rows[] = [
-                    'product_id' => $productId,
-                    'attr_unique' => $unique,
-                    'customer_type' => self::TIER_UNIVERSAL_TYPE,
-                    'min_qty' => 1,
-                    'price' => $skuPrice,
-                    'status' => 1,
-                    'price_version' => $version,
-                ];
-            }
-            foreach ($opt as $q => $p) {
-                if ($q < 2) throw new ValidateException('更多件数档的起订量必须大于 1 件');
-                $p = round((float)$p, 2);
-                // 2026-12-22 B1：空价/0 价档位行跳过（不落库），只记 warning。
-                //   1 件档由 SKU 对外批发价自动生成（见上方 $skuPrice > 0 分支），所以跳过一档可选档
-                //   不会让这个 SKU 变成「没有档位价」——那件事由提交校验的 1 件档硬校验兜住。
-                if ($p <= 0) {
-                    $this->tierWarnings[] = 'SKU ' . ($unique !== '' ? $unique : '-') . ' 第 ' . (int)$q . ' 件档';
-                    continue;
-                }
-                if ($p > self::ADMIN_PRICE_MAX) throw new ValidateException('档位价超出上限');
-                // 2026-12-16 老板口径：低于成本（负毛利）不硬拦，改为报警 + 平台人工审核确认。
-                // 这里只保留防倒挂（≤起订1件价）与价格上限校验。
-                if ($skuPrice > 0 && $p > $skuPrice + 0.0001) {
-                    $label = (string)($sk['sku'] ?? '') !== '' ? (string)$sk['sku'] : $unique;
-                    throw new ValidateException('「' . $label . '」' . $q . ' 件档不能高于起订 1 件价（对外批发价 ¥'
-                        . number_format($skuPrice, 2, '.', '') . '）');
-                }
-                $rows[] = [
-                    'product_id' => $productId,
-                    'attr_unique' => $unique,
-                    'customer_type' => self::TIER_UNIVERSAL_TYPE,
-                    'min_qty' => $q,
-                    'price' => $p,
-                    'status' => 1,
-                    'price_version' => $version,
-                ];
-            }
-        }
-
-        Db::name(self::TIER_TABLE)->where('product_id', $productId)->delete();
-        if ($rows) Db::name(self::TIER_TABLE)->insertAll($rows);
+        if (!$tiers) return;
+        $this->tierWarnings[] = '已取消多档位价：本次提交的 ' . count($tiers) . ' 条档位价已忽略，商品按各规格售价对外';
     }
 
     /**
@@ -1407,44 +1351,10 @@ class MerchantProductRepository
     }
 
     /**
-     * 2026-12-16：同步每 SKU 的「起订 1 件」档价格 = 对外批发价（SKU price）；
-     * 不触碰可选 2/3 档；清理已不存在 SKU 的档位；供未提交 tier_prices 的价格修改/后台编辑兜底。
+     * 2026-12-23 取消多档位价：不再回写/清理 eb_product_tier_price（历史数据保留归档，不做物理删除）。
      */
     private function syncTier1(int $productId): void
     {
-        $skus = Db::name('store_product_attr_value')->where('product_id', $productId)
-            ->field('unique,price')->select()->toArray();
-        if (!$skus) return;
-        // 注意：单规格默认 SKU 的 unique 可能为空串，必须保留空串，不能 array_filter(strlen)
-        $valid = array_values(array_unique(array_map(function ($s) { return (string)$s['unique']; }, $skus)));
-        if ($valid) {
-            Db::name(self::TIER_TABLE)->where('product_id', $productId)->whereNotIn('attr_unique', $valid)->delete();
-        }
-        $version = ((int)Db::name(self::TIER_TABLE)->max('price_version')) + 1;
-        foreach ($skus as $sk) {
-            $unique = (string)$sk['unique'];
-            $price = round((float)$sk['price'], 2);
-            if ($price <= 0) continue;
-            $exists = Db::name(self::TIER_TABLE)->where('product_id', $productId)
-                ->where('attr_unique', $unique)->where('customer_type', self::TIER_UNIVERSAL_TYPE)
-                ->where('min_qty', 1)->find();
-            if ($exists) {
-                if (abs((float)$exists['price'] - $price) > 0.001 || (int)$exists['status'] !== 1) {
-                    Db::name(self::TIER_TABLE)->where('tier_price_id', (int)$exists['tier_price_id'])
-                        ->update(['price' => $price, 'status' => 1, 'price_version' => $version]);
-                }
-            } else {
-                Db::name(self::TIER_TABLE)->insert([
-                    'product_id' => $productId,
-                    'attr_unique' => $unique,
-                    'customer_type' => self::TIER_UNIVERSAL_TYPE,
-                    'min_qty' => 1,
-                    'price' => $price,
-                    'status' => 1,
-                    'price_version' => $version,
-                ]);
-            }
-        }
     }
 
     private function saveFrozen(int $productId, array $attrs): void
@@ -1914,7 +1824,7 @@ class MerchantProductRepository
         }
         if (!$changed) return;
         throw new ValidateException(
-            '该商品的供货价修改需提交平台审核：请在电脑端商户后台「商品编辑」里改供货价；'
+            '该商品的供货价修改需提交平台审核：请在电脑端品牌后台「商品编辑」里改供货价；'
             . '小程序可直接改售价与库存。本次请先取消供货价改动再保存'
         );
     }
@@ -2046,11 +1956,12 @@ class MerchantProductRepository
     const ADMIN_COMPLIANCE_NAMES = [
         'net_content' => '净含量',
         'shelf_life' => '保质期',
-        'storage' => '贮存条件',
+        'storage' => '储存温度（贮存条件）',
         'origin' => '产地',
         'producer' => '生产商',
         'license_no' => '生产许可证号(SC)',
-        'exec_standard' => '执行标准',
+        'exec_standard' => '执行标准 / 产品标准号',
+        'standard_no' => '执行标准 / 产品标准号',
         'packaging_image' => '包装图',
         'import_docs' => '报关单/检疫证明',
         'box_spec' => '箱规',
@@ -2058,10 +1969,10 @@ class MerchantProductRepository
     const ADMIN_FROZEN_NAMES = [
         'variety' => '品种',
         'brand_name' => '品牌',
-        'standard_no' => '执行标准号',
+        'standard_no' => '执行标准 / 产品标准号',
         'shelf_life' => '保质期',
-        'storage_temp' => '储存方式',
-        'exec_standard' => '执行标准',
+        'storage_temp' => '储存温度（贮存条件）',
+        'exec_standard' => '执行标准 / 产品标准号',
         'glaze_rate' => '包冰率',
         'box_spec' => '箱规',
     ];
@@ -2201,7 +2112,7 @@ class MerchantProductRepository
         // 禁止改归属商户（编辑时 mer_id 不可变）
         if (array_key_exists('mer_id', $payload) && $payload['mer_id'] !== null && $payload['mer_id'] !== ''
             && (int)$payload['mer_id'] > 0 && (int)$payload['mer_id'] !== $merId) {
-            throw new ValidateException('不支持修改商品归属商户');
+            throw new ValidateException('不支持修改商品归属品牌');
         }
 
         // 提交状态门槛（先于字段校验，给出明确状态原因）：仅草稿(0)/已驳回(2) 可提交；无 ext 视为草稿
@@ -2292,12 +2203,12 @@ class MerchantProductRepository
     private function adminAssertMerchant(int $merId): array
     {
         if ($merId <= 0) {
-            throw new ValidateException('请选择有效的归属商户（仅启用且未删除商户）');
+            throw new ValidateException('请选择有效的归属品牌（仅启用且未删除品牌）');
         }
         $m = Db::name('merchant')->where('mer_id', $merId)
             ->field('mer_id,mer_name,status,mer_state,is_del')->find();
         if (!$m || (int)$m['is_del'] === 1 || (int)$m['status'] !== 1 || (int)$m['mer_state'] !== 1) {
-            throw new ValidateException('请选择有效的归属商户（仅启用且未删除商户）');
+            throw new ValidateException('请选择有效的归属品牌（仅启用且未删除品牌）');
         }
         return $m;
     }
@@ -2365,8 +2276,8 @@ class MerchantProductRepository
             ];
         }
 
-        $tiers = Db::name(self::TIER_TABLE)->where('product_id', $productId)
-            ->where('status', 1)->order('tier_price_id asc')->select()->toArray();
+        // 2026-12-23 取消多档位价：不再读取档位表，编辑页按各规格售价回显
+        $tiers = [];
 
         $attrs = [];
         $attrValRows = Db::name('meishida_product_attr_value')->alias('v')
@@ -2481,6 +2392,19 @@ class MerchantProductRepository
         if (!self::isValidUnitName($unitName)) {
             $errors['unit_name'] = '销售单位支持常用单位或自定义（1–8 字，不能含空格、HTML 或特殊符号）';
         }
+        // 2026-12-23 B1：SKU 级售卖单位 / 包装规格的「商品级兜底值」
+        //   商品级 unit_name 就是上面 $unitName；商品级 box_spec = 本次提交的顶层/compliance.box_spec，
+        //   没提交则沿用库里 ext.box_spec（编辑时不清空）。
+        $compInRaw = is_array($p['compliance'] ?? null) ? $p['compliance'] : [];
+        $boxSpecFallback = trim((string)($p['box_spec'] ?? ($compInRaw['box_spec'] ?? '')));
+        if ($boxSpecFallback === '' && is_array($p['frozen_attrs'] ?? null)) {
+            $boxSpecFallback = trim((string)($p['frozen_attrs']['box_spec'] ?? ''));
+        }
+        if ($boxSpecFallback === '') {
+            $boxSpecFallback = SkuUnitService::clean((string)($curExt['box_spec'] ?? ''), SkuUnitService::BOX_SPEC_MAX);
+        }
+        // 规格级两列只有 DDL 上过才写（未上时读侧回退商品级，接口不会 500）
+        $skuUnitColsReady = SkuUnitService::available();
 
         // ---------------- 2. 分类双轨（旧 cate_id + v3 cate_code） ----------------
         $cateId = $pi('cate_id', 0);
@@ -2629,6 +2553,17 @@ class MerchantProductRepository
             $volume = round((float)($row['volume'] ?? 0), 2);
             $isDefault = (int)($row['is_default_select'] ?? 0) === 1 ? 1 : 0;
             $isShow = array_key_exists('is_show', $row) ? ((int)$row['is_show'] === 1 ? 1 : 0) : 1;
+            // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（空 → 商品级兜底，不报错）
+            $skuUnit = SkuUnitService::clean($row['unit'] ?? '', SkuUnitService::UNIT_MAX);
+            $skuBoxSpec = SkuUnitService::clean($row['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
+            if (array_key_exists('unit', $row) && SkuUnitService::tooLong($row['unit'], SkuUnitService::UNIT_MAX)) {
+                $skuErr[] = 'SKU ' . ($si + 1) . ' 售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字';
+            }
+            if (array_key_exists('box_spec', $row) && SkuUnitService::tooLong($row['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                $skuErr[] = 'SKU ' . ($si + 1) . ' 包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字';
+            }
+            if ($skuUnit === '') $skuUnit = SkuUnitService::clean($unitName, SkuUnitService::UNIT_MAX);
+            if ($skuBoxSpec === '') $skuBoxSpec = SkuUnitService::clean($boxSpecFallback, SkuUnitService::BOX_SPEC_MAX);
             $n = $si + 1;
 
             if ($price < 0) {
@@ -2669,7 +2604,7 @@ class MerchantProductRepository
                 $skuErr[] = 'SKU ' . $n . ' 体积不能为负数';
             }
 
-            $skus[] = [
+            $skuRowOut = [
                 'detail' => $detail,
                 'sku' => $skuStr,
                 'price' => $price,
@@ -2683,6 +2618,11 @@ class MerchantProductRepository
                 'is_default_select' => $isDefault,
                 'is_show' => $isShow,
             ];
+            if ($skuUnitColsReady) {
+                $skuRowOut['unit'] = $skuUnit;
+                $skuRowOut['box_spec'] = $skuBoxSpec;
+            }
+            $skus[] = $skuRowOut;
         }
         if (!$skus) {
             $skuErr[] = '请至少添加 1 个可售规格（SKU）';
@@ -2829,124 +2769,11 @@ class MerchantProductRepository
             }
         }
 
-        // ---------------- 6. 按件数档位价（2026-12-16 去四类客户分级） ----------------
-        // 每 SKU：起订 1 件档（= 对外批发价，自动生成）+ 最多 2 个更多件数档（件数自定义、递增不重复、≥成本价）。
-        // 兼容旧四类 payload：只取 restaurant 可选的 2/3 档；其余类型忽略；1 件档始终以 SKU price 为准。
-        $tiersProvided = is_array($parts['tiers']);
+        // ---------------- 6. 按件数档位价（2026-12-23 已停用） ----------------
+        // 老板拍板取消多档位价：旧后台/旧客户端提交的 tiers 一律忽略——不校验、不落库、不报错。
+        // 历史档位数据保留归档；商品对外只按各规格售价成交。
+        $tiersProvided = false;
         $tiersFinal = [];
-        $tierErr = [];
-        // 2026-12-22 B1：空价/0 价档位行「跳过不报错」，但要记下来告诉商家哪几档被忽略。
-        $tierSkipped = [];
-        $pidForUnique = $isUpdate ? (int)($state['product']['product_id'] ?? 0) : 0;
-        if ($tiersProvided) {
-            $legacyTypes = ['wholesale', 'chain', 'canteen'];
-            $isLegacyTier = false;
-            $rawBySku = [];
-            foreach ($parts['tiers'] as $t) {
-                $t = is_array($t) ? $t : [];
-                $skuIndex = isset($t['sku_index']) && is_numeric($t['sku_index']) ? (int)$t['sku_index'] : -1;
-                if ($skuIndex < 0 && isset($t['sku']) && is_scalar($t['sku'])) {
-                    foreach ($skus as $idx => $sk) {
-                        if ((string)$sk['sku'] === (string)$t['sku']) {
-                            $skuIndex = $idx;
-                            break;
-                        }
-                    }
-                }
-                if ($skuIndex < 0 && isset($t['unique']) && is_scalar($t['unique']) && $pidForUnique > 0) {
-                    foreach ($skus as $idx => $sk) {
-                        if ($this->adminSkuUnique($pidForUnique, (string)$sk['sku']) === (string)$t['unique']) {
-                            $skuIndex = $idx;
-                            break;
-                        }
-                    }
-                }
-                if ($skuIndex < 0 || !isset($skus[$skuIndex])) {
-                    $tierErr[] = '档位价 SKU 不存在';
-                    continue;
-                }
-                $ct = (string)($t['customer_type'] ?? '');
-                if (in_array($ct, $legacyTypes, true)) $isLegacyTier = true;
-                $minQty = (int)($t['min_qty'] ?? 1);
-                if ($minQty < 1) {
-                    $tierErr[] = '起订量必须大于 0';
-                    continue;
-                }
-                $rawBySku[$skuIndex][] = ['ct' => $ct, 'q' => $minQty, 'p' => round((float)($t['price'] ?? 0), 2)];
-            }
-            $seenQty = [];
-            foreach ($rawBySku as $skuIndex => $rowsIn) {
-                if ($isLegacyTier) {
-                    $pick = array_values(array_filter($rowsIn, function ($x) { return $x['ct'] === self::TIER_UNIVERSAL_TYPE; }));
-                    if (!$pick) {
-                        foreach ($legacyTypes as $lt) {
-                            $pick = array_values(array_filter($rowsIn, function ($x) use ($lt) { return $x['ct'] === $lt; }));
-                            if ($pick) break;
-                        }
-                    }
-                    $rowsIn = $pick;
-                }
-                foreach ($rowsIn as $x) {
-                    if ($x['q'] <= 1) continue; // 1 件档 = 对外批发价，由 saveTiers 自动生成
-                    $q = (int)$x['q'];
-                    $tprice = (float)$x['p'];
-                    // 2026-12-22 B1（Linf 点名 bug）：默认两个档位价，第二档没删/留空时以前整单抛
-                    //   「档位价必须大于 0」→ 提交失败、已填内容全丢。现在改成：空价/0 价档位行**跳过不落库**，
-                    //   只记一条 warning 告诉商家哪几档被忽略。1 件档仍硬校验（见下方 rawBySku 收尾）。
-                    if ($tprice <= 0) {
-                        $tierSkipped[] = 'SKU ' . ((int)$skuIndex + 1) . ' 第 ' . (int)$q . ' 件档';
-                        continue;
-                    }
-                    if ($tprice > self::ADMIN_PRICE_MAX) {
-                        $tierErr[] = '档位价超出上限';
-                        continue;
-                    }
-                      $cost = (float)$skus[$skuIndex]['cost'];
-                      // 2026-12-16：档位价低于成本（负毛利）不再作为提交错误；审核端红标 + 平台人工确认。
-                      $skuBase = (float)($skus[$skuIndex]['price'] ?? 0);
-                    if ($skuBase > 0 && $tprice > $skuBase + 0.0001) {
-                        $tierErr[] = 'SKU ' . ($skuIndex + 1) . ' 第 ' . $q . ' 件档不能高于起订 1 件价（对外批发价）';
-                        continue;
-                    }
-                    if (isset($seenQty[$skuIndex][$q])) {
-                        $tierErr[] = '更多件数档重复';
-                        continue;
-                    }
-                    $seenQty[$skuIndex][$q] = true;
-                    $tiersFinal[] = [
-                        'sku_index' => $skuIndex,
-                        'sku' => (string)$skus[$skuIndex]['sku'],
-                        'customer_type' => self::TIER_UNIVERSAL_TYPE,
-                        'min_qty' => $q,
-                        'price' => $tprice,
-                    ];
-                }
-            // PHP 8.4：ksort 第 1 参数必须为变量引用，不能对表达式/?? 结果调用（QA-3 P1 热修）
-            if (isset($seenQty[$skuIndex])) {
-                ksort($seenQty[$skuIndex]);
-            }
-                if (count($seenQty[$skuIndex] ?? []) > 2) {
-                    $tierErr[] = 'SKU ' . ($skuIndex + 1) . ' 最多 3 档（起订 1 件 + 最多 2 个更多件数档）';
-                }
-            }
-
-            // 2026-12-22 B1：放宽空档位行之后，仍然硬校验「每个 SKU 都有自己的 1 件档」。
-            //   1 件档 = 该 SKU 的对外批发价（saveTiers 自动生成，不接受前端传值）；
-            //   批发价 <= 0 就等于这个 SKU 没有任何有效档位价 → 拦下来，不能因为放宽就存出没价格的商品。
-            if (!$rawBySku) {
-                $tierErr[] = '档位价至少保留 1 个有效档位（起订 1 件档）';
-            } else {
-                foreach (array_keys($rawBySku) as $si) {
-                    if ((float)($skus[$si]['price'] ?? 0) <= 0) {
-                        $tierErr[] = 'SKU ' . ((int)$si + 1) . ' 的对外批发价必须大于 0（1 件档按批发价自动生成）';
-                    }
-                }
-            }
-        }
-        if ($tierErr) {
-            $errors['tiers'] = implode('；', array_values(array_unique($tierErr)));
-        }
-
         // ---------------- 7. 冻品 / 仓储（frozen_attrs + box_spec） ----------------
         $frozenLimits = [
             'variety' => 64,
@@ -3429,15 +3256,7 @@ class MerchantProductRepository
                     $diff[$field] = ['old' => $pair[0], 'new' => $pair[1]];
                 }
             }
-            // 档位价摘要
-            $curTierSig = $this->adminTierSummary($state['tiers'] ?? [], true, $state['skus'] ?? []);
-            $newTierSig = $tiersProvided
-                ? $this->adminTierSummary($tiersFinal, false, [])
-                : $curTierSig;
-            if ($curTierSig !== $newTierSig) {
-                $diffFields[] = 'tiers';
-                $diff['tiers'] = ['old' => $curTierSig, 'new' => $newTierSig];
-            }
+            // 2026-12-23 取消多档位价：待审核差异不再比对档位（历史档位不参与审核判定）
             // 类目属性摘要
             $curAttrEffective = $state['attrs'] ?? [];
             $changedAttrs = [];
@@ -3576,25 +3395,14 @@ class MerchantProductRepository
         $skus = is_array($eff['skus'] ?? null) ? $eff['skus'] : [];
         $product = is_array($eff['product'] ?? null) ? $eff['product'] : [];
         $productCost = (float)($product['cost'] ?? 0);
-        $tiersBySku = [];
-        foreach ((is_array($eff['tiers'] ?? null) ? $eff['tiers'] : []) as $t) {
-            if (!is_array($t)) continue;
-            $mi = (int)($t['sku_index'] ?? -1);
-            $mq = (int)($t['min_qty'] ?? 1);
-            if ($mi >= 0 && $mq > 1) {
-                $tiersBySku[$mi][] = (float)($t['price'] ?? 0);
-            }
-        }
+        // 2026-12-23 取消多档位价：负毛利只看各规格售价，档位价不再参与
         if ($skus) {
-            foreach ($skus as $i => $sk) {
+            foreach ($skus as $sk) {
                 $cost = (float)($sk['cost'] ?? 0);
                 if ($cost <= 0) $cost = $productCost;
                 if ($cost <= 0) continue;
                 $price = (float)($sk['price'] ?? 0);
                 if ($price > 0 && $price < $cost - 0.0001) return true;
-                foreach ($tiersBySku[$i] ?? [] as $tp) {
-                    if ($tp > 0 && $tp < $cost - 0.0001) return true;
-                }
             }
             return false;
         }
@@ -3604,16 +3412,7 @@ class MerchantProductRepository
 
     private function adminAfterProductWrite(int $pid, array $eff, int $submit, bool $autoApproved, int $auditStatus, bool $auditRequired, bool $autoApprove, string $now): void
     {
-        // 1) 按件数档位价（走 saveTiers；整商品替换；1 件档自动=对外批发价）
-        if (is_array($eff['tiers'])) {
-            $rows = $this->adminResolveTiersForDb($pid, $eff['tiers']);
-            $this->saveTiers($pid, $rows, !empty($eff['force_tier']));
-        } else {
-            // 未提交档位价：仅清理因 SKU 结构变化而失效的旧档位价（仍匹配的保留）
-            $this->adminPruneOrphanTiers($pid);
-        }
-        // 1.1) 未提交 tier_prices（例如只改价格/库存）时，同步 1 件档 = 对外批发价
-        $this->syncTier1($pid);
+        // 1) 2026-12-23 取消多档位价：不再写 eb_product_tier_price，也不清理历史档位（保留归档）
         // 2) 冻品/仓储 + box_spec
         $this->saveFrozen($pid, $eff['frozen']);
         $this->saveBoxSpec($pid, (string)($eff['frozen']['box_spec'] ?? ''));
@@ -3706,50 +3505,6 @@ class MerchantProductRepository
         $upd['min_price'] = $minPrice;
         Db::name('store_product')->where('product_id', $pid)->update($upd);
         Db::name('store_product_attr_value')->where('product_id', $pid)->update(['min_price' => $minPrice]);
-    }
-
-    /** 档位价：sku_index/sku → DB unique/sku 后交给 saveTiers */
-    private function adminResolveTiersForDb(int $pid, array $effTiers): array
-    {
-        $dbSkus = Db::name('store_product_attr_value')->where('product_id', $pid)
-            ->order('value_id asc')->field('sku,`unique`,price')->select()->toArray();
-        $bySku = [];
-        foreach ($dbSkus as $s) {
-            $bySku[(string)$s['sku']] = $s;
-        }
-        $out = [];
-        foreach ($effTiers as $t) {
-            $sku = (string)($t['sku'] ?? '');
-            if (!isset($bySku[$sku])) {
-                $idx = (int)($t['sku_index'] ?? -1);
-                if (isset($dbSkus[$idx])) {
-                    $sku = (string)$dbSkus[$idx]['sku'];
-                }
-            }
-            if (!isset($bySku[$sku])) {
-                throw new ValidateException('档位价 SKU 不存在');
-            }
-            $out[] = [
-                'unique' => (string)$bySku[$sku]['unique'],
-                'sku' => $sku,
-                'customer_type' => (string)($t['customer_type'] ?? self::TIER_UNIVERSAL_TYPE) ?: self::TIER_UNIVERSAL_TYPE,
-                'min_qty' => (int)$t['min_qty'],
-                'price' => (float)$t['price'],
-            ];
-        }
-        return $out;
-    }
-
-    /** 清理失效档位价（SKU 结构变化后不再对应任何 SKU 的行） */
-    private function adminPruneOrphanTiers(int $pid): void
-    {
-        $valid = Db::name('store_product_attr_value')->where('product_id', $pid)->column('unique');
-        $valid = array_values(array_filter(array_map('strval', $valid), 'strlen'));
-        if ($valid) {
-            Db::name(self::TIER_TABLE)->where('product_id', $pid)->whereNotIn('attr_unique', $valid)->delete();
-        } else {
-            Db::name(self::TIER_TABLE)->where('product_id', $pid)->delete();
-        }
     }
 
     /** ext.box_spec 显式写入（saveFrozen 的 FROZEN_FIELDS 不含 box_spec） */
@@ -4098,28 +3853,5 @@ class MerchantProductRepository
         }
         $decoded = json_decode($str, true);
         return is_array($decoded) ? $decoded : [];
-    }
-
-    /** 档位价摘要（diff 用；existing=true 时入参为 DB 行，按 attr_unique→sku 映射） */
-    private function adminTierSummary(array $tiers, bool $existingWithUnique = false, array $stateSkus = []): string
-    {
-        $map = [];
-        if ($existingWithUnique) {
-            foreach ($stateSkus as $s) {
-                $map[(string)($s['unique'] ?? '')] = (string)($s['sku'] ?? '');
-            }
-        }
-        $items = [];
-        foreach ($tiers as $t) {
-            if ($existingWithUnique) {
-                $u = (string)($t['attr_unique'] ?? '');
-                $sku = $map[$u] ?? ('#' . $u);
-            } else {
-                $sku = (string)($t['sku'] ?? '');
-            }
-            $items[] = $sku . '|' . (string)($t['customer_type'] ?? '') . '|' . (int)($t['min_qty'] ?? 0) . '|' . number_format((float)($t['price'] ?? 0), 2, '.', '');
-        }
-        sort($items);
-        return implode(';', $items);
     }
 }

@@ -280,6 +280,11 @@ Route::get('sys/config/list', 'v6.System/configList')->option([
     '_auth' => true,
     '_perm' => 'sys.config.view',
 ]);
+// 一号通账户与余额（只读；仅超管；调不通回 200 + remote.ok=false 说明原因）
+Route::get('sys/serve/account', 'v6.System/serveAccount')->option([
+    '_auth' => true,
+    '_perm' => 'sys.config.view',
+]);
 
     
     Route::get('order/detail/:order_id', 'v6.OrderDetail/detail')->option(['_auth' => true, '_perm' => 'order.view']);

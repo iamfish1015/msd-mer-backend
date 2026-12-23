@@ -22,6 +22,7 @@ use app\common\repositories\BaseRepository;
 use app\common\repositories\merchant\MerchantMemberRepository;
 use app\common\repositories\store\coupon\StoreCouponProductRepository;
 use app\common\repositories\store\coupon\StoreCouponRepository;
+use app\common\repositories\store\product\ProductAttrValueRepository;
 use app\common\repositories\store\product\ProductRepository;
 use app\common\repositories\store\product\ProductTierPriceRepository;
 use app\common\repositories\system\merchant\MerchantRepository;
@@ -206,11 +207,11 @@ class StoreCartRepository extends BaseRepository
                 if (!$showMerchantMemberPrice) {
                     $item['productAttr']['show_merchant_member_price'] = false;
                 }
-                // 每食达 X-006：客户类型档位价，命中即覆盖会员价/SVIP（D-038 档位价为唯一基准）
-                // 未认证/未配价 → price=0（前端按 price_visible 区分文案）；同时剥离 cost（D-006）
-                // D-509：拿样商品副本使用拿样价，不参与客户档位价
+                // 2026-12-23 取消多档位价：单价一律取该 SKU 售价（缺价回落商品价），不再按 min_qty 匹配档位。
+                // 未认证/无可售价格 → price=0（前端按 price_visible 区分文案）；同时剥离 cost（D-006）
+                // D-509：拿样商品副本使用拿样价，不参与该取价
                 if ($item['product']['product_type'] == 0 && !$this->isSampleProduct((int)$item['product']['product_id'])) {
-                    app()->make(ProductTierPriceRepository::class)->applyToCart($item, $user);
+                    app()->make(ProductTierPriceRepository::class)->applySkuPrice($item, $user);
                 }
                 if (isset($item['productAttr']['cost'])) unset($item['productAttr']['cost']);
                 if (isset($item['product']['cost'])) unset($item['product']['cost']); // D-006
@@ -360,6 +361,7 @@ class StoreCartRepository extends BaseRepository
      */
     public function create(array $data)
     {
+        $data = $this->normalizeAttrUnique($data);
         // 使用事务处理来确保数据的一致性
         return Db::transaction(function() use($data) {
             // 如果数据标记为非新项目
@@ -382,6 +384,31 @@ class StoreCartRepository extends BaseRepository
             // 继续添加新的购物车项目
             return $this->dao->create($data);
         });
+    }
+
+    /**
+     * 规格名放开自由命名后，C 端传上来的 product_attr_unique 可能是 value_id / 规格名 / 历史 unique
+     * （2026-12-23 B1）。购物车行、限购计数、扣库存、订单快照全都按 eb_store_product_attr_value.unique
+     * 串起来，所以落库前统一归一成历史 unique —— 否则改名一次，老购物车就与 SKU 失联。
+     *
+     * 只处理普通商品（product_type=0）：活动商品（秒杀/预售/助力/拼团）的 unique 来自各活动 SKU 表，
+     * 不在这里改写，保持原样。解析不到就原样返回，让下游按原有逻辑报错，绝不静默换成别的规格。
+     */
+    private function normalizeAttrUnique(array $data): array
+    {
+        if ((int)($data['product_type'] ?? 0) !== 0) return $data;
+        $hint = $data['product_attr_unique'] ?? '';
+        if (!is_scalar($hint) || trim((string)$hint) === '') return $data;
+        $productId = (int)($data['product_id'] ?? 0);
+        try {
+            $row = app()->make(ProductAttrValueRepository::class)->resolveSku($productId, $hint);
+        } catch (\Throwable $e) {
+            return $data;
+        }
+        if ($row && (string)($row['unique'] ?? '') !== '') {
+            $data['product_attr_unique'] = (string)$row['unique'];
+        }
+        return $data;
     }
 
     /**

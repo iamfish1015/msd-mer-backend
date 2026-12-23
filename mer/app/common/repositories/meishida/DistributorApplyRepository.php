@@ -45,10 +45,10 @@ class DistributorApplyRepository
 
         if ($applyType === 'merchant') {
             $merId = (int)($data['mer_id'] ?? 0);
-            if ($merId <= 0) throw new ValidateException('请选择商户');
+            if ($merId <= 0) throw new ValidateException('请选择品牌');
             $mer = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)
                 ->field('mer_id,mer_name')->find();
-            if (!$mer) throw new ValidateException('商户不存在或已关闭');
+            if (!$mer) throw new ValidateException('品牌不存在或已关闭');
             $merName = mb_substr((string)$mer['mer_name'], 0, 128);
             $bindMerId = $merId;
         } else {
@@ -70,7 +70,7 @@ class DistributorApplyRepository
         }
         $passed = (clone $query)->where('status', 1)->order('id desc')->find();
         if ($passed && $this->bindingActive($uid, $bindMerId)) {
-            throw new ValidateException($applyType === 'merchant' ? '你已是该商户的分销员' : '你已是该层级的分销员');
+            throw new ValidateException($applyType === 'merchant' ? '你已是该品牌的分销员' : '你已是该层级的分销员');
         }
 
         $now = date('Y-m-d H:i:s');
@@ -141,7 +141,7 @@ class DistributorApplyRepository
      */
     public function merchantApplyList(int $merId, int $status): array
     {
-        if ($merId <= 0) throw new ValidateException('未绑定商户');
+        if ($merId <= 0) throw new ValidateException('未绑定品牌');
         $query = Db::name(self::TABLE)->where('mer_id', $merId)->where('apply_type', 'merchant');
         if ($status >= 0) $query->where('status', $status);
         $count = (int)(clone $query)->count();
@@ -159,7 +159,7 @@ class DistributorApplyRepository
      */
     public function merchantAudit(int $auditUid, int $merId, int $id, int $status, string $failMsg): array
     {
-        if ($merId <= 0) throw new ValidateException('未绑定商户');
+        if ($merId <= 0) throw new ValidateException('未绑定品牌');
         if (!in_array($status, [1, 2], true)) throw new ValidateException('审核状态无效');
         $failMsg = mb_substr(trim($failMsg), 0, 255);
         if ($status === 2 && $failMsg === '') throw new ValidateException('请填写驳回原因');

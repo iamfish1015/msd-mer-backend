@@ -69,34 +69,17 @@ class ProductAuditPrecheckService
             ];
         }
 
-        // 3) 可售规格 + 4) 1 件档覆盖 + 5) 成本（缺成本）
+        // 3) 可售规格 + 4) 成本（缺成本）；2026-12-23 取消多档位价，不再校验「1 件档覆盖」
         $uniques = ProductPublishGuardService::visibleSkuUniques($productId);
         if (!$uniques) {
             $blockers[] = [
                 'key' => 'sku',
                 'label' => '无可见规格',
                 // 队列/批量预检弹窗直接展示；用业务话术（不露技术缩写），规则与审核通过闸门同源
-                'message' => '商品未配置可售规格，不能通过审核；请驳回并让商户在小程序补全后重新提交',
+                'message' => '商品未配置可售规格，不能通过审核；请驳回并让品牌方在小程序补全后重新提交',
                 'detail' => '当前没有可售规格明细',
             ];
         } else {
-            if (ProductPublishGuardService::isTierRequired($product)) {
-                $tierSet = ProductPublishGuardService::tierUniqueSet($productId);
-                $missingTier = [];
-                foreach ($uniques as $u) {
-                    if (!isset($tierSet[$u])) {
-                        $missingTier[] = ((string)$u !== '' ? (string)$u : '默认规格');
-                    }
-                }
-                if ($missingTier) {
-                    $blockers[] = [
-                        'key' => 'tier',
-                        'label' => '缺1件档',
-                        'message' => ProductPublishGuardService::SALEABLE_MESSAGES[ProductPublishGuardService::SCENE_APPROVE]['tier'],
-                        'detail' => '1 件档未覆盖规格：' . implode('、', array_slice($missingTier, 0, 5)),
-                    ];
-                }
-            }
             $costIssues = ProductPublishGuardService::costIssues($productId, $product);
             if (!empty($costIssues['missing'])) {
                 $blockers[] = [

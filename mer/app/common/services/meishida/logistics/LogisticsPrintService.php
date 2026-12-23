@@ -285,16 +285,16 @@ class LogisticsPrintService
             }
             // 2.4 商户归属（商户自打只能本商户；仓/平台代打不限）
             if ($isActorMerchant && (int)$order['mer_id'] !== $merId) {
-                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '只能打印本商户的订单', [
+                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '只能打印本品牌的订单', [
                     'orderSn' => $orderSn,
                 ]);
             }
             if ($merId > 0 && !$isActorMerchant && (int)$order['mer_id'] !== $merId) {
-                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '只能打印指定商户的订单', ['orderSn' => $orderSn]);
+                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '只能打印指定品牌的订单', ['orderSn' => $orderSn]);
             }
             // 2.5 灰度（灰度名单非空时必须在名单内；空名单=不限）
             if ($grayRestricted && !$this->config->isGrayMerchant((int)$order['mer_id'])) {
-                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '该商户未开通同城配送（不在灰度名单）', [
+                throw new LogisticsException(LogisticsErrorCode::PRINT_NO_PERMISSION, '该品牌未开通同城配送（不在灰度名单）', [
                     'orderSn' => $orderSn,
                     'merId' => (int)$order['mer_id'],
                 ]);

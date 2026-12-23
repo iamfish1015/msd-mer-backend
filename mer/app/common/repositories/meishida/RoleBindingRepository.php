@@ -114,7 +114,7 @@ class RoleBindingRepository
         if ($uid <= 0) throw new ValidateException('未找到该手机号对应的用户，请确认已注册');
         $merId = max(0, (int)($data['mer_id'] ?? 0));
         if ($merId > 0 && !Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
         $name = mb_substr(trim((string)($data['name'] ?? '')), 0, 64);
         $now = date('Y-m-d H:i:s');
@@ -189,7 +189,7 @@ class RoleBindingRepository
         if ($merId > 0) {
             $row = Db::name(self::TABLE)->where('role_key', $roleKey)->where('mer_id', $merId)
                 ->where('is_del', 0)->where('status', 1)->order('id desc')->find();
-            if ($row) return ['uid' => (int)$row['uid'], 'source' => 'merchant_binding', 'reason' => '商户级绑定'];
+            if ($row) return ['uid' => (int)$row['uid'], 'source' => 'merchant_binding', 'reason' => '品牌级绑定'];
         }
 
         // ② 服务商：商户归属表是权威来源（merchant_owner），优先于全平台绑定
@@ -197,7 +197,7 @@ class RoleBindingRepository
             $ownerUid = (int)Db::name('meishida_merchant_owner')
                 ->where('mer_id', $merId)->where('owner_type', 'service_provider')
                 ->where('status', 1)->where('is_del', 0)->order('owner_id desc')->value('owner_uid');
-            if ($ownerUid > 0) return ['uid' => $ownerUid, 'source' => 'owner', 'reason' => '商户归属服务商'];
+            if ($ownerUid > 0) return ['uid' => $ownerUid, 'source' => 'owner', 'reason' => '品牌归属服务商'];
         }
 
         // ③ 全平台绑定兜底：团长按辖区唯一命中；服务商仅在唯一绑定时回溯（多绑定=歧义待归属）
@@ -263,7 +263,7 @@ class RoleBindingRepository
         $city = trim($merCity);
         if ($city === '') {
             if (count($rows) === 1) return ['uid' => (int)$rows[0]['uid'], 'reason' => '全平台唯一绑定', 'matched' => 1];
-            return ['uid' => 0, 'reason' => '订单商户城市缺失且存在多个全平台团长绑定，待人工归属', 'matched' => 0];
+            return ['uid' => 0, 'reason' => '订单品牌城市缺失且存在多个全平台团长绑定，待人工归属', 'matched' => 0];
         }
         $variants = [$city];
         $bare = preg_replace('/市$/u', '', $city);
@@ -275,8 +275,8 @@ class RoleBindingRepository
         }
         $uids = array_keys($matched);
         if (count($uids) === 1) return ['uid' => (int)$uids[0], 'reason' => '辖区唯一命中', 'matched' => 1];
-        if (count($uids) === 0) return ['uid' => 0, 'reason' => '无团长辖区覆盖订单商户城市，待人工归属', 'matched' => 0];
-        return ['uid' => 0, 'reason' => '多个团长辖区覆盖同一商户（归属歧义），待人工归属', 'matched' => count($uids)];
+        if (count($uids) === 0) return ['uid' => 0, 'reason' => '无团长辖区覆盖订单品牌城市，待人工归属', 'matched' => 0];
+        return ['uid' => 0, 'reason' => '多个团长辖区覆盖同一品牌（归属歧义），待人工归属', 'matched' => count($uids)];
     }
 
     /** 辖区文本是否覆盖城市（纯函数） */
@@ -328,12 +328,12 @@ class RoleBindingRepository
                 ->where('mer_id', $merId)->where('is_del', 0)->where('status', 1)
                 ->order('id desc')->find();
             if ($row) {
-                return ['uid' => (int)$row['uid'], 'source' => 'merchant_binding', 'reason' => '商户级分销员绑定'];
+                return ['uid' => (int)$row['uid'], 'source' => 'merchant_binding', 'reason' => '品牌级分销员绑定'];
             }
         }
         if (!$this->globalSalesmanFallbackEnabled()) {
             return ['uid' => 0, 'source' => 'unattributed',
-                'reason' => '无分销员归因（invite_bind/订单归因/商户级绑定均未命中；全平台兜底开关 '
+                'reason' => '无分销员归因（invite_bind/订单归因/品牌级绑定均未命中；全平台兜底开关 '
                     . self::GLOBAL_SALESMAN_FALLBACK_KEY . '=0 关闭）'];
         }
         $rows = Db::name(self::TABLE)->whereIn('role_key', $roleKeys)

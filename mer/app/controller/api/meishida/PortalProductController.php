@@ -82,7 +82,7 @@ class PortalProductController extends PortalAccountController
         }
         $mine = (int)($ctx['merchant']['mer_id'] ?? 0);
         if ($mine <= 0 || $mine !== $merId) {
-            throw new ValidateException('无权操作其他商户的商品');
+            throw new ValidateException('无权操作其他品牌的商品');
         }
     }
 
@@ -374,7 +374,7 @@ class PortalProductController extends PortalAccountController
         if ($isNew && $i['platform']) {
             $merId = (int)$this->request->param('mer_id', 0);
             if ($merId <= 0) {
-                throw new ValidateException('请选择归属商户（mer_id）');
+                throw new ValidateException('请选择归属品牌（mer_id）');
             }
         }
 
@@ -522,10 +522,10 @@ class PortalProductController extends PortalAccountController
         if (!$isNew) {
             $existRow = Db::name('store_product')->where('product_id', $id)->where('is_del', 0)->find();
             if ($existRow && !$this->writeAllowsMerchant((int)$existRow['mer_id'], !empty($i['platform']))) {
-                throw new ValidateException('该商户写入口未开放（灰度白名单）');
+                throw new ValidateException('该品牌写入口未开放（灰度白名单）');
             }
         } elseif (!$this->writeAllowsMerchant($merId, !empty($i['platform']))) {
-            throw new ValidateException('该商户写入口未开放（灰度白名单）');
+            throw new ValidateException('该品牌写入口未开放（灰度白名单）');
         }
 
         $auditRequired = \app\common\services\meishida\ProductAuditConfig::required();

@@ -113,12 +113,12 @@ class MerchantGroupRepository
     {
         $this->assertGroup($groupId);
         $merIds = array_values(array_unique(array_filter(array_map('intval', $merIds))));
-        if (!count($merIds)) throw new ValidateException('请选择商户');
-        if (count($merIds) > 50) throw new ValidateException('单次最多添加 50 个商户');
+        if (!count($merIds)) throw new ValidateException('请选择品牌');
+        if (count($merIds) > 50) throw new ValidateException('单次最多添加 50 个品牌');
 
         $valid = Db::name('merchant')->whereIn('mer_id', $merIds)->where('is_del', 0)->column('mer_id');
         $valid = array_map('intval', $valid);
-        if (!count($valid)) throw new ValidateException('商户不存在');
+        if (!count($valid)) throw new ValidateException('品牌不存在');
         $existing = Db::name(self::REL)->where('group_id', $groupId)->whereIn('mer_id', $valid)->column('mer_id');
         $existing = array_map('intval', $existing);
         $add = array_values(array_diff($valid, $existing));

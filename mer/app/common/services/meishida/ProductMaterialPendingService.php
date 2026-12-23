@@ -354,7 +354,7 @@ class ProductMaterialPendingService
             ],
             'sku_diff'        => $skuDiff,
             'negative_profit' => $negative,
-            'note'            => '供货价 = 平台分润与商户毛利的计算基数，审核通过后立即按新值结算；审核期间仍按原供货价计算',
+            'note'            => '供货价 = 平台分润与品牌毛利的计算基数，审核通过后立即按新值结算；审核期间仍按原供货价计算',
             'settle_note'     => '审核期间已下单/未结算订单的毛利与分润仍按原供货价计算；通过后新的计算结果才用新值',
         ];
     }

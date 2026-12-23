@@ -199,7 +199,7 @@ class KefuRepository
     {
         $svc = app()->make(ImMessageService::class);
         if ($merId === self::PLATFORM_MER) return $svc->ensurePlatformService();
-        if ($merId < 0) throw new ValidateException('商户参数错误');
+        if ($merId < 0) throw new ValidateException('品牌参数错误');
         return $svc->ensureService($merId);
     }
 
@@ -299,7 +299,7 @@ class KefuRepository
         $isActive = ($merId === self::PLATFORM_MER) || isset($this->activeMerchantMap()[$merId]);
         // 历史/失效商户会话：只读查看；不允许平台通过 mark_read=1 改商户未读（仅 active 商户可置已读）
         if ($forceMark && $actor === self::ACTOR_PLATFORM && $merId > 0 && !$isActive) {
-            throw new ValidateException('历史商户会话仅查看，不能标记已读');
+            throw new ValidateException('历史品牌会话仅查看，不能标记已读');
         }
         if ($readonly) {
             $shouldMark = false;
@@ -340,9 +340,9 @@ class KefuRepository
     {
         if ($actor === self::ACTOR_PLATFORM && $merId > 0) {
             $isActive = isset($this->activeMerchantMap()[$merId]);
-            if (!$isActive) throw new ValidateException('历史商户会话仅查看，不能回复');
+            if (!$isActive) throw new ValidateException('历史品牌会话仅查看，不能回复');
             if (!$this->cfgFlag(self::CONFIG_PLATFORM_REPLY_MERCHANT)) {
-                throw new ValidateException('该会话由商家回复，平台仅查看');
+                throw new ValidateException('该会话由品牌回复，平台仅查看');
             }
         }
         if (!$this->sessionExists($merId, $uid)) throw new ValidateException('会话不存在');
@@ -461,7 +461,7 @@ class KefuRepository
     /** 买家入口信息 */
     public function buyerEntry(int $merId): array
     {
-        if ($merId < 0) throw new ValidateException('商户参数错误');
+        if ($merId < 0) throw new ValidateException('品牌参数错误');
         if ($merId === self::PLATFORM_MER) {
             $service = $this->platformService();
             $config = systemConfig(['site_logo', 'site_name']);
@@ -479,7 +479,7 @@ class KefuRepository
             ];
         }
         $merchant = Db::name(self::MERCHANT)->where('mer_id', $merId)->where('is_del', 0)->find();
-        if (!$merchant) throw new ValidateException('商户不存在');
+        if (!$merchant) throw new ValidateException('品牌不存在');
         $service = $this->pickService($merId, false);
         $online = !empty($service) && (int)$service['is_open'] === 1 && (int)$service['status'] === 1;
         $busy = !empty($service) && (int)$service['is_open'] === 1 && (int)$service['status'] !== 1;
@@ -601,9 +601,9 @@ class KefuRepository
     /** 买家发送（离线也落库） */
     public function buyerSend(int $merId, int $uid, string $content): array
     {
-        if ($merId < 0) throw new ValidateException('商户参数错误');
+        if ($merId < 0) throw new ValidateException('品牌参数错误');
         if ($merId > 0 && !Db::name(self::MERCHANT)->where('mer_id', $merId)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
         $content = trim(strip_tags($content));
         if ($content === '') throw new ValidateException('请输入留言内容');
@@ -619,7 +619,7 @@ class KefuRepository
                 : app()->make(ImMessageService::class)->ensureService($merId);
             $service = $this->pickService($merId, false);
         }
-        if (!$service) throw new ValidateException('该商户暂未开通客服，请稍后再试');
+        if (!$service) throw new ValidateException('该品牌暂未开通客服，请稍后再试');
 
         $logId = 0;
         Db::transaction(function () use ($merId, $uid, $content, $service, &$logId) {

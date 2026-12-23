@@ -47,7 +47,7 @@ class KefuAiAutoReply extends BaseController
             ],
             'complaint_24h' => $this->repo->complaints24h($merId),
             'can_toggle' => $this->can($staff, 'kefu.reply'),
-            'note' => '关闭后本店不再自动回复买家，买家消息仍会进入客服队列由人工回复；若已被熔断需平台解除。',
+            'note' => '关闭后本品牌不再自动回复买家，买家消息仍会进入客服队列由人工回复；若已被熔断需平台解除。',
         ]);
     }
 
@@ -77,7 +77,7 @@ class KefuAiAutoReply extends BaseController
     {
         $uid = (int)$this->request->uid();
         $staff = app()->make(MerchantProductRepository::class)->scopedStaffRow($uid, 0, false);
-        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('商家未绑定');
+        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('品牌未绑定');
         return $staff;
     }
 

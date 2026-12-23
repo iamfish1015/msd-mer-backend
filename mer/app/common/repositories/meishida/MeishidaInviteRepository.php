@@ -44,10 +44,10 @@ class MeishidaInviteRepository
         if (!in_array($createType, ['merchant', 'staff'], true)) {
             throw new ValidateException('邀请码类型不正确');
         }
-        if ($staffUid <= 0 || $merId <= 0) throw new ValidateException('邀请人与商户不能为空');
+        if ($staffUid <= 0 || $merId <= 0) throw new ValidateException('邀请人与品牌不能为空');
         $staff = Db::name(self::STAFF)->where('uid', $staffUid)->where('mer_id', $merId)
             ->where('is_del', 0)->find();
-        if (!$staff) throw new ValidateException('邀请人不是该商户的员工');
+        if (!$staff) throw new ValidateException('邀请人不是该品牌的员工');
         return $this->insertCode($staffUid, $merId, $data, $createType);
     }
 
@@ -308,9 +308,9 @@ class MeishidaInviteRepository
      */
     public function storeCodeImage(int $merId): array
     {
-        if ($merId <= 0) throw new ValidateException('缺少商户ID');
+        if ($merId <= 0) throw new ValidateException('缺少品牌ID');
         $mer = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->find();
-        if (!$mer) throw new ValidateException('商户不存在或已关闭');
+        if (!$mer) throw new ValidateException('品牌不存在或已关闭');
 
         $dir = app()->getRootPath() . 'public/uploads/meishida/qrcode';
         if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
@@ -385,7 +385,7 @@ class MeishidaInviteRepository
         $row = Db::name(self::CODE)->where('code', $code)->lock(true)->find();
         if (!$row) throw new ValidateException('邀请码不存在');
         $createType = (string)($row['create_type'] ?? 'merchant');
-        if ($createType === 'staff') throw new ValidateException('员工邀请码请到商户员工页绑定');
+        if ($createType === 'staff') throw new ValidateException('员工邀请码请到品牌员工页绑定');
         if (!in_array($createType, $allowedTypes, true)) throw new ValidateException('邀请码类型不匹配');
         $this->assertCodeUsable($row);
 
@@ -465,9 +465,9 @@ class MeishidaInviteRepository
         if (!$inviter) throw new ValidateException('邀请人已失效');
 
         $exists = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $uid)->find();
-        if ($exists && (int)$exists['is_del'] === 0) throw new ValidateException('您已是该商户员工');
+        if ($exists && (int)$exists['is_del'] === 0) throw new ValidateException('您已是该品牌员工');
         $other = Db::name(self::STAFF)->where('uid', $uid)->where('is_del', 0)->where('mer_id', '<>', $merId)->find();
-        if ($other) throw new ValidateException('您已绑定其他商户，不可重复加入');
+        if ($other) throw new ValidateException('您已绑定其他品牌，不可重复加入');
 
         Db::transaction(function () use ($uid, $merId, $row, $exists, $inviterUid) {
             $now = date('Y-m-d H:i:s');
@@ -549,9 +549,9 @@ class MeishidaInviteRepository
         if ($uid === $operatorUid) throw new ValidateException('不能添加自己');
 
         $exists = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $uid)->find();
-        if ($exists && (int)$exists['is_del'] === 0) throw new ValidateException('该用户已是本商户员工');
+        if ($exists && (int)$exists['is_del'] === 0) throw new ValidateException('该用户已是本品牌员工');
         $other = Db::name(self::STAFF)->where('uid', $uid)->where('is_del', 0)->where('mer_id', '<>', $merId)->find();
-        if ($other) throw new ValidateException('该用户已绑定其他商户');
+        if ($other) throw new ValidateException('该用户已绑定其他品牌');
 
         Db::transaction(function () use ($merId, $uid, $exists, $operatorUid, $groupType) {
             if ($exists) {
@@ -589,7 +589,7 @@ class MeishidaInviteRepository
         $groupType = $this->normalizeGroup($groupType);
         $row = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $uid)->where('is_del', 0)->find();
         if (!$row) throw new ValidateException('该员工不存在');
-        if ((int)$row['role'] === 1) throw new ValidateException('商户管理员不可改分组');
+        if ((int)$row['role'] === 1) throw new ValidateException('品牌管理员不可改分组');
         Db::name(self::STAFF)->where('id', (int)$row['id'])->update(['group_type' => $groupType]);
         $this->logStaff($merId, $uid, 2, 'group', 'merchant', $operatorUid, '分组改为 ' . $groupType);
         return ['uid' => $uid, 'group_type' => $groupType, 'group_name' => \app\common\repositories\meishida\MerchantProductRepository::groupName($groupType)];
@@ -602,7 +602,7 @@ class MeishidaInviteRepository
     {
         $row = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $uid)->where('is_del', 0)->find();
         if (!$row) throw new ValidateException('该员工不存在');
-        if ((int)$row['role'] === 1) throw new ValidateException('商户管理员不可移除');
+        if ((int)$row['role'] === 1) throw new ValidateException('品牌管理员不可移除');
         if ($uid === $operatorUid) throw new ValidateException('不能移除自己');
         Db::transaction(function () use ($row, $merId, $uid, $operatorUid) {
             Db::name(self::STAFF)->where('id', (int)$row['id'])->update(['is_del' => 1]);

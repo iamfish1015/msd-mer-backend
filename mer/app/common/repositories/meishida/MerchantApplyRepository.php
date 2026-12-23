@@ -215,7 +215,7 @@ class MerchantApplyRepository
                 );
             } catch (\Throwable $e) {
                 Log::warning('[v59.identity] bind on approve failed: ' . $e->getMessage());
-                throw new ValidateException('开通商户失败（身份绑定）：' . $e->getMessage());
+                throw new ValidateException('开通品牌失败（身份绑定）：' . $e->getMessage());
             }
 
             app()->make(MerchantNoticeRepository::class)->push(
@@ -223,7 +223,7 @@ class MerchantApplyRepository
                 $merId,
                 'apply',
                 '入驻申请已通过',
-                '「' . $intention['mer_name'] . '」已开店，商户账号为申请手机号，初始密码请联系平台审核员获取。'
+                '「' . $intention['mer_name'] . '」已开店，品牌账号为申请手机号，初始密码请联系平台审核员获取。'
             );
 
             return [
@@ -261,12 +261,12 @@ class MerchantApplyRepository
         $phone = trim((string)($payload['phone'] ?? ''));
         if (!preg_match('/^1[3-9]\d{9}$/', $phone)) throw new ValidateException('请输入正确的手机号');
         $merName = trim((string)($payload['mer_name'] ?? ''));
-        if ($merName === '' || mb_strlen($merName) > 32) throw new ValidateException('请填写商户名称（32 字以内）');
+        if ($merName === '' || mb_strlen($merName) > 32) throw new ValidateException('请填写品牌名称（32 字以内）');
         $name = trim((string)($payload['name'] ?? ''));
         if ($name === '') throw new ValidateException('请填写联系人姓名');
         $cateId = (int)($payload['merchant_category_id'] ?? 0);
         if ($cateId <= 0 || !app()->make(MerchantCategoryRepository::class)->exists($cateId)) {
-            throw new ValidateException('商户分类不存在');
+            throw new ValidateException('品牌分类不存在');
         }
         $typeId = (int)($payload['mer_type_id'] ?? 0);
         if ($typeId > 0 && !app()->make(MerchantTypeRepository::class)->exists($typeId)) {
@@ -281,13 +281,13 @@ class MerchantApplyRepository
             throw new ValidateException('手机号已存在，不可申请');
         }
         if (Db::name('merchant')->where('mer_name', $merName)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户名称已存在，不可申请');
+            throw new ValidateException('品牌名称已存在，不可申请');
         }
         if (Db::name('merchant_admin')->where('account', $phone)->count()) {
-            throw new ValidateException('手机号已是商户管理员');
+            throw new ValidateException('手机号已是品牌管理员');
         }
         if (Db::name('meishida_merchant_staff')->where('uid', $uid)->where('is_del', 0)->count()) {
-            throw new ValidateException('您已是商家员工，不可重复申请');
+            throw new ValidateException('您已是品牌员工，不可重复申请');
         }
         $active = Db::name(self::INTENTION)->where('uid', $uid)->where('is_del', 0)
             ->whereIn('status', [0, 1]);

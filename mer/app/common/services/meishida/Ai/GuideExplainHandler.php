@@ -156,7 +156,7 @@ class GuideExplainHandler
 
             // ---------------------------------------------------------------- 商户工作台（guide-mini: dashboard）
             'dashboard' => [
-                'title' => '商户工作台',
+                'title' => '品牌工作台',
                 'tutorial' => $tut('商户工作台', '商户工作台'),
                 'steps' => [
                     0 => [

@@ -934,8 +934,8 @@ class RegionPartnerRepository
     {
         $row = $this->ownedRow($uid, $partnerId);
         $merName = trim((string)($data['mer_name'] ?? ''));
-        if ($merName === '') throw new ValidateException('请填写商户名称');
-        if (mb_strlen($merName) > 64) throw new ValidateException('商户名称须在 64 字以内');
+        if ($merName === '') throw new ValidateException('请填写品牌名称');
+        if (mb_strlen($merName) > 64) throw new ValidateException('品牌名称须在 64 字以内');
         $contact = trim((string)($data['contact_name'] ?? ''));
         if ($contact === '') throw new ValidateException('请填写联系人');
         $phone = trim((string)($data['phone'] ?? ''));
@@ -954,7 +954,7 @@ class RegionPartnerRepository
         $dup = Db::name(self::MERCHANT_APPLY)->where('phone', $phone)->whereIn('status', [1, 2])->find();
         if ($dup) throw new ValidateException('该手机号已有帮录申请，请勿重复提交');
         if (Db::name('merchant')->where('mer_phone', $phone)->where('is_del', 0)->count()) {
-            throw new ValidateException('该手机号已是平台商户');
+            throw new ValidateException('该手机号已是平台品牌');
         }
         $now = date('Y-m-d H:i:s');
         $id = (int)Db::name(self::MERCHANT_APPLY)->insertGetId([

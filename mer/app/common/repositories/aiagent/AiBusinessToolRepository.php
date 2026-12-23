@@ -14,7 +14,7 @@ use app\common\repositories\system\auth\RoleRepository;
 class AiBusinessToolRepository
 {
     /** 官方帮助文档站当前最新为 PHP 多商户 v4.2（mer4_2），新版本发布时只需更新此处。 */
-    private const HELP_DOC = ['label' => 'CRMEB PHP多商户帮助文档（v4.2）', 'jpath' => 'mer4_2', 'obj_id' => 116, 'product_id' => 5];
+    private const HELP_DOC = ['label' => 'CRMEB PHP多品牌帮助文档（v4.2）', 'jpath' => 'mer4_2', 'obj_id' => 116, 'product_id' => 5];
     private const HELP_DOC_HOST = 'https://doc.crmeb.com';
 
     private const LABELS = ['query' => '查询关键词', 'id' => '记录编号', 'uid' => '客户编号', 'page' => '页码', 'limit' => '每页数量', 'date' => '时间范围', 'keyword' => '关键词', 'keywords' => '关键词', 'nickname' => '客户昵称', 'status' => '状态', 'type' => '类型', 'product_id' => '商品编号', 'coupon_id' => '优惠券编号', 'coupon_name' => '优惠券名称', 'order_sn' => '订单号', 'refund_order_sn' => '售后单号', 'sort' => '排序', 'remark' => '备注', 'mer_mark' => '售后备注', 'delivery_name' => '快递公司编码', 'delivery_id' => '运单号', 'level' => '会员等级'];

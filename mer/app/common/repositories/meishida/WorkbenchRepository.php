@@ -1256,15 +1256,7 @@ class WorkbenchRepository
             $skuMap[(int)$s['product_id']][] = $s;
         }
 
-        $tierRows = Db::name('product_tier_price')
-            ->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->field('product_id,attr_unique,min_qty,price')
-            ->select()->toArray();
-        $tierMap = [];
-        foreach ($tierRows as $t) {
-            $tierMap[(int)$t['product_id']][(string)($t['attr_unique'] ?? '')][] = $t;
-        }
+        // 2026-12-23 取消多档位价：工作台不再读 eb_product_tier_price，负毛利只看各规格售价
 
         $counts = [
             self::TYPE_NO_COST => ['pending' => 0, 'pending_audit' => 0, 'pending_rejected' => 0, 'approved' => 0, 'draft' => 0, 'no_ext' => 0, 'in_sale' => 0, 'off_shelf' => 0, 'total' => 0],
@@ -1377,7 +1369,7 @@ class WorkbenchRepository
             }
 
             // ---- 负毛利（镜像 ProductPublishGuardService::negativeProfitIssues）
-            $negative = $this->isNegativeProfit($r, $skuMap[$pid] ?? [], $tierMap[$pid] ?? []);
+            $negative = $this->isNegativeProfit($r, $skuMap[$pid] ?? []);
             if ($negative) {
                 $counts[self::TYPE_NEGATIVE_PROFIT][$bucket]++;
                 $counts[self::TYPE_NEGATIVE_PROFIT]['total']++;
@@ -1419,25 +1411,19 @@ class WorkbenchRepository
 
     /**
      * 负毛利判定（与 ProductPublishGuardService::negativeProfitIssues 逐条对齐；纯计算，不查库）。
-     * 口径：可见 SKU 成本>0（SKU 无成本回退商品 cost）且（对外批发价<成本 或 任一启用 restaurant 档位价<成本）；
-     *       无可见 SKU 时按商品级 price/cost 兜底。
+     * 口径（2026-12-23 取消多档位价后）：可见 SKU 成本>0（SKU 无成本回退商品 cost）且 对外批发价<成本；
+     *       无可见 SKU 时按商品级 price/cost 兜底。档位价不再参与判定。
      */
-    private function isNegativeProfit(array $product, array $skus, array $tiersByUnique): bool
+    private function isNegativeProfit(array $product, array $skus): bool
     {
         $productCost = (float)($product['cost'] ?? 0);
         if ($skus) {
             foreach ($skus as $s) {
-                $unique = (string)($s['unique'] ?? '');
                 $cost = (float)($s['cost'] ?? 0);
                 if ($cost <= 0) $cost = $productCost;
                 if ($cost <= 0) continue;
                 $skuPrice = (float)($s['price'] ?? 0);
                 if ($skuPrice > 0 && $skuPrice < $cost - 0.0001) return true;
-                $tiers = $tiersByUnique[$unique] ?? ($tiersByUnique[''] ?? []);
-                foreach ($tiers as $t) {
-                    $tp = (float)($t['price'] ?? 0);
-                    if ($tp > 0 && $tp < $cost - 0.0001) return true;
-                }
             }
             return false;
         }

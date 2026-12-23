@@ -57,9 +57,9 @@ class StaffCommissionController extends BaseController
         $staff = $this->staff();
         $merId = (int)($staff['mer_id'] ?? 0);
         $uid = (int)$this->request->uid();
-        if ($merId <= 0) throw new ValidateException('您还不是商户员工');
+        if ($merId <= 0) throw new ValidateException('您还不是品牌员工');
         if (!$this->commission->isSalesman($merId, $uid)) {
-            throw new ValidateException('您还不是本店销售员，请联系商户管理员设置提成率');
+            throw new ValidateException('您还不是本品牌销售员，请联系品牌管理员设置提成率');
         }
         return ['mer_id' => $merId, 'uid' => $uid] + $staff;
     }

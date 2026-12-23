@@ -134,7 +134,7 @@ class ProductAgentService
         if ($merId > 0) {
             $merchant = self::merchantRow($merId);
             if (!$merchant || (int)$merchant['is_del'] === 1 || (int)$merchant['status'] !== 1 || (int)$merchant['mer_state'] !== 1) {
-                throw new ValidateException('商户不存在或已停用');
+                throw new ValidateException('品牌不存在或已停用');
             }
             $defaults = array_merge($defaults, self::merchantDefaults($merId));
             $merchant = [
@@ -211,7 +211,7 @@ class ProductAgentService
             $merId = (int)$raw['product']['mer_id'];
         }
         if ($merId <= 0) {
-            throw new ValidateException('请选择有效的归属商户（仅启用且未删除商户）');
+            throw new ValidateException('请选择有效的归属品牌（仅启用且未删除品牌）');
         }
         $payload = $this->extractPayload($raw);
         /** @var MerchantProductRepository $repo */

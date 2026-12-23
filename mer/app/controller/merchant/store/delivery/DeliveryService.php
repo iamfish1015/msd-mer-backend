@@ -199,7 +199,7 @@ class DeliveryService extends BaseController
     {
         $getOne = $this->repository->getWhere(['service_id' => $id, 'mer_id' => $this->request->merId(), 'type' => 1, 'is_del' => 0]);
         if (!$getOne){
-            return app('json')->fail('该配送员不存在或不属于您的商户，无法删除');
+            return app('json')->fail('该配送员不存在或不属于您的品牌，无法删除');
         }
         $this->repository->delete($id);
         return app('json')->success('删除成功');

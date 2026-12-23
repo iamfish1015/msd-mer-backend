@@ -140,7 +140,7 @@ class MeishidaOrderRepository
     /** 商家待定价订单（B 侧列表）：绑定商家 → 未支付、未定价子单 */
     public function sellerPending(int $merId, int $page, int $limit): array
     {
-        if ($merId <= 0) throw new ValidateException('仅认证商家可查看');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可查看');
         $q = Db::name('store_order')
             ->where('mer_id', $merId)
             ->where('paid', 0)
@@ -194,7 +194,7 @@ class MeishidaOrderRepository
      */
     public function sellerOrders(int $merId, string $filter, int $page, int $limit): array
     {
-        if ($merId <= 0) throw new ValidateException('仅认证商家可查看');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可查看');
         $filter = in_array($filter, ['all', 'ship', 'city'], true) ? $filter : 'all';
         $build = function () use ($merId, $filter) {
             $q = Db::name('store_order')

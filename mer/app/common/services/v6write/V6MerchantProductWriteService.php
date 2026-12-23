@@ -47,7 +47,9 @@ class V6MerchantProductWriteService
     const PRODUCT_FIELDS = [
         'store_name' => ['max' => 128, 'type' => 'str', 'material' => true],
         'store_info' => ['max' => 256, 'type' => 'str', 'material' => true],
-        'unit_name' => ['max' => 16, 'type' => 'str', 'material' => true],
+        // 2026-12-23 老板口径：售卖单位属经营信息，改它不重审（material=false）。
+        // 注意 materialChanged 另有一条显式跳过（$f === 'unit_name'），两处都写是为了「改口径只改一处」时不被漏掉。
+        'unit_name' => ['max' => 16, 'type' => 'str', 'material' => false],
         'cate_id' => ['type' => 'cate', 'material' => true],
         // 2026-12-20 13:35 老板口径：**主图 / 图集免平台审核，保存即生效**。
         // material=false + instant=true：不参与「资料变更」复审判定、不进 ext.pending_payload 待审区，
@@ -127,7 +129,7 @@ class V6MerchantProductWriteService
         }
         // 越权红线：只允许改自己店铺商品
         if ((int)$p['mer_id'] !== $merId) {
-            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权修改其它商户的商品', ['missing' => 'mer.scope']);
+            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权修改其它品牌的商品', ['missing' => 'mer.scope']);
         }
         $ext = Db::name('meishida_product_ext')->where('product_id', $pid)->find() ?: [];
         $auditStatus = (int)($ext['audit_status'] ?? self::AUDIT_DRAFT);
@@ -322,6 +324,11 @@ class V6MerchantProductWriteService
         foreach ($changedFields as $f) {
             if (strpos($f, 'sku:') === 0) {
                 // SKU 价/成本/库存 = 交易字段，不算资料变更
+                continue;
+            }
+            // 2026-12-23 老板口径：包装规格（箱规 box_spec）与售卖单位（unit_name）是经营信息，
+            // 改了不下架重审（与小程序链 MerchantProductRepository::contentChanged() 同口径）。
+            if ($f === 'box_spec' || $f === 'unit_name') {
                 continue;
             }
             if (isset(self::PRODUCT_FIELDS[$f]) && !empty(self::PRODUCT_FIELDS[$f]['material'])) {

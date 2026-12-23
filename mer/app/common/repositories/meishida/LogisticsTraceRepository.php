@@ -61,7 +61,7 @@ class LogisticsTraceRepository
             }
         } elseif ($role === 'merchant') {
             if ($viewerMerId <= 0 || $merId !== $viewerMerId) {
-                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能查看本商户订单', ['orderSn' => $orderSn]);
+                throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '只能查看本品牌订单', ['orderSn' => $orderSn]);
             }
         } elseif (in_array($role, ['warehouse', 'courier'], true)) {
             $batchNo = (string)($order['logistics_batch_no'] ?? '');

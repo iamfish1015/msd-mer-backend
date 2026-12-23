@@ -51,15 +51,15 @@ class MerchantStaffProfitRepository
         if (!in_array($payoutMode, [1, 2], true)) throw new ValidateException('发放方式不合法');
         $staff = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $staffUid)
             ->where('is_del', 0)->find();
-        if (!$staff) throw new ValidateException('该员工不属于当前商户');
+        if (!$staff) throw new ValidateException('该员工不属于当前品牌');
         if ((int)$staff['role'] !== 2) {
-            throw new ValidateException('商户管理员不参与销售员提成（仅 role=2 员工可设提成率）');
+            throw new ValidateException('品牌管理员不参与销售员提成（仅 role=2 员工可设提成率）');
         }
         // 同一 uid 只能有一个拉新身份：已是其他商户管理员/员工时不得再成为本店销售员
         $other = Db::name(self::STAFF)->where('uid', $staffUid)->where('is_del', 0)
             ->where('mer_id', '<>', $merId)->find();
         if ($other) {
-            throw new ValidateException('该用户已是其他商户的员工/管理员，同一 uid 只能有一个商户身份');
+            throw new ValidateException('该用户已是其他品牌的员工/管理员，同一 uid 只能有一个品牌身份');
         }
         $ratio = round($ratio, 2);
         if ($ratio < 0 || $ratio > 100) throw new ValidateException('提成率必须在 0–100% 之间');
@@ -69,7 +69,7 @@ class MerchantStaffProfitRepository
         $commission = app()->make(StaffCommissionRepository::class);
         $limit = $commission->rateLimit($merId);
         if ($ratio > $limit['max_rate'] + 0.0001) {
-            throw new ValidateException('超出本店可设上限：本店留存 ' . $limit['retention_rate']
+            throw new ValidateException('超出本品牌可设上限：本品牌留存 ' . $limit['retention_rate']
                 . '%，提成合计上限 ' . $limit['cap_rate'] . '%（平台上限比例 '
                 . round($limit['max_ratio_of_retention'] * 100, 2) . '%），单销售员最多 '
                 . $limit['max_rate'] . '%');
@@ -79,7 +79,7 @@ class MerchantStaffProfitRepository
         $used = round($used, 2);
         if (round($used + $ratio, 2) > $limit['cap_rate'] + 0.0001) {
             throw new ValidateException('销售员提成合计上限 ' . $limit['cap_rate']
-                . '%（本店留存 ' . $limit['retention_rate'] . '% × 平台上限比例 '
+                . '%（本品牌留存 ' . $limit['retention_rate'] . '% × 平台上限比例 '
                 . round($limit['max_ratio_of_retention'] * 100, 2) . '%），已分配 ' . $used
                 . '%，本次最多 ' . max(0, round($limit['cap_rate'] - $used, 2)) . '%');
         }

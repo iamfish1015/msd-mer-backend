@@ -145,11 +145,11 @@ class Merchant extends BaseController
         if (!$merchant = $this->repository->get($id))
             return app('json')->fail('数据不存在');
         if ($this->repository->fieldExists('mer_name', $data['mer_name'], $id))
-            return app('json')->fail('商户名已存在');
+            return app('json')->fail('品牌名已存在');
         if ($data['mer_phone'] && isPhone($data['mer_phone']))
             return app('json')->fail('请输入正确的手机号');
         if (!$data['category_id'] || !$merchantCategoryRepository->exists($data['category_id']))
-            return app('json')->fail('商户分类不存在');
+            return app('json')->fail('品牌分类不存在');
 
         unset($data['mer_account'], $data['mer_password']);
         $margin = $this->repository->checkMargin($id, $data['type_id']);
@@ -230,7 +230,7 @@ class Merchant extends BaseController
         if (!$merchant = $this->repository->get(intval($id)))
             return app('json')->fail('数据不存在');
         if ($merchant->status)
-            return app('json')->fail('请先关闭该商户');
+            return app('json')->fail('请先关闭该品牌');
         $this->repository->delete($id);
         if ($type) $this->repository->clearAttachment($id);
         return app('json')->success('删除成功');
@@ -489,7 +489,7 @@ class Merchant extends BaseController
         ]);
 
         if ($this->request->isAgent() !== 2) {
-            return app('json')->fail('不是商户账号，无法操作');
+            return app('json')->fail('不是品牌账号，无法操作');
         }
 
         $data['admin_info'] = $this->request->adminInfo();

@@ -1035,14 +1035,14 @@ class StoreCouponRepository extends BaseRepository
                     $products = app()->make(MerchantRepository::class)->search($where)->column('mer_id');
                     // 如果没有符合条件的商户，抛出异常
                     if (!count($products)) {
-                        throw new ValidateException('选择条件下无商户');
+                        throw new ValidateException('选择条件下无品牌');
                     }
                 } else {
                     // 直接提取商户ID
                     $products = array_column((array)$data['mer_ids'], 'id');
                     // 如果没有选择商户，抛出异常
                     if (!count($products)) {
-                        throw new ValidateException('请选择商户');
+                        throw new ValidateException('请选择品牌');
                     }
                 }
                 // 设置优惠券产品类型为2（表示商户优惠券）
@@ -1183,7 +1183,7 @@ class StoreCouponRepository extends BaseRepository
                 break;
             case 12: // 商户优惠券
                 // 如果商户ID为空，抛出异常
-                if (empty($ids)) throw new ValidateException('商户信息不存在');
+                if (empty($ids)) throw new ValidateException('品牌信息不存在');
                 // 实例化商户仓库，用于查询商户信息
                 $make = app()->make(MerchantRepository::class);
                 // 定义查询字段

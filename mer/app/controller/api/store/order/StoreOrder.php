@@ -147,7 +147,7 @@ class StoreOrder extends BaseController
                 return app('json')->fail('请先加入该店铺会员');
             }
             if ((int)($member['financial_status'] ?? 0) !== 1) {
-                return app('json')->fail('购物金已冻结，请联系商家');
+                return app('json')->fail('购物金已冻结，请联系品牌');
             }
         }
 
@@ -575,7 +575,7 @@ class StoreOrder extends BaseController
         // 同口径；orderViewFields() 的 can_pay 同步置 0，旧客户端也隐藏「去支付」。
         // 目的：避免「钱付了、单子商户接不了」形成退款纠纷。
         if ($this->groupOrderMerchantClosed($groupOrder)) {
-            return app('json')->fail('商户已停业，暂不可支付，请联系客服');
+            return app('json')->fail('品牌已停业，暂不可支付，请联系客服');
         }
 
 
@@ -786,7 +786,7 @@ class StoreOrder extends BaseController
     {
         $merId = $this->request->param('mer_id');
         if(!$merId) {
-            return app('json')->fail('缺少商户id');
+            return app('json')->fail('缺少品牌id');
         }
 
         $repository = app()->make(DeliveryConfigRepository::class);
@@ -803,7 +803,7 @@ class StoreOrder extends BaseController
     {
         $params = $this->request->params([['switch_city', 0], ['switch_take', 0], ['status', 1], 'mer_id', 'address_id', 'name_and_address_search', ['longitude',108.78], ['latitude',34.31]]);
         if(!$params['mer_id']) {
-            return app('json')->fail('缺少商户id');
+            return app('json')->fail('缺少品牌id');
         }
         // 同城配送需要收货地址id
         if($params['switch_city'] && !$params['address_id']) {
@@ -818,7 +818,7 @@ class StoreOrder extends BaseController
         $data = app()->make(DeliveryStationRepository::class)->getListSortByDistance($params);
 
         if(empty($data)) {
-            return app('json')->fail('该商家暂未设置提货点，请切换其他配送方式');
+            return app('json')->fail('该供货方暂未设置提货点，请切换其他配送方式');
         }
 
         return app('json')->success($data);

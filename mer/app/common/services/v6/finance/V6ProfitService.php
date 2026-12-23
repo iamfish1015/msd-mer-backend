@@ -44,10 +44,10 @@ class V6ProfitService
     /** 后台待办桶（顺序 = 展示顺序；severity 供前端排序） */
     public const TODO_BUCKETS = [
         'rule_change.pending_audit' => ['title' => '规则变更待平台审核', 'severity' => 'high', 'action' => '去审核合作线变更单'],
-        'rule_change.pending_confirm' => ['title' => '规则变更待商户确认', 'severity' => 'medium', 'action' => '催办/等待商户确认'],
+        'rule_change.pending_confirm' => ['title' => '规则变更待品牌确认', 'severity' => 'medium', 'action' => '催办/等待商户确认'],
         'rule_set.pending_audit' => ['title' => '分润规则集待审核', 'severity' => 'medium', 'action' => '去审核规则集'],
         'snapshot.pending_verify' => ['title' => '分润快照待核对', 'severity' => 'high', 'action' => '核对合作线未设/非本店职人'],
-        'withdraw.pending_audit' => ['title' => '商户提现待审核', 'severity' => 'high', 'action' => '去财务审核提现'],
+        'withdraw.pending_audit' => ['title' => '品牌提现待审核', 'severity' => 'high', 'action' => '去财务审核提现'],
         'withdraw.pending_pay' => ['title' => '分润提现待打款', 'severity' => 'medium', 'action' => '去登记打款'],
     ];
 
@@ -507,7 +507,7 @@ class V6ProfitService
                 'platform_rate_max' => $this->configNumber('profit.segment_platform_max'),
                 'merchant_floor' => $this->configNumber('profit.segment_merchant_floor'),
                 'channel_default' => $this->configNumber('profit.segment_channel_default'),
-                'note' => '自然单=平台 base_platform_rate%，分销职人 0%，其余归商户毛利；合作线逐职人单独设定',
+                'note' => '自然单=平台 base_platform_rate%，分销职人 0%，其余归品牌毛利；合作线逐职人单独设定',
             ],
             'active_rule_set' => $activeRuleSet,
             'rule_sets' => $ruleSets,
@@ -686,7 +686,7 @@ class V6ProfitService
         $data = V6FinanceSupport::pageEnvelope($list, $total, $page, $pageSize, [
             'period' => ['code' => $period['code_period'], 'label' => $period['label'], 'from' => $period['from'], 'to' => $period['to']],
             'pending' => $pending,
-            'note' => '商户打款结算单没有独立表：本列表为周结批次（eb_meishida_settle_batch）。空表 = 尚未执行周结，属真实空态；待结算金额看 pending（分润快照 status=1）。',
+            'note' => '品牌打款结算单没有独立表：本列表为周结批次（eb_meishida_settle_batch）。空表 = 尚未执行周结，属真实空态；待结算金额看 pending（分润快照 status=1）。',
             'caliber' => V6FinanceSupport::profitCaliber(['settle_source' => 'eb_meishida_settle_batch（周结批次）']),
         ]);
         return $this->ok($data, $degraded, $detail);
@@ -753,6 +753,44 @@ class V6ProfitService
                 $where .= ' AND o.order_sn LIKE :kw';
                 $bind['kw'] = '%' . $keyword . '%';
             }
+        }
+
+        // ===== 2026-12-23 B1 新增筛选（全部走命名绑定，SQL 片段里只有常量列名）=====
+        //   状态多选 status[]：与单值 status 互斥（控制器在多选时把 status 置 all）。本表 status 是 1/2/3 扁平枚举。
+        $statusList = array_values(array_unique(array_filter(array_map('intval', (array)($params['status_list'] ?? [])), static function ($v) {
+            return $v >= 1 && $v <= 3;
+        })));
+        if ($statusList) {
+            $where .= ' AND p.status IN (' . implode(',', $statusList) . ')';
+        }
+        //   订单号精确/模糊（order_sn_like 由控制器并入 keyword；这里另给"只按订单号"的窄口径）
+        $snLike = trim((string)($params['order_sn_like'] ?? ''));
+        if ($snLike !== '') {
+            $bind['osn'] = '%' . str_replace(['%', '_'], ['\%', '\_'], $snLike) . '%';
+            $where .= ' AND o.order_sn LIKE :osn';
+        }
+        //   结算金额 / 平台佣金 区间（列是 decimal 元，与列表展示同口径）
+        foreach ([['settle_amount', 'p.settle_amount'], ['platform_fee', 'p.platform_fee'],
+                     ['merchant_gross', 'p.merchant_gross']] as [$key, $col]) {
+            if (isset($params[$key . '_min']) && $params[$key . '_min'] !== null) {
+                $bind[$key . 'min'] = (float)$params[$key . '_min'];
+                $where .= ' AND ' . $col . ' >= :' . $key . 'min';
+            }
+            if (isset($params[$key . '_max']) && $params[$key . '_max'] !== null) {
+                $bind[$key . 'max'] = (float)$params[$key . '_max'];
+                $where .= ' AND ' . $col . ' <= :' . $key . 'max';
+            }
+        }
+        //   生成时间区间（比 period 更窄的边界；两者是相与关系，语义见 caliber）
+        $createdFrom = trim((string)($params['created_from'] ?? ''));
+        if ($createdFrom !== '') {
+            $bind['cfrom'] = $createdFrom;
+            $where .= ' AND p.create_time >= :cfrom';
+        }
+        $createdTo = trim((string)($params['created_to'] ?? ''));
+        if ($createdTo !== '') {
+            $bind['cto'] = $createdTo;
+            $where .= ' AND p.create_time <= :cto';
         }
 
         $total = 0;
@@ -867,6 +905,17 @@ class V6ProfitService
                 'status' => $statusRaw,
                 'rule_mode' => $ruleMode === '' ? null : $ruleMode,
                 'keyword' => $keyword === '' ? null : $keyword,
+                // 2026-12-23 B1：新增筛选的生效回显（供前端 chip 与排障）
+                'status_list' => $statusList ?: null,
+                'order_sn_like' => $snLike === '' ? null : $snLike,
+                'settle_amount_min' => $params['settle_amount_min'] ?? null,
+                'settle_amount_max' => $params['settle_amount_max'] ?? null,
+                'platform_fee_min' => $params['platform_fee_min'] ?? null,
+                'platform_fee_max' => $params['platform_fee_max'] ?? null,
+                'merchant_gross_min' => $params['merchant_gross_min'] ?? null,
+                'merchant_gross_max' => $params['merchant_gross_max'] ?? null,
+                'created_from' => $createdFrom === '' ? null : $createdFrom,
+                'created_to' => $createdTo === '' ? null : $createdTo,
             ],
             'totals' => $totals,
             'caliber' => V6FinanceSupport::profitCaliber([
@@ -1323,7 +1372,7 @@ class V6ProfitService
             'page_legacy_count' => $legacyCount,
             'page_line_total' => $lineTotal,
             'page_pending_change_count' => $pending,
-            'note' => '计数为本页统计；merchant_total 为过滤后总商户数',
+            'note' => '计数为本页统计；merchant_total 为过滤后总品牌数',
         ];
     }
 

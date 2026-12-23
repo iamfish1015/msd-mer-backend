@@ -48,11 +48,11 @@ class MeishidaMemberRepository
             'value' => 1, 'icon' => '服', 'group' => 'buyer', 'implemented' => 0,
         ],
         'sort_boost' => [
-            'name' => 'C 端排序加权', 'desc' => '商户街与商品列表优先展示，不改价格与销量', 'unit' => '',
+            'name' => 'C 端排序加权', 'desc' => '品牌街与商品列表优先展示，不改价格与销量', 'unit' => '',
             'value' => 1, 'icon' => '加', 'group' => 'merchant', 'implemented' => 1,
         ],
         'list_badge' => [
-            'name' => '商户会员标识', 'desc' => '商户街商户卡展示「会员」标识（暂未实现）', 'unit' => '',
+            'name' => '商户会员标识', 'desc' => '品牌街品牌卡展示「会员」标识（暂未实现）', 'unit' => '',
             'value' => 1, 'icon' => '标', 'group' => 'merchant', 'implemented' => 0,
         ],
         'dashboard' => [
@@ -90,9 +90,9 @@ class MeishidaMemberRepository
                 'type' => self::MERCHANT, 'plan_code' => 'merchant_free', 'name' => '商家会员（0 元体验）',
                 'price' => '0.00', 'duration_days' => self::DAYS,
                 'benefits' => [
-                    ['code' => 'sort_boost', 'name' => 'C 端排序加权', 'desc' => '商户街与商品列表优先展示，不改价格与销量', 'value' => 1, 'status' => 1],
+                    ['code' => 'sort_boost', 'name' => 'C 端排序加权', 'desc' => '品牌街与商品列表优先展示，不改价格与销量', 'value' => 1, 'status' => 1],
                     ['code' => 'dashboard', 'name' => '经营看板入口', 'desc' => '会员中心直达经营概览', 'value' => 1, 'status' => 1],
-                    ['code' => 'list_badge', 'name' => '商户会员标识', 'desc' => '商户街商户卡展示「会员」标识（暂未实现，不展示）', 'value' => 1, 'status' => 0],
+                    ['code' => 'list_badge', 'name' => '商户会员标识', 'desc' => '品牌街品牌卡展示「会员」标识（暂未实现，不展示）', 'value' => 1, 'status' => 0],
                 ],
                 'status' => 1, 'sort' => 5, 'remark' => '0 元体验方案，开通即生效',
             ],
@@ -296,7 +296,7 @@ class MeishidaMemberRepository
         $staff = app()->make(MerchantProductRepository::class)->scopedStaffRow($uid, $merIdHint, true);
         $merId = (int)$staff['mer_id'];
         $certLevel = (int)Db::name('meishida_merchant_ext')->where('mer_id', $merId)->value('cert_level');
-        if ($certLevel < 1) throw new ValidateException('请先完成商家主体认证');
+        if ($certLevel < 1) throw new ValidateException('请先完成品牌主体认证');
 
         $planRepo = app()->make(MemberPlanRepository::class);
         $plan = $this->resolveJoinPlan($planRepo, self::MERCHANT, (int)($opt['plan_id'] ?? 0));

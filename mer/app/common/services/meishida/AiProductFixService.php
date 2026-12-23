@@ -466,10 +466,9 @@ class AiProductFixService
             $skuCount = (int)Db::name('store_product_attr_value')->where('product_id', $pid)->where('is_show', 1)->count();
         } catch (\Throwable $e) {
         }
-        try {
-            $tierCount = (int)Db::name('product_tier_price')->where('product_id', $pid)->where('status', 1)->count();
-        } catch (\Throwable $e) {
-        }
+        // 2026-12-23 取消多档位价：档位数恒为 0（历史数据保留归档）
+        $tierCount = 0;
+
         return AiProductFixFactsBuilder::buildFacts($product, $ext, [
             'cate_name' => $cateName,
             'cate_l1_name' => $cateL1,

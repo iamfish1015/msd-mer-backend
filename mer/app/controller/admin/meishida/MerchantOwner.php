@@ -107,6 +107,6 @@ class MerchantOwner extends BaseController
             ($status === 2 ? '通过' : '驳回') . '服务商拓展申请 ' . $remark,
             $result
         );
-        return app('json')->success($result, $status === 2 ? '已通过并写入商户归属' : '已驳回');
+        return app('json')->success($result, $status === 2 ? '已通过并写入品牌归属' : '已驳回');
     }
 }

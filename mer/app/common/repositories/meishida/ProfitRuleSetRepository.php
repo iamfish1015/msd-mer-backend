@@ -386,9 +386,9 @@ class ProfitRuleSetRepository
             throw new ValidateException('生效结束时间必须晚于生效开始时间');
         }
         if ($scopeType === 'merchant') {
-            if ($scopeId <= 0) throw new ValidateException('商户套用版必须选择商户');
+            if ($scopeId <= 0) throw new ValidateException('品牌套用版必须选择品牌');
             if (!Db::name('merchant')->where('mer_id', $scopeId)->where('is_del', 0)->count()) {
-                throw new ValidateException('商户不存在：' . $scopeId);
+                throw new ValidateException('品牌不存在：' . $scopeId);
             }
             if ($scopeId > 0 && (int)($identity['level'] ?? 0) === 0) {
                 // L0 不限制
@@ -396,7 +396,7 @@ class ProfitRuleSetRepository
                 $regionIds = array_map('intval', (array)($identity['region_ids'] ?? []));
                 $regionId = (int)Db::name('merchant')->where('mer_id', $scopeId)->value('region_id');
                 if (!$regionIds || !in_array($regionId, $regionIds, true)) {
-                    throw new ValidateException('商户（ID:' . $scopeId . '）不在您的区域范围内，无权调整');
+                    throw new ValidateException('品牌（ID:' . $scopeId . '）不在您的区域范围内，无权调整');
                 }
             }
         }
@@ -877,7 +877,7 @@ class ProfitRuleSetRepository
         if ($calcType === '') $calcType = 'fixed_ratio';
         if (!isset(self::CALC_TYPES[$calcType])) throw new ValidateException('第 ' . $index . ' 条规则 calc_type 无效（fixed_ratio/tiered/fixed_amount/tiered_amount）');
         if ($segment === 'merchant' && $subjectType === 'role_type') {
-            throw new ValidateException('第 ' . $index . ' 条规则：渠道角色不能挂在商户段（商户段=100−平台段−渠道段）');
+            throw new ValidateException('第 ' . $index . ' 条规则：渠道角色不能挂在品牌段（品牌段=100−平台段−渠道段）');
         }
         if ($subjectType === 'segment' && $valueBase !== 'pool') {
             throw new ValidateException('第 ' . $index . ' 条规则：段比例规则基数必须是毛利池（value_base=pool）');
@@ -886,7 +886,7 @@ class ProfitRuleSetRepository
         $subjectId = trim((string)($item['subject_id'] ?? ''));
         if ($subjectType === 'segment') {
             if (!in_array($segment, ['platform', 'channel'], true)) {
-                throw new ValidateException('第 ' . $index . ' 条规则：商户段不支持段比例规则（商户段=剩余）');
+                throw new ValidateException('第 ' . $index . ' 条规则：品牌段不支持段比例规则（品牌段=剩余）');
             }
             $subjectId = $segment;
         } elseif ($subjectType === 'role_type') {
@@ -941,7 +941,7 @@ class ProfitRuleSetRepository
         $categoryId = max(0, (int)($item['category_id'] ?? 0));
         $productId = max(0, (int)($item['product_id'] ?? 0));
         $skuUnique = trim((string)($item['sku_unique'] ?? ''));
-        if ($scopeType === 'merchant' && $merId <= 0) throw new ValidateException('第 ' . $index . ' 条规则：商户级范围必须指定商户');
+        if ($scopeType === 'merchant' && $merId <= 0) throw new ValidateException('第 ' . $index . ' 条规则：品牌级范围必须指定品牌');
         if ($scopeType === 'category' && $categoryId <= 0) throw new ValidateException('第 ' . $index . ' 条规则：品类级范围必须指定品类');
         if ($scopeType === 'sku' && ($productId <= 0 || $skuUnique === '')) {
             throw new ValidateException('第 ' . $index . ' 条规则：SKU 级范围必须指定商品和 SKU');
@@ -1096,8 +1096,8 @@ class ProfitRuleSetRepository
         $merchantRemain = 100 - $platformSum - $channelSum;
         if ($merchantRemain < $cfg['merchant_floor'] - 0.000001) {
             throw new ValidateException('平台段 ' . $this->fmt($platformSum) . '% + 渠道段 ' . $this->fmt($channelSum)
-                . '% 合计 ' . $this->fmt($platformSum + $channelSum) . '%，商户段仅 ' . $this->fmt($merchantRemain)
-                . '%，低于商户段保底 ' . $this->fmt($cfg['merchant_floor']) . '%（V1）');
+                . '% 合计 ' . $this->fmt($platformSum + $channelSum) . '%，品牌段仅 ' . $this->fmt($merchantRemain)
+                . '%，低于品牌段保底 ' . $this->fmt($cfg['merchant_floor']) . '%（V1）');
         }
         return [round($platformSum, 4), round($channelSum, 4), $warnings];
     }
@@ -1153,13 +1153,13 @@ class ProfitRuleSetRepository
         if ($level === 'L0') return;
         if ($level === 'L1') {
             if ($scopeType !== 'merchant') {
-                throw new ValidateException('平台运营（L1）仅可维护商户套用版规则集，平台默认版仅平台超管可设');
+                throw new ValidateException('平台运营（L1）仅可维护品牌套用版规则集，平台默认版仅平台超管可设');
             }
             return;
         }
         if ($level === 'L2') {
             if ($scopeType !== 'merchant' || $scopeId <= 0) {
-                throw new ValidateException('区域合伙人（L2）仅可维护本区域商户套用版规则集');
+                throw new ValidateException('区域合伙人（L2）仅可维护本区域品牌套用版规则集');
             }
             return;
         }

@@ -2,15 +2,15 @@
 // +----------------------------------------------------------------------
 // | 每食达：商品可售 / 提交审核 闸门（P1a，2026-12-15）
 // | 说明：
-// |  - assertSaleable：可售条件（售价>0 + 主图 + ≥1 可见 SKU + 非议价每 SKU 档位价覆盖）
+// |  - assertSaleable：可售条件（售价>0 + 主图 + ≥1 可见 SKU；2026-12-23 取消多档位价，档位覆盖校验已移除）
 // |    供 P0 审核通过（scene=approve，文案与既有 P0 逐字一致）与 P1a 上架（scene=shelf）共用；
-// |  - assertSubmittable：草稿提交审核的发布校验（名称/类目/售价/主图/SKU/档位价/
-// |    预包装合规必填 3 项+进口单证/成本价）；平台侧提交不启用存量合规白名单；
+// |  - assertSubmittable：草稿提交审核的发布校验（名称/类目/售价/主图/SKU/
+// |    预包装合规必填 2 项（保质期/储存温度）+进口单证/成本价）；平台侧提交不启用存量合规白名单；
 // |    2026-12-20 老板拍板：产地/生产商改选填，合规必填=净含量/保质期/贮存条件（判据仍单点取 ProductSchemaService）；
 // |    1.0.273：旧「最低批发价 min_price」不再作为提交拦截条件（UI 已删、按件数档位价为新口径；
 // |    售价/档位价低于成本按负毛利转审核端红标 + 平台人工确认，不再在提交闸门直接拦）；
 // |  - 只读校验，不写库；失败抛 ValidateException（业务 400）；
-// |  - 质量缺项分组（core/compliance/conditional/sku/tier/image）也在此统一，列表/详情/导出共用。
+// |  - 质量缺项分组（core/compliance/conditional/sku/image）也在此统一，列表/详情/导出共用。
 // +----------------------------------------------------------------------
 
 namespace app\common\services\meishida;
@@ -33,14 +33,12 @@ class ProductPublishGuardService
             'image' => '缺少主图，不能通过审核；请驳回并让商户补全后重新提交',
             'image_invalid' => '主图格式异常（当前不是有效的单张图片地址），不能通过审核；请驳回或修正后重新提交',
             'sku' => '商品未配置可售规格（SKU），不能通过审核；请驳回并让商户在小程序补全后重新提交',
-            'tier' => '商品未配置完整档位价，不能通过审核；请驳回并让商户在小程序补全后重新提交',
         ],
         self::SCENE_SHELF => [
             'price' => '售价必须大于 0，不能上架',
             'image' => '缺少主图，不能上架',
             'image_invalid' => '主图格式异常（当前不是有效的单张图片地址），不能上架；请修正后重试',
             'sku' => '商品未配置可售规格（SKU），不能上架；请让商户在小程序补全后再提交审核',
-            'tier' => '商品未配置完整档位价，不能上架；请补全档位价后再试',
         ],
     ];
 
@@ -148,7 +146,7 @@ class ProductPublishGuardService
     // ==================================================================
 
     /**
-     * 可售条件校验（售价>0 + 主图 + ≥1 可见 SKU + 非议价每可见 SKU 档位价覆盖）。
+     * 可售条件校验（售价>0 + 主图 + ≥1 可见 SKU + 成本价>0；2026-12-23 取消多档位价后不再校验档位覆盖）。
      * @param int    $productId
      * @param array  $product eb_store_product 行
      * @param string $scene   approve=审核通过（P0/SP）；shelf=平台上架（P1a）
@@ -175,15 +173,8 @@ class ProductPublishGuardService
         if (!$uniques) {
             throw new ValidateException($msg['sku']);
         }
-        // 议价商品不强制档位价；其余每个可见 SKU 需至少一条启用「起订 1 件」通用档位价
-        if (self::isTierRequired($product)) {
-            $tierSet = self::tierUniqueSet($productId);
-            foreach ($uniques as $u) {
-                if (!isset($tierSet[$u])) {
-                    throw new ValidateException($msg['tier']);
-                }
-            }
-        }
+        // 2026-12-23 取消多档位价：不再校验「每可见 SKU 档位价覆盖」（一个规格一个价）
+
         // 成本价（供货价/最低成本价）必填：每 SKU >0；否则分润毛利基数失真
         // 2026-12-20 P0：审核通过时若存在「待审的新供货价」，按新值判断（$costOverride），否则
         //   ①历史缺供货价的在售商品补录会被旧值 0 拦死；②把供货价改高到售价之上（负毛利）会被漏放行。
@@ -193,7 +184,7 @@ class ProductPublishGuardService
         if ($scene === self::SCENE_SHELF) {
             $neg = self::negativeProfitIssues($productId, $product, $costOverride);
             if ($neg['negative'] && !self::hasBelowCostApproval($productId, $neg)) {
-                throw new ValidateException('商品存在负毛利（售价或档位价低于成本价），需平台审核通过后才能上架');
+                throw new ValidateException('商品存在负毛利（售价低于成本价），需平台审核通过后才能上架');
             }
         }
     }
@@ -238,7 +229,7 @@ class ProductPublishGuardService
 
     /**
      * 负毛利识别（2026-12-16 老板口径：低于 0 利润 → 报警 + 平台人工审核，而不是直接拒绝保存/提交）。
-     * 口径：可见 SKU 成本>0 且（对外批发价 < 成本 或 任一启用的更多件数档价 < 成本）；商品级兜底。
+     * 口径（2026-12-23 取消多档位价后）：可见 SKU 成本>0 且 对外批发价 < 成本；商品级兜底。
      * @return array{negative: bool, items: array<int, array<string, mixed>>, missing_cost: array}
      */
     public static function negativeProfitIssues(int $productId, array $product = [], ?array $costOverride = null): array
@@ -248,12 +239,6 @@ class ProductPublishGuardService
         $ovSku = is_array($costOverride['sku'] ?? null) ? $costOverride['sku'] : [];
         $ovProduct = isset($costOverride['product']) && is_numeric($costOverride['product'])
             ? (float)$costOverride['product'] : null;
-        $tierRows = Db::name('product_tier_price')->where('product_id', $productId)->where('status', 1)
-            ->where('customer_type', 'restaurant')->field('attr_unique,min_qty,price')->select()->toArray();
-        $tiersByUnique = [];
-        foreach ($tierRows as $tr) {
-            $tiersByUnique[(string)$tr['attr_unique']][] = ['min_qty' => (int)$tr['min_qty'], 'price' => (float)$tr['price']];
-        }
         $items = [];
         $missingCost = [];
         $productCost = $ovProduct !== null ? $ovProduct : (float)($product['cost'] ?? 0);
@@ -276,27 +261,16 @@ class ProductPublishGuardService
                     continue;
                 }
                 $skuPrice = (float)($row['price'] ?? 0);
-                $tiers = $tiersByUnique[$unique] ?? ($tiersByUnique[''] ?? []);
-                $tierBelow = [];
-                $maxPrice = $skuPrice;
-                foreach ($tiers as $t) {
-                    if ($t['price'] > $maxPrice) {
-                        $maxPrice = $t['price'];
-                    }
-                    if ($t['price'] > 0 && $t['price'] < $cost - 0.0001) {
-                        $tierBelow[] = $t;
-                    }
-                }
                 $priceBelow = $skuPrice > 0 && $skuPrice < $cost - 0.0001;
-                if ($priceBelow || $tierBelow) {
+                if ($priceBelow) {
                     $items[] = [
                         'sku_unique' => $unique,
                         'sku' => $label,
                         'price' => $skuPrice,
-                        'sale_price' => $maxPrice,
+                        'sale_price' => $skuPrice,
                         'cost' => $cost,
-                        'price_below_cost' => $priceBelow,
-                        'tier_below_cost' => $tierBelow,
+                        'price_below_cost' => true,
+                        'tier_below_cost' => [],
                     ];
                 }
             }
@@ -376,7 +350,7 @@ class ProductPublishGuardService
         if (!$issues['missing']) return;
         $suffix = '未填成本价：' . implode('、', $issues['missing']);
         if ($scene === self::SCENE_APPROVE) {
-            throw new ValidateException('商品成本价（供货价）不通过：' . $suffix . '；不能通过审核，请让商户补全/核对后再提交');
+            throw new ValidateException('商品成本价（供货价）不通过：' . $suffix . '；不能通过审核，请让品牌补全/核对后再提交');
         }
         if ($scene === self::SCENE_SHELF) {
             throw new ValidateException('商品成本价（供货价）不通过：' . $suffix . '；不能上架，请补全/核对后再试');
@@ -419,19 +393,12 @@ class ProductPublishGuardService
         // 2) 可售规格（可见 SKU ≥ 1）
         $uniques = self::visibleSkuUniques($productId);
         if (!$uniques) {
-            throw new ValidateException('商品未配置可售规格（SKU），不能提交审核；请让商户在小程序补全规格后再提交');
+            throw new ValidateException('商品未配置可售规格（SKU），不能提交审核；请让品牌方在小程序补全规格后再提交');
         }
 
-        // 3) 档位价覆盖（非议价商品每个可见 SKU 至少一条启用档位价）
-        if (self::isTierRequired($product)) {
-            $tierSet = self::tierUniqueSet($productId);
-            foreach ($uniques as $u) {
-                if (!isset($tierSet[$u])) {
-                    throw new ValidateException('商品未配置完整档位价，不能提交审核；请补全档位价后再试');
-                }
-            }
-        }
-        // 4) 预包装合规必填 3 项（净含量/保质期/贮存条件）+ 条件项（进口单证）；平台提交不启用存量白名单
+        // 3) 2026-12-23 取消多档位价：不再校验档位价覆盖
+
+        // 4) 预包装合规必填 2 项（保质期/储存温度）+ 条件项（进口单证）；平台提交不启用存量白名单
         //    2026-12-20 老板拍板：产地/生产商/SC/执行标准/包装图选填（包装图建议上传），不参与提交拦截
         $missingCompliance = self::missingComplianceNames($ext);
         if ($missingCompliance) {
@@ -450,7 +417,7 @@ class ProductPublishGuardService
     }
 
     // ==================================================================
-    // 可售/档位价 基础查询
+    // 可售基础查询
     // ==================================================================
 
     /** 可见 SKU（is_show=1）的 unique 列表（去重，保序） */
@@ -471,73 +438,12 @@ class ProductPublishGuardService
     }
 
     /**
-     * 启用通用档位价（status=1、customer_type=restaurant 内部通用键）且起订量=1 的 attr_unique 集合。
-     * 2026-12-16 起「1 件档」是必填档（对外批发价），用于提交/审核通过/上架覆盖校验。
-     */
-    public static function tierUniqueSet(int $productId): array
-    {
-        $rows = Db::name('product_tier_price')
-            ->where('product_id', $productId)
-            ->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->where('min_qty', 1)
-            ->column('attr_unique');
-        $set = [];
-        foreach ($rows as $u) {
-            $set[(string)$u] = true; // 单规格默认 SKU 的 unique 可能为空串，必须保留
-        }
-        return $set;
-    }
-
-    /**
-     * 2026-12-16 按件数档位价：所有启用通用档位价均不得低于对应 SKU 成本价（供货价）。
-     * @throws ValidateException
-     */
-    public static function assertTiersCost(int $productId, array $product = []): void
-    {
-        $rows = Db::name('product_tier_price')
-            ->where('product_id', $productId)
-            ->where('status', 1)
-            ->where('customer_type', 'restaurant')
-            ->field('attr_unique,min_qty,price')
-            ->select()->toArray();
-        if (!$rows) return;
-        $skuCost = [];
-        foreach (Db::name('store_product_attr_value')->where('product_id', $productId)
-                     ->field('unique,cost,sku')->select()->toArray() as $s) {
-            $skuCost[(string)$s['unique']] = ['cost' => (float)$s['cost'], 'sku' => (string)($s['sku'] ?? '')];
-        }
-        $productCost = (float)($product['cost'] ?? 0);
-        $bad = [];
-        foreach ($rows as $r) {
-            $u = (string)($r['attr_unique'] ?? '');
-            $cost = (float)($skuCost[$u]['cost'] ?? $productCost);
-            $price = (float)($r['price'] ?? 0);
-            if ($cost > 0 && $price > 0 && $price < $cost - 0.0001) {
-                $name = $skuCost[$u]['sku'] ?? '';
-                if ($name === '') $name = $u !== '' ? mb_substr($u, 0, 8) : '默认规格';
-                $bad[] = $name . ' ' . (int)$r['min_qty'] . ' 件档 ¥' . number_format($price, 2, '.', '')
-                    . ' 低于成本 ¥' . number_format($cost, 2, '.', '');
-            }
-        }
-        if ($bad) {
-            throw new ValidateException('档位价低于成本价（供货价）：' . implode('；', array_slice($bad, 0, 5))
-                . '；请调整档位价后再试');
-        }
-    }
-
-    /** 是否强制档位价（非议价商品需要） */
-    public static function isTierRequired(array $product): bool
-    {
-        return (int)($product['is_price_negotiable'] ?? 0) !== 1;
-    }
-
-    /**
-     * SKU 与档位价覆盖统计（列表/详情/导出共用）。
-     * sku_count = 可见 SKU 行数（store_product_attr_value.is_show=1，与发布/闸门口径一致）；
-     * 档位价覆盖按可见 SKU 的 unique 去重后比对。
+     * SKU 覆盖统计（列表/详情/导出共用）。
+     * sku_count = 可见 SKU 行数（store_product_attr_value.is_show=1，与发布/闸门口径一致）。
+     * 2026-12-23 取消多档位价：不再统计档位覆盖，missing_tier 恒为 false（保留字段以兼容列表筛选契约）。
      * @return array{sku_count:int,tier_covered:int,missing_tier:bool}
      */
+
     public static function skuStats(int $productId, array $product): array
     {
         $rows = Db::name('store_product_attr_value')
@@ -545,22 +451,8 @@ class ProductPublishGuardService
             ->where('is_show', 1)
             ->column('unique');
         $skuCount = count($rows);
-        $uniques = [];
-        foreach ($rows as $u) {
-            $uniques[(string)$u] = true;
-        }
-        $covered = 0;
-        $missingTier = false;
-        if ($skuCount > 0 && self::isTierRequired($product)) {
-            $tierSet = self::tierUniqueSet($productId);
-            foreach ($uniques as $u => $_v) {
-                if (isset($tierSet[$u])) {
-                    $covered++;
-                }
-            }
-            $missingTier = $covered < count($uniques);
-        }
-        return ['sku_count' => $skuCount, 'tier_covered' => $covered, 'missing_tier' => $missingTier];
+        // 2026-12-23 取消多档位价：不再统计档位覆盖（missing_tier 恒 false）
+        return ['sku_count' => $skuCount, 'tier_covered' => $skuCount, 'missing_tier' => false];
     }
 
     // ==================================================================
@@ -582,7 +474,8 @@ class ProductPublishGuardService
             'origin' => $ext['origin'] ?? '',
             'producer' => $ext['producer'] ?? '',
             'license_no' => $ext['license_no'] ?? '',
-            'exec_standard' => $ext['exec_standard'] ?? '',
+            'exec_standard' => trim((string)($ext['exec_standard'] ?? '')) !== '' ? $ext['exec_standard'] : ($ext['standard_no'] ?? ''),
+            'standard_no' => $ext['standard_no'] ?? '',
             'packaging_image' => $ext['packaging_image'] ?? '',
             'box_spec' => $ext['box_spec'] ?? '',
             'is_import' => $isImport,
@@ -591,9 +484,9 @@ class ProductPublishGuardService
     }
 
     /**
-     * 合规缺项分组：compliance=合规必填 3 项（净含量/保质期/贮存条件）；legacyFour=true 时净含量/保质期（1.0.272 兼容）；
+     * 合规缺项分组：compliance=合规必填 2 项（保质期/储存温度）；legacyFour=true 时只留保质期（旧 1.0.272 兼容）；
      * conditional=条件必填（如进口单证）。
-     * 2026-12-20：产地/生产商/SC（license_no）/执行标准（exec_standard）/包装图（packaging_image）为选填，不进入本分组。
+     * 2026-12-23：包装图/净含量/产地/生产商/SC（license_no）/执行标准（exec_standard，含产品标准证号 standard_no）/品种/品牌/箱规为选填，不进入本分组。
      * @return array{compliance:string[],conditional:string[]}
      */
     public static function missingComplianceGroups(array $ext, bool $legacyFour = false): array
@@ -616,7 +509,7 @@ class ProductPublishGuardService
         return $out;
     }
 
-    /** 合规缺项 key（合规必填 3 项/兼容旧端净含量+保质期 + 条件项并集） */
+    /** 合规缺项 key（合规必填 2 项/兼容旧端仅保质期 + 条件项并集） */
     public static function missingComplianceKeys(array $ext, bool $legacyFour = false): array
     {
         $groups = self::missingComplianceGroups($ext, $legacyFour);

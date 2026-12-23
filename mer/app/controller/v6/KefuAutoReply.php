@@ -109,7 +109,7 @@ class KefuAutoReply extends BaseController
         $merId = (int)$this->request->param('mer_id', 0);
         $uid = $this->uidFromSession();
         if ($uid <= 0) {
-            return V6Support::err(400, 'PARAM_INVALID', '请传 session_id（商户编号:买家用户号）');
+            return V6Support::err(400, 'PARAM_INVALID', '请传 session_id（品牌编号:买家用户号）');
         }
         $aiReplyId = (int)$this->request->param('ai_reply_id', 0);
         $aiLogId = (int)$this->request->param('ai_log_id', 0);

@@ -89,7 +89,7 @@ class MerchantOrderCreateRepository extends StoreOrderRepository
     {
         $merchant = $this->getMerchantRepository()->get($merId);
         if (!$merchant) {
-            throw new ValidateException('商家不存在');
+            throw new ValidateException('品牌不存在');
         }
         return $merchant;
     }

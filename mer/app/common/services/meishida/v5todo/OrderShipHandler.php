@@ -56,7 +56,7 @@ class OrderShipHandler implements BatchHandlerInterface
         }
         $scope = (string)($ctx['scope'] ?? 'merchant');
         if ($scope === 'merchant' && (int)$row['mer_id'] !== (int)($ctx['mer_id'] ?? 0)) {
-            return ['ok' => false, 'reason' => '无权操作该订单（不属于当前商户）', 'old_value' => ''];
+            return ['ok' => false, 'reason' => '无权操作该订单（不属于当前品牌）', 'old_value' => ''];
         }
         $old = json_encode([
             'status' => (int)$row['status'],

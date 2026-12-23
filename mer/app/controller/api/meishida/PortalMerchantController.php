@@ -31,7 +31,7 @@ class PortalMerchantController extends PortalAccountController
         $ctxSvc = app()->make(PortalContextService::class);
         $ctx = $ctxSvc->context($auth);
         if (!empty($ctx['merchant']['mer_id'])) {
-            throw new ValidateException('当前账号已绑定商户，无需重复认领');
+            throw new ValidateException('当前账号已绑定品牌，无需重复认领');
         }
 
         $merId   = (int)$this->request->param('mer_id', 0);
@@ -47,7 +47,7 @@ class PortalMerchantController extends PortalAccountController
         if ($merId > 0) {
             $mer = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->find();
             if (!$mer) {
-                throw new ValidateException('商户不存在或已停用');
+                throw new ValidateException('品牌不存在或已停用');
             }
             $merName = (string)$mer['mer_name'];
             $claimType = 'bind';
@@ -55,7 +55,7 @@ class PortalMerchantController extends PortalAccountController
             // 中文 2–30 字（与表字段宽度一致，避免写库 500）
             $len = mb_strlen($merName);
             if ($len < 2 || $len > 30) {
-                throw new ValidateException('请填写商户名称（2–30 字）');
+                throw new ValidateException('请填写品牌名称（2–30 字）');
             }
             $claimType = 'new';
         }

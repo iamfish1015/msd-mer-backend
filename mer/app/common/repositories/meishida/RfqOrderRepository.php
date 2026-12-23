@@ -50,7 +50,7 @@ class RfqOrderRepository
         if ((int)$rfq['user_id'] !== $uid) throw new ValidateException('无权操作');
         $exists = Db::name(self::TABLE)->where('rfq_id', $rfqId)->where('is_del', 0)->find();
         if ($exists) return $this->format($exists);
-        if ((int)$rfq['status'] !== 4) throw new ValidateException('请先选定商家报价');
+        if ((int)$rfq['status'] !== 4) throw new ValidateException('请先选定品牌报价');
         $quoteId = (int)$rfq['selected_quote_id'];
         if ($quoteId <= 0) throw new ValidateException('未找到选中报价');
         $quote = Db::name(self::QUOTE)->where('quote_id', $quoteId)->where('rfq_id', $rfqId)->find();
@@ -58,7 +58,7 @@ class RfqOrderRepository
 
         $qty = (float)$rfq['qty'];
         $supply = (float)$quote['supply_qty'];
-        if ($supply > 0 && $supply < $qty) throw new ValidateException('商家可供量不足需求数量，请与商家沟通');
+        if ($supply > 0 && $supply < $qty) throw new ValidateException('品牌可供量不足需求数量，请与品牌沟通');
         $unitPrice = (float)$quote['unit_price'];
         $freight = (float)$quote['freight'];
         if ($unitPrice <= 0) throw new ValidateException('报价单价异常');

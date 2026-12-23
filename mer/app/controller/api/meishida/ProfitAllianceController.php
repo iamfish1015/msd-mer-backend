@@ -31,7 +31,7 @@ class ProfitAllianceController extends BaseController
         }
         $merId = $this->merId();
         if ($merId <= 0) {
-            return app('json')->fail('未绑定商户');
+            return app('json')->fail('未绑定品牌');
         }
         try {
             $res = app()->make(ProfitAllianceService::class)->myAlliance($merId);

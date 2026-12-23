@@ -372,7 +372,7 @@ class Delivery extends BaseController
         $merIdParam = $this->request->param('mer_id', null);
         $date = $this->request->param('date', date('Y-m-d'));
         if ($merIdParam === null || filter_var($merIdParam, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
-            return app('json')->fail('商户参数错误');
+            return app('json')->fail('品牌参数错误');
         }
         $merId = (int)$merIdParam;
         $dateObject = \DateTime::createFromFormat('!Y-m-d', $date);
@@ -381,7 +381,7 @@ class Delivery extends BaseController
         }
         $serviceIds = $this->getBillServiceIds($merId);
         if (!$serviceIds) {
-            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该商户配送员');
+            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该品牌配送员');
         }
         [$page, $limit] = $this->getPage();
         return app('json')->success($repository->getDayList(
@@ -401,7 +401,7 @@ class Delivery extends BaseController
         $merIdParam = $this->request->param('mer_id', null);
         $month = $this->request->param('date', $this->request->param('month', date('Y-m')));
         if ($merIdParam === null || filter_var($merIdParam, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
-            return app('json')->fail('商户参数错误');
+            return app('json')->fail('品牌参数错误');
         }
         $merId = (int)$merIdParam;
         $monthObject = \DateTime::createFromFormat('!Y-m', $month);
@@ -410,7 +410,7 @@ class Delivery extends BaseController
         }
         $serviceIds = $this->getBillServiceIds($merId);
         if (!$serviceIds) {
-            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该商户配送员');
+            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该品牌配送员');
         }
 
         return app('json')->success($repository->getMonthList(
@@ -428,7 +428,7 @@ class Delivery extends BaseController
         $merIdParam = $this->request->param('mer_id', null);
         $date = $this->request->param('date', date('Y-m-d'));
         if ($merIdParam === null || filter_var($merIdParam, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
-            return app('json')->fail('商户参数错误');
+            return app('json')->fail('品牌参数错误');
         }
         $merId = (int)$merIdParam;
         $dateObject = \DateTime::createFromFormat('!Y-m-d', $date);
@@ -437,7 +437,7 @@ class Delivery extends BaseController
         }
         $serviceIds = $this->getBillServiceIds($merId);
         if (!$serviceIds) {
-            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该商户配送员');
+            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该品牌配送员');
         }
 
         return app('json')->success($repository->getDayChart($serviceIds, $merId, $date));
@@ -451,7 +451,7 @@ class Delivery extends BaseController
         $merIdParam = $this->request->param('mer_id', null);
         $month = $this->request->param('month', date('Y-m'));
         if ($merIdParam === null || filter_var($merIdParam, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) === false) {
-            return app('json')->fail('商户参数错误');
+            return app('json')->fail('品牌参数错误');
         }
         $merId = (int)$merIdParam;
         $monthObject = \DateTime::createFromFormat('!Y-m', $month);
@@ -460,7 +460,7 @@ class Delivery extends BaseController
         }
         $serviceIds = $this->getBillServiceIds($merId);
         if (!$serviceIds) {
-            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该商户配送员');
+            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该品牌配送员');
         }
 
         return app('json')->success($repository->getMonthChart($serviceIds, $merId, $month));
@@ -487,7 +487,7 @@ class Delivery extends BaseController
         $merId = (int)$data['mer_id'];
         $serviceIds = $this->getBillServiceIds($merId);
         if (!$serviceIds) {
-            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该商户配送员');
+            return app('json')->fail($merId === 0 ? '您不是平台配送员' : '您不是该品牌配送员');
         }
 
         $withdraw = $repository->create(

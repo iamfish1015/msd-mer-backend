@@ -44,6 +44,24 @@ use think\facade\Log;
 
 class Profit extends BaseController
 {
+    /**
+     * 分润账单排序白名单：请求值 => V6ProfitService::BILL_SORT 里的列名。
+     * 只有右值会进 ORDER BY（服务侧还有一道 safeSortField 兜底）。
+     */
+    private const BILL_SORT_MAP = [
+        'create_time' => 'create_time',
+        'createdAt' => 'create_time',
+        'settleTime' => 'create_time',
+        'platform_fee' => 'platform_fee',
+        'platformFee' => 'platform_fee',
+        'distributor_fee' => 'distributor_fee',
+        'merchant_gross' => 'merchant_gross',
+        'merchantGross' => 'merchant_gross',
+        'settle_amount' => 'settle_amount',
+        'settleAmount' => 'settle_amount',
+        'order_id' => 'order_id',
+    ];
+
     /** @var V6ProfitService */
     private $svc;
 
@@ -94,17 +112,70 @@ class Profit extends BaseController
         ]);
     }
 
-    /** GET /v6/api/profit/bill/list?period=&status=&rule_mode=&mer_id=&keyword=&sort=&order=&page=&pageSize= */
+    /**
+     * GET /v6/api/profit/bill/list?period=&status=&rule_mode=&mer_id=&keyword=&sort=&order=&page=&pageSize=
+     * 2026-12-23 B1：+ order_sn_like / status[] / settle_amount_min|max / platform_fee_min|max /
+     *   merchant_gross_min|max / created_from|to / sort+order（白名单）；响应带 filter_applied / filter_ignored。
+     */
     public function billList()
     {
         [$page, $pageSize] = V6FinanceSupport::pageParams($this->request);
-        $orderBy = V6FinanceSupport::orderBy($this->request, V6ProfitService::BILL_SORT, 'create_time', 'desc');
+
+        $lf = new \app\common\services\meishida\ListFilter((array)$this->request->param());
+        $sort = $lf->sort(self::BILL_SORT_MAP, 'create_time', 'desc');
+        if ($sort['error'] !== null) {
+            $e = $sort['error'];
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
+        $snLike = $lf->text('order_sn_like');
+        $statusList = $lf->ints('status');
+        foreach ($statusList as $s) {
+            if ($s < 1 || $s > 3) {
+                return V6Support::err(400, 'PARAM_INVALID', 'status 仅支持 1（待结算）/ 2（已结算）/ 3（已冲正）', ['field' => 'status']);
+            }
+        }
+        $ranges = [];
+        foreach (['settle_amount', 'platform_fee', 'merchant_gross'] as $k) {
+            $min = $lf->money($k . '_min');
+            $max = $lf->money($k . '_max');
+            $lf->rangeOk($k, $min, $max);
+            $ranges[$k . '_min'] = $min;
+            $ranges[$k . '_max'] = $max;
+        }
+        $from = $lf->dateFrom('created_from');
+        $to = $lf->dateTo('created_to');
+        $lf->dateRangeOk('created', $from, $to);
+        if (($e = $lf->firstError()) !== null) {
+            return V6Support::err((int)$e['http'], (string)$e['code'], (string)$e['message'], $e['data']);
+        }
+
         $params = $this->params(['period', 'date_from', 'date_to', 'status', 'rule_mode', 'mer_id', 'keyword']);
-        $res = $this->svc->billList($params, $page, $pageSize, $orderBy);
+        // 多选优先：老单值 status 置 all，避免两个口径互斥后静默取一个
+        if ($statusList) {
+            $params['status'] = 'all';
+        }
+        $params['status_list'] = $statusList;
+        $params['order_sn_like'] = $snLike;
+        $params['created_from'] = $from;
+        $params['created_to'] = $to;
+        foreach ($ranges as $k => $v) {
+            $params[$k] = $v;
+        }
+
+        // 服务侧 $orderBy 形如「列名 asc|desc」：safeSortField 取第一个 token 并比白名单，
+        // safeSortDir 看是否含 ' asc'——所以这里只需拼「白名单列 + 归一后的方向」。
+        $res = $this->svc->billList($params, $page, $pageSize, $sort['field'] . ' ' . $sort['dir']);
+
+        $meta = $lf->meta();
+        if (!empty($res['ok']) && is_array($res['data'] ?? null)) {
+            $res['data']['filter_applied'] = $meta['filter_applied'];
+            $res['data']['filter_ignored'] = $meta['filter_ignored'];
+        }
         return $this->respond('v6/profit/bill/list', $res, [
             'page' => $page,
             'pageSize' => $pageSize,
-            'sort' => $orderBy,
+            'sort' => $sort,
         ]);
     }
 

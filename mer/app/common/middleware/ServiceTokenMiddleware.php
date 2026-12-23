@@ -63,9 +63,9 @@ class ServiceTokenMiddleware extends BaseMiddleware
                 throw new AuthException('账号未开启');
             if($admin->mer_id){
                 if (!$admin->merchant)
-                    throw new AuthException('商户不存在');
+                    throw new AuthException('品牌不存在');
                 if (!$admin->merchant['status'])
-                    throw new ValidateException('商户已被锁定');
+                    throw new ValidateException('品牌已被锁定');
             }
         } catch (Throwable $e) {
             if ($force)

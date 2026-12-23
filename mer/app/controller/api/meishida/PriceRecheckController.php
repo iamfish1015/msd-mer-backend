@@ -1,11 +1,12 @@
 <?php
 // +----------------------------------------------------------------------
 // | 每食达二开：P1-9 下单前实时价复核（惠农三批一波，2026-12-13）
-// | 路由：GET /api/meishida/price/recheck（允许游客；登录后按本人客户类型档位价）
+// | 路由：GET /api/meishida/price/recheck（允许游客；登录后按本人身份取价）
 // | 口径：
-// |   - 与「我的价」同源：ProductTierPriceRepository::recheckTier（档位价/大客户专属价，D-034/D-005/D-070）
+// |   - 与「我的价」同源：ProductTierPriceRepository::recheckTier
+// |   - 2026-12-23 取消多档位价：单价 = 该 SKU 售价，ladder 恒为空、next_tier 恒为 null
 // |   - D-006：cost 只做内部兜底，入参出参都不出现
-// |   - D-660：游客/未认证只返回跨客户类型起价，阶梯不下发
+// |   - 游客/未认证只返回起价
 // |   - 开关 price_recheck.switch（默认关）：关闭时 enabled=0 且不判 price_changed，前端不弹窗不传参
 // +----------------------------------------------------------------------
 
@@ -86,7 +87,7 @@ class PriceRecheckController extends BaseController
         }
 
         $hit = app()->make(ProductTierPriceRepository::class)
-            ->recheckTier($productId, $unique, $qty, $userInfo, (float)$product['cost']);
+            ->recheckTier($productId, $unique, $qty, $userInfo);
         $price = (float)$hit['price'];
         $rangeText = $this->rangeText($hit['effective_range'], $price);
         // 阶梯区间文案（每档：from-to 件；末档 from 件起）

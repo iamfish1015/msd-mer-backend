@@ -168,7 +168,7 @@ class LeadCampaignRepository
     /** 预览：人数 + 内容 + 抽样客户（不落库、不发送） */
     public function preview(int $merId, array $uids, string $content, string $templateKey = ''): array
     {
-        if ($merId <= 0) throw new ValidateException('仅认证商家可群发');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可群发');
         $content = $this->renderContent($merId, trim(strip_tags($content)));
         if ($content === '') throw new ValidateException('请选择或填写群发内容');
         if (mb_strlen($content) > 180) throw new ValidateException('群发内容不超过 180 字（IM 单条上限）');
@@ -216,7 +216,7 @@ class LeadCampaignRepository
 
     public function batchSend(int $merId, int $operatorUid, array $data): array
     {
-        if ($merId <= 0) throw new ValidateException('仅认证商家可群发');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可群发');
         $this->ensureTables();
         if (!$this->switchOn()) throw new ValidateException('批量触达未开启（后台参数 lead.switch）');
 

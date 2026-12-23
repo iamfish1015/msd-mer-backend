@@ -111,7 +111,7 @@ class CostTemplateRepository
                 $sku = trim((string)($t['sku_unique'] ?? ''));
                 if ($productId > 0) {
                     $product = Db::name('store_product')->where('product_id', $productId)->field('mer_id')->find();
-                    if (!$product || (int)$product['mer_id'] !== $merId) throw new ValidateException('商品不存在或不属于当前商户：' . $productId);
+                    if (!$product || (int)$product['mer_id'] !== $merId) throw new ValidateException('商品不存在或不属于当前品牌：' . $productId);
                     if ($sku !== '' && !Db::name('store_product_attr_value')
                         ->where('product_id', $productId)->where('unique', $sku)->count()) {
                         throw new ValidateException('SKU 不存在：' . $sku);

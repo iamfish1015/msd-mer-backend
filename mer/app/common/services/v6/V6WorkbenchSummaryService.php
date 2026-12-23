@@ -39,10 +39,9 @@ class V6WorkbenchSummaryService
     /** 一键通过可拿到的 id 上限（防一次返回过大；39 件场景足够） */
     public const APPROVABLE_ID_LIMIT = 200;
 
-    /** 存量体检的 9 项合规必填（与 V6ProductService::COMPLIANCE_FIELDS 同字段，不另立一套） */
+    /** 存量体检的必填合规 2 项（与 V6ProductService::COMPLIANCE_FIELDS 中 required=true 同字段，不另立一套） */
     private const COMPLIANCE_FIELD_KEYS = [
-        'variety', 'brand_name', 'standard_no', 'shelf_life', 'storage_temp',
-        'exec_standard', 'producer', 'license_no', 'packaging_image',
+        'shelf_life', 'storage_temp',
     ];
 
     // ==================================================================
@@ -697,7 +696,7 @@ class V6WorkbenchSummaryService
             'merchant_history_unread_sessions' => null,
             'overdue_threshold_minutes' => $threshold,
             'access_note' => $can ? '' : '缺少权限码：kefu.view',
-            'hint' => '待回复 = 买家最后一条消息我们还没回（与已读无关）；超时未回 = 待回复且超过 2 小时；历史会话 = 商户已下线，只能看不能回',
+            'hint' => '待回复 = 买家最后一条消息我们还没回（与已读无关）；超时未回 = 待回复且超过 2 小时；历史会话 = 品牌已下线，只能看不能回',
         ];
         if (!$can) {
             return $out;
@@ -761,7 +760,7 @@ class V6WorkbenchSummaryService
         $can = $this->can($admin, 'product.manage.view');
         $keys = [
             'no_cost' => ['label' => '缺成本', 'to' => '/product/list?status=1', 'note' => '已通过商品成本未填或为 0（不阻断在售）'],
-            'compliance' => ['label' => '缺合规必填', 'to' => '/product/list?status=1', 'note' => '已通过商品 9 项合规必填有缺项（V6 审核口径，存量普遍未回填，等「合规批量回填」上线后才有区分度）'],
+            'compliance' => ['label' => '缺合规必填', 'to' => '/product/list?status=1', 'note' => '已通过商品缺必填 2 项（保质期 / 储存温度；其余合规字段含包装图均为选填，不计入此项）'],
             'negative_profit' => ['label' => '负毛利', 'to' => '/product/list?status=1', 'note' => '已通过商品售价低于成本'],
             'quality_unrated' => ['label' => '质量未评分', 'to' => '/product/list?status=1', 'note' => '已通过商品质量分未评'],
             'quality_low' => ['label' => '质量低', 'to' => '/product/list?status=1', 'note' => '已通过商品质量分 1–59'],

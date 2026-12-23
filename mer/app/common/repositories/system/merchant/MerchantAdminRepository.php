@@ -246,9 +246,9 @@ class MerchantAdminRepository extends BaseRepository
         $merchant = $merchantRepository->get($adminInfo->mer_id);
         // 如果商户不存在或被禁用，抛出异常
         if (!$merchant)
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         if (!$merchant['status'])
-            throw new ValidateException('商户已被锁定');
+            throw new ValidateException('品牌已被锁定');
 
         // 更新管理员的登录信息
         $adminInfo->last_time = date('Y-m-d H:i:s');
@@ -275,7 +275,7 @@ class MerchantAdminRepository extends BaseRepository
      */
     public function cacheToken(string $token, int $exp)
     {
-        throw new AuthException('旧版商户 token 缓存已停用');
+        throw new AuthException('旧版品牌 token 缓存已停用');
     }
 
     /**

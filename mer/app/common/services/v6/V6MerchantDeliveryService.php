@@ -51,7 +51,7 @@ class V6MerchantDeliveryService
         }
         if ($merId <= 0) {
             // 正常链路由 V6MerchantAuthMiddleware 拦 401；这里是兜底（fail-closed）
-            return ['error' => ['field' => 'mer_id', 'msg' => '缺少商户身份']];
+            return ['error' => ['field' => 'mer_id', 'msg' => '缺少品牌身份']];
         }
 
         // ---- ① 定位订单（只查本店：where mer_id = token 的 mer_id）----
@@ -294,7 +294,7 @@ class V6MerchantDeliveryService
                 'shift2' => $sh['shift2'] ?? null,
                 'temp' => $sh['temp'] ?? null,
                 'config_updated_at' => $updatedAtOk ? $updatedAt : null,
-                'editable_hint' => '截单/送达时刻/冷链阈值为平台统一配置；商户端只读，如需调整请联系平台运营（旧 /sys 配置页维护）',
+                'editable_hint' => '截单/送达时刻/冷链阈值为平台统一配置；品牌端只读，如需调整请联系平台运营（旧 /sys 配置页维护）',
             ]);
             $degraded = $this->mergeDegraded($degraded, $detail, (array)($shift['degraded'] ?? []), (array)($shift['degraded_detail'] ?? []));
         } catch (\Throwable $e) {
@@ -474,7 +474,7 @@ class V6MerchantDeliveryService
 
         $data = [
             'readonly' => true,
-            'readonly_hint' => '商户端配送设置只读：平台统一口径（截单/送达/冷链），商户不可自改；如需调整请联系平台运营',
+            'readonly_hint' => '品牌端配送设置只读：平台统一口径（截单/送达/冷链），品牌不可自改；如需调整请联系平台运营',
             'platform' => $platform,
             'shop' => $shop,
             'freight' => $freight,

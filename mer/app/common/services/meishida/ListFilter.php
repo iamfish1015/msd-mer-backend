@@ -300,6 +300,19 @@ class ListFilter
     }
 
     /**
+     * 登记「本接口用自己的解析器接住、但没走上面 reader」的条件（2026-12-23 B2）。
+     *
+     * 存在的理由：filter_applied / filter_ignored 必须诚实。审核列表的状态档（status=all）、
+     * date_field、state、risk 由各自 Service 归一，不经过 text()/ints()/dateFrom()，
+     * 若不在这里登记，请求里带了 `date_from`/`date_to` 这类键就会被 ignored() 误报成
+     * 「后端没接」，前端于是弹「这几项筛选没生效」——实际生效了。误报和漏报一样坏。
+     */
+    public function markApplied(string $key, $value): void
+    {
+        $this->applied[$key] = $value;
+    }
+
+    /**
      * 请求里带了「看起来像筛选条件」、但本接口没有识别到的键。
      * 用途：随响应下发 filter_ignored[]，前端能立刻看出「我发了但后端没接」，
      * 这正是本轮要消灭的「静默失效」。
@@ -313,7 +326,9 @@ class ListFilter
             if (in_array($k, self::INFRA_KEYS, true) || isset($this->applied[$k])) {
                 continue;
             }
-            if (preg_match('/_like$|_min$|_max$|_from$|_to$|\[\]$/', $k)) {
+            // 2026-12-23 B1：补 _ids（多值分类 cate_ids / 多值状态 status_ids 这类），
+            //   否则前端把 cate_ids 拼成 cate_idz 时既筛不到也不会出现在 filter_ignored 里。
+            if (preg_match('/_like$|_min$|_max$|_from$|_to$|_ids$|\[\]$/', $k)) {
                 $out[] = $k;
             }
         }

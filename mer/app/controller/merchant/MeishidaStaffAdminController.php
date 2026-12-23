@@ -143,7 +143,7 @@ class MeishidaStaffAdminController extends BaseController
         // mer_id 只认 token 上下文；与 token 声明不一致视为异常
         $tokenMerId = (int)$this->request->merId();
         if ($tokenMerId > 0 && (int)$ctx['mer_id'] !== $tokenMerId) {
-            throw new V6WriteException(403, 'CROSS_MERCHANT', '无权操作其它商户的员工', ['missing' => 'mer.scope']);
+            throw new V6WriteException(403, 'CROSS_MERCHANT', '无权操作其它品牌的员工', ['missing' => 'mer.scope']);
         }
         return $ctx;
     }

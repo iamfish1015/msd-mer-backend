@@ -38,7 +38,7 @@ class DeliveryServiceWithdrawRepository extends BaseRepository
 
             $serviceType = $merId === 0 ? DeliveryService::TYPE_PLATFORM : DeliveryService::TYPE_MERCHANT;
             if ((int)$service->type !== $serviceType || (int)$service->mer_id !== $merId) {
-                throw new ValidateException('配送员身份与商户不匹配');
+                throw new ValidateException('配送员身份与品牌不匹配');
             }
 
             $paymentMethod = (int)$data['payment_method'];
@@ -503,7 +503,7 @@ class DeliveryServiceWithdrawRepository extends BaseRepository
             $paymentSn = trim((string)($data['payment_sn'] ?? ''));
             if ((int)$withdraw->payment_method === DeliveryServiceWithdraw::PAYMENT_METHOD_WECHAT_BALANCE) {
                 if ($serviceType !== DeliveryService::TYPE_PLATFORM || $merId !== 0) {
-                    throw new ValidateException('商户配送员不支持微信转账到零钱');
+                    throw new ValidateException('品牌配送员不支持微信转账到零钱');
                 }
                 $paymentResult = $this->merchantPay($withdraw);
                 if (isset($paymentResult['config']) && is_array($paymentResult['config'])) {
@@ -743,7 +743,7 @@ class DeliveryServiceWithdrawRepository extends BaseRepository
             ? systemConfig('pay_routine_type')
             : systemConfig('pay_wechat_type');
         if (!$versionEnabled) {
-            throw new ValidateException('微信转账到零钱仅支持 API v3，请先开启对应商户的 v3 配置');
+            throw new ValidateException('微信转账到零钱仅支持 API v3，请先开启对应品牌的 v3 配置');
         }
         $application = $channelType === 'routine' ? 'mini_program' : 'official_account';
         $service = new QiniiPaymentService($account);

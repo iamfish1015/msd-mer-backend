@@ -286,7 +286,7 @@ class AfterSaleRepository
         $row = Db::name(self::TABLE)->where('id', $id)->where('is_del', 0)->find();
         if (!$row) throw new ValidateException('理赔单不存在');
         $merId = (int)$row['mer_id'];
-        if ($merId <= 0) throw new ValidateException('仅认证商家可操作');
+        if ($merId <= 0) throw new ValidateException('仅认证品牌可操作');
         $merchantRepo = app()->make(\app\common\repositories\meishida\MerchantProductRepository::class);
         try {
             // 绑定校验：uid 不属于该理赔单所属店 → 与「他人理赔单」同口径拒绝（不区分无权/不存在，防遍历）
@@ -302,7 +302,7 @@ class AfterSaleRepository
     /** 商家后台审核（商家 token）：拒绝必填原因 */
     public function auditByMerchant(int $merId, int $id, bool $agree, $approvedAmount, string $reply): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         return $this->doAudit($id, $agree, $approvedAmount, $reply, $merId, 0, 3, true);
     }
 

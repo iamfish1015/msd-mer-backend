@@ -52,7 +52,7 @@ class StaffCustomerRepository
         if ($merId <= 0 || $staffUid <= 0) throw new ValidateException('参数不完整');
         $commission = app()->make(StaffCommissionRepository::class);
         if (!$commission->isSalesman($merId, $staffUid)) {
-            throw new ValidateException('您还不是本店销售员，请先由商户管理员设置提成率');
+            throw new ValidateException('您还不是本品牌销售员，请先由品牌管理员设置提成率');
         }
         $maxUses = max(0, (int)($data['max_uses'] ?? 0));
         $startTime = trim((string)($data['start_time'] ?? ''));
@@ -127,7 +127,7 @@ class StaffCustomerRepository
 
         $commission = app()->make(StaffCommissionRepository::class);
         if (!$commission->isSalesman($merId, $staffUid)) {
-            throw new ValidateException('该销售员已停用，请联系商户管理员');
+            throw new ValidateException('该销售员已停用，请联系品牌管理员');
         }
         // 兼身份允许（2026-12-12 B 方案）：平台角色与商户销售员可并存，客户可正常归因；
         // 单笔订单禁双拿由 IdentityConflictGuard 在收益入账前判定。
@@ -166,7 +166,7 @@ class StaffCustomerRepository
                     . date('Y-m-d', $protect) . '），暂不能改绑');
             }
             if ((int)$current['status'] === self::STATUS_LEFT) {
-                throw new ValidateException('该客户待商户管理员移交，暂不能自助改绑');
+                throw new ValidateException('该客户待品牌管理员移交，暂不能自助改绑');
             }
             $from = (int)$current['staff_uid'];
             Db::name(self::TABLE)->where('id', (int)$current['id'])->update([
@@ -190,7 +190,7 @@ class StaffCustomerRepository
     {
         if ($merId <= 0 || $customerUid <= 0 || $staffUid <= 0) throw new ValidateException('参数不完整');
         $commission = app()->make(StaffCommissionRepository::class);
-        if (!$commission->isSalesman($merId, $staffUid)) throw new ValidateException('目标员工不是本店销售员（无有效提成率）');
+        if (!$commission->isSalesman($merId, $staffUid)) throw new ValidateException('目标员工不是本品牌销售员（无有效提成率）');
         // 兼身份允许（2026-12-12 B 方案）：不再因平台身份禁止客户指派；单笔禁双拿在收益入账前判定。
         if ($staffUid === $customerUid) throw new ValidateException('不能把客户指派给本人');
 

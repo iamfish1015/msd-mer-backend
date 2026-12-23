@@ -33,7 +33,7 @@ class V6OwnerMerchantProductRepository extends MerchantProductRepository
     public function bindOwner(int $merchantAdminId, int $merId): void
     {
         if ($merchantAdminId <= 0 || $merId <= 0) {
-            throw new ValidateException('商户身份上下文无效');
+            throw new ValidateException('品牌身份上下文无效');
         }
         $this->ownerAdminId = $merchantAdminId;
         $this->ownerMerId = $merId;
@@ -51,10 +51,10 @@ class V6OwnerMerchantProductRepository extends MerchantProductRepository
             return parent::staff($uid, $merId, $need);
         }
         if ($this->ownerAdminId <= 0 || $this->ownerMerId <= 0) {
-            throw new ValidateException('您不是该商家的员工');
+            throw new ValidateException('您不是该品牌的员工');
         }
         if ($merId > 0 && $merId !== $this->ownerMerId) {
-            throw new ValidateException('跨商户操作被拒绝：商户身份与商品归属不一致');
+            throw new ValidateException('跨品牌操作被拒绝：品牌身份与商品归属不一致');
         }
         return [
             'id' => 0,

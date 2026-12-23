@@ -24,6 +24,8 @@ use app\common\repositories\store\order\StoreCartRepository;
 use app\common\repositories\store\order\StoreOrderProductRepository;
 use app\common\repositories\store\order\StoreOrderRepository;
 use app\common\services\meishida\RatingVisibilityService;
+use app\common\services\meishida\SkuNameService;
+use app\common\services\meishida\SkuUnitService;
 use app\common\repositories\store\parameter\ParameterValueRepository;
 use app\common\repositories\store\StoreActivityRepository;
 use app\common\repositories\store\StoreSeckillActiveRepository;
@@ -844,6 +846,8 @@ class ProductRepository extends BaseRepository
     public function setAttrValue(array $data, int $productId, int $productType, int $isUpdate = 0)
     {
         $extension_status = systemConfig('extension_status');
+        // 2026-12-23 B1：规格级 unit / box_spec 两列是否就绪（DDL 未上时不写，读侧回退商品级，接口不 500）
+        $skuUnitColsReady = SkuUnitService::available();
         $result = ['attrValue' => [], 'data' => [], 'cardRule' => [], 'memberPrices' => []];
         $productDefineType = (int)($data['type'] ?? self::DEFINE_TYPE_ENTITY);
         if ($productDefineType === self::DEFINE_TYPE_SERVICE_CARD && count($data['attrValue']) > 1) {
@@ -860,7 +864,13 @@ class ProductRepository extends BaseRepository
             $oldSku = $this->detailAttrValue($productAttrValue, null);
             $unique_price = array_column($productAttrValue,'price','unique');
             $unique_stock = array_column($productAttrValue,'stock','unique');
+        } else {
+            $productAttrValue = [];
         }
+        // 单规格产品只有一行：改名不可能改变它的身份，直接把旧行的 unique 沿下来
+        $onlyRowUnique = ($isUpdate && count($productAttrValue) === 1 && count($data['attrValue']) === 1)
+            ? (string)($productAttrValue[0]['unique'] ?? '')
+            : '';
 
         $cdkeyLibraryRepository = app()->make(CdkeyLibraryRepository::class);
         /**
@@ -888,7 +898,10 @@ class ProductRepository extends BaseRepository
                 if (isset($value['detail']) && !empty($value['detail']) && is_array($value['detail'])) {
                     $sku = implode(',', $value['detail']);
                 }
-                $unique = $this->setUnique($productId, $sku, $productType);
+                // 2026-12-23 B1：$sku 是「规格值组合键」，是 SKU 的身份来源；
+                // 规格显示名（sku 列）可以自由命名，改名一律不动 unique（历史购物车/订单靠它挂住）。
+                $unique = $this->resolveKeepUnique($productId, $value, $isUpdate ? $productAttrValue : [], $sku,
+                    $productType, $onlyRowUnique);
                 // 卡密/网盘商品 cdkey 关联
                 if ($productType == 0  && isset($data['type'])) {
                     if ($data['type'] == self::DEFINE_TYPE_CARD) { // 卡密商品
@@ -922,7 +935,31 @@ class ProductRepository extends BaseRepository
                 $new_stock = $value['stock'] ? (($value['stock'] < 0) ? 0 : $value['stock']) : 0;
 
                 $attrValueItem["type"] = 0;
-                $attrValueItem["sku"] = $sku;
+                // 2026-12-23 B1：规格名放开自由命名（中文/英文/数字/斜杠/空格…），
+                // 落 sku 列的是「显示名」，unique 仍按规格值组合键算/沿用 → 改名不动身份。
+                $prevRow = [];
+                foreach ($isUpdate ? $productAttrValue : [] as $oldRow) {
+                    if ((string)($oldRow['unique'] ?? '') === (string)$unique) {
+                        $prevRow = $oldRow;
+                        break;
+                    }
+                }
+                $nameRaw = $value['sku'] ?? null;
+                if (is_array($nameRaw) || is_object($nameRaw)) $nameRaw = '';
+                $nameIn = trim((string)$nameRaw);
+                if ($nameIn === '') {
+                    // 没传名称：多规格沿用组合串；单规格保留库里已填过的名字，不静默清空
+                    $skuNameOut = ($sku === '' && (string)($prevRow['sku'] ?? '') !== '')
+                        ? (string)$prevRow['sku']
+                        : $sku;
+                } elseif ($nameIn === $sku) {
+                    // 就是规格值拼串（老端/默认口径）→ 原样落库，不做长度截断，历史数据零变化
+                    $skuNameOut = $sku;
+                } else {
+                    // 运营自定义的显示名（自由命名）→ 统一清洗到 ≤32 字
+                    $skuNameOut = SkuNameService::clean($nameIn);
+                }
+                $attrValueItem["sku"] = $skuNameOut;
                 $attrValueItem["unique"] = $unique;
                 $attrValueItem["price"] = $new_price;
                 $attrValueItem["stock"] = $new_stock;
@@ -933,7 +970,9 @@ class ProductRepository extends BaseRepository
                 $attrValueItem['bar_code_number'] = $value['bar_code_number'] ?? '';
                 $attrValueItem['detail'] = json_encode($value['detail'] ?? '');
                 $attrValueItem['svip_price'] = $svip ? ($value['svip_price'] ?? 0) : 0;
-                $attrValueItem['sales'] = $isUpdate ? ($oldSku[$sku]['sales'] ?? 0) : 0;
+                $attrValueItem['sales'] = $isUpdate
+                    ? (int)($oldSku[$sku]['sales'] ?? $oldSku[$skuNameOut]['sales'] ?? $prevRow['sales'] ?? 0)
+                    : 0;
                 $attrValueItem["extension_one"] = $extension_status ? ($value['extension_one'] ?? 0) : 0;
                 $attrValueItem["extension_two"] = $extension_status ? ($value['extension_two'] ?? 0) : 0;
                 $attrValueItem["cost"] = $value['cost'] ? (($value['cost'] < 0) ? 0 : $value['cost']) : 0;
@@ -943,6 +982,20 @@ class ProductRepository extends BaseRepository
                 $attrValueItem['is_default_select'] = $value['is_default_select'] ?? 0;
                 $attrValueItem['is_show'] = $value['is_show'] ?? 1;
                 $attrValueItem["settlement_price"] = $value["settlement_price"] ?? 0;
+                // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（DDL 未上时不写这两列，读侧回退商品级）；
+                // 老端没传这两个键 → 保留库里已有值，不静默清空运营填过的内容。
+                if ($skuUnitColsReady) {
+                    if (array_key_exists('unit', $value)) {
+                        $attrValueItem['unit'] = SkuUnitService::clean($value['unit'], SkuUnitService::UNIT_MAX);
+                    } else {
+                        $attrValueItem['unit'] = (string)($oldSku[$sku]['unit'] ?? $oldSku[$skuNameOut]['unit'] ?? $prevRow['unit'] ?? '');
+                    }
+                    if (array_key_exists('box_spec', $value)) {
+                        $attrValueItem['box_spec'] = SkuUnitService::clean($value['box_spec'], SkuUnitService::BOX_SPEC_MAX);
+                    } else {
+                        $attrValueItem['box_spec'] = (string)($oldSku[$sku]['box_spec'] ?? $oldSku[$skuNameOut]['box_spec'] ?? $prevRow['box_spec'] ?? '');
+                    }
+                }
                 $merchantMemberPrices = $value['merchant_member_prices'] ?? [];
                 if (!is_array($merchantMemberPrices)) {
                     $merchantMemberPrices = [];
@@ -1090,6 +1143,54 @@ class ProductRepository extends BaseRepository
     }
 
     /**
+     * 求一条 SKU 落库用的 unique（2026-12-23 B1）。
+     *
+     * 规格名放开自由命名以后，sku 列可能被改成「大包装」「A款」，而 unique 是购物车 / 订单快照 /
+     * 扣库存 / 分润挂靠的身份键。因此已有行一律沿用历史哈希，只有真正新增的行才按既有算法生成：
+     *   ① value_id 命中本商品已有行（编辑页回传，最稳）
+     *   ② 调用方显式带上的 unique（活动链路自带）
+     *   ③ 规格值组合键命中已有行（规格值没变的常规编辑，多规格占用）
+     *   ④ 单规格只有一行 → 直接沿用（改名不可能改变身份）
+     *   ⑤ 兜底：setUnique() 按组合键 + 商品 ID 生成（新增行，与改动前算法一致）
+     *
+     * @param int    $productId     商品 ID
+     * @param array  $value         本次提交的 SKU 行
+     * @param array  $oldRows       本商品库中现有 SKU 行（新增商品时为空）
+     * @param string $comboKey      规格值组合键
+     * @param int    $productType   商品类型
+     * @param string $onlyRowUnique 单规格时旧行的 unique（由调用方判定后传入）
+     */
+    protected function resolveKeepUnique(int $productId, array $value, array $oldRows, string $comboKey,
+                                        int $productType, string $onlyRowUnique = ''): string
+    {
+        if ($oldRows) {
+            $vid = (int)($value['value_id'] ?? 0);
+            if ($vid > 0) {
+                foreach ($oldRows as $row) {
+                    if ((int)($row['value_id'] ?? 0) === $vid && (string)($row['unique'] ?? '') !== '') {
+                        return (string)$row['unique'];
+                    }
+                }
+            }
+            $given = is_scalar($value['unique'] ?? null) ? trim((string)$value['unique']) : '';
+            if ($given !== '') {
+                foreach ($oldRows as $row) {
+                    if ((string)($row['unique'] ?? '') === $given) return $given;
+                }
+            }
+            if ($comboKey !== '') {
+                foreach ($oldRows as $row) {
+                    if ((string)($row['unique'] ?? '') !== '' && SkuNameService::comboOfRow($row) === $comboKey) {
+                        return (string)$row['unique'];
+                    }
+                }
+            }
+            if ($onlyRowUnique !== '') return $onlyRowUnique;
+        }
+        return $this->setUnique($productId, $comboKey, $productType);
+    }
+
+    /**
      * 获取商品编辑详情：加载SKU属性值、详情内容、属性结果及商户分类等关联数据，并重组规格属性、配送方式、推荐商品、会员价等字段
      * @param $id 商品ID
      * @param $is_copy 是否复制商品
@@ -1111,7 +1212,16 @@ class ProductRepository extends BaseRepository
             $product['attr'] = $result['attr'];
             $oldAttrValue = $product['attrValue'];
             unset($product['attrValue']);
-            $old = array_combine(array_column($oldAttrValue,'sku'),$oldAttrValue);
+            // 2026-12-23 B1：规格名可自由命名后，sku 列不再等于规格值拼串 —— 老行索引改用组合键，
+            // 再补一张按名称的索引兜底，保证编辑页回显的 unique / value_id / 库存不会因改名变成 0。
+            $old = [];
+            $oldByName = [];
+            foreach ($oldAttrValue as $oldRow) {
+                $combo = SkuNameService::comboOfRow($oldRow);
+                if ($combo !== '' && !isset($old[$combo])) $old[$combo] = $oldRow;
+                $nm = trim((string)($oldRow['sku'] ?? ''));
+                if ($nm !== '' && !isset($oldByName[$nm])) $oldByName[$nm] = $oldRow;
+            }
             foreach ($result['attrValue'] as &$value) {
                 $_sku = '';
                 if(isset($value['attr_arr'])) {
@@ -1121,11 +1231,12 @@ class ProductRepository extends BaseRepository
                     $value['attr_arr'] = [$_sku];
                 }
                 $value['sku'] = $_sku;
-                $value['unique'] = $old[$_sku]['unique'] ?? '';
-                $value['stock'] = $old[$_sku]['stock'] ?? 0;
-                $value['value_id'] = $old[$_sku]['value_id'] ?? 0;
-                $value['productCdkey'] = $old[$_sku]['productCdkey'] ?? [];
-                $value['card_rule'] = $this->formatProductCardRule($old[$_sku]['cardRule'] ?? []);
+                $oldRow = $old[$_sku] ?? $oldByName[$_sku] ?? [];
+                $value['unique'] = $oldRow['unique'] ?? '';
+                $value['stock'] = $oldRow['stock'] ?? 0;
+                $value['value_id'] = $oldRow['value_id'] ?? 0;
+                $value['productCdkey'] = $oldRow['productCdkey'] ?? [];
+                $value['card_rule'] = $this->formatProductCardRule($oldRow['cardRule'] ?? []);
             }
             $product['params'] = $result['params'];
             $product['attrValue'] = $result['attrValue'];;
@@ -1880,6 +1991,8 @@ class ProductRepository extends BaseRepository
         $list = RatingVisibilityService::productMetricList($list);
         // D-401 列表档位价切片（四态口径，与 SpuRepository::getApiSearch 同构；D-006 cost 不下发）
         app()->make(ProductTierPriceRepository::class)->applyListPrices($list, $userInfo);
+        // 2026-12-23 B1：卡片单位改取默认 SKU 的售卖单位（取不到/为空回退商品级 unit_name）
+        SkuUnitService::applyCardUnits($list);
         return compact('count', 'list');
     }
 
@@ -2209,18 +2322,20 @@ class ProductRepository extends BaseRepository
             $product['replayData'] = app()->make(ProductReplyRepository::class)->getReplyRate($product['product_id']);
         }
 
-        // D-412：SKU 成本仅用于档位价兜底（D-070），不下发
-        $skuCostMap = [];
-        if (!empty($product['attrValue'])) {
-            foreach ($product['attrValue'] as $attrValueItem) {
-                $skuCostMap[(string)$attrValueItem['unique']] = (float)$attrValueItem['cost'];
-            }
-        }
         [$attr, $sku] = $this->buildApiProductDetailSku($product, $userInfo, $productType, $activityId);
         $product = $product->append($append,true);
         $product['attr'] = $attr;
         $product['sku'] = $sku;
         $product = json_decode(json_encode($product,true),true);
+        // 2026-12-23 B1：每个 SKU 带上自己的售卖单位 / 包装规格（SKU 没填 → 回退商品级 unit_name / ext.box_spec）。
+        // 列未就绪时跳过，避免每次详情都多打一次 ext 查询（此时前端仍按商品级 unit_name 展示，行为不变）。
+        if (SkuUnitService::available() && !empty($product['sku']) && is_array($product['sku'])) {
+            $product['sku'] = SkuUnitService::decorateSkuMap(
+                $product['sku'],
+                (string)($product['unit_name'] ?? ''),
+                SkuUnitService::productBoxSpec((int)($product['product_id'] ?? 0))
+            );
+        }
         // P0-C3 分类体系 v3：详情下发 cate_code + 二级分类名（商品卡/详情页分类标签；msd_cate_def 无表前缀）
         $cateCode = trim((string)($product['cate_code'] ?? ''));
         $product['cate_code'] = $cateCode;
@@ -2258,7 +2373,7 @@ class ProductRepository extends BaseRepository
         $product['tier_label'] = '';
         if ($productType === self::PRODUCT_TYPE_NORMAL) {
             if (empty($product['is_price_negotiable'])) {
-                // D-412：按 SKU unique 分别取档位价（SKU 级优先，商品级回落；D-034/D-038/D-005/D-070）
+                // 2026-12-23 取消多档位价：按 SKU unique 分别取售价（一个规格一个价；ladder 恒为空）
                 $skuUniques = [];
                 if (!empty($product['sku']) && is_array($product['sku'])) {
                     foreach ($product['sku'] as $skuItem) {
@@ -2266,7 +2381,7 @@ class ProductRepository extends BaseRepository
                     }
                 }
                 $tier = app()->make(ProductTierPriceRepository::class)
-                    ->detailTierMap((int)$product['product_id'], $skuUniques, $userInfo, $skuCostMap);
+                    ->detailTierMap((int)$product['product_id'], $skuUniques, $userInfo);
                 $product['price_visible'] = $tier['price_visible'];
                 $product['price'] = $tier['price'];
                 $product['base_price'] = (float)($tier['base_price'] ?? 0);
@@ -2776,10 +2891,21 @@ class ProductRepository extends BaseRepository
         $make_presll = app()->make(ProductPresellSkuRepository::class);
         $make_assist = app()->make(ProductAssistSkuRepository::class);
         $make_group = app()->make(ProductGroupSkuRepository::class);
+        // 2026-12-23 B1：规格名可以自由命名后，sku 列不再是「规格值逗号串」，
+        // 不能用它当 C 端的匹配键。这里改用不会随改名变化的组合键：
+        //   · 多规格（多行）= 该行的规格值逗号串（detail 列；历史行没有 detail 就退回 sku 列）
+        //   · 单规格（一行）= 空串（与前端 skuList.length<=1 时不拼键的口径一致）
+        // 改名只影响下发的 sku（显示名），匹配键不变 → 买家点规格仍然选得到货。
+        $isMulti = count($data) > 1;
         foreach ($data as $value) {
+            $comboKey = $isMulti ? SkuNameService::comboOfRow($value) : '';
             $_value = [
                 'value_id' => $value['value_id'],
+                // sku = 规格显示名（运营自定义；历史行等于规格值拼串）
                 'sku' => $value['sku'],
+                // combo = C 端匹配键，与 $sku 的键同源，方便前端按名称/按键双向匹配
+                'combo' => $comboKey,
+                'name' => (string)($value['sku'] ?? ''),
                 'price' => $value['price'],
                 'stock' => $value['is_show'] ? $value['stock'] : 0,
                 'image' => $value['image'],
@@ -2789,7 +2915,10 @@ class ProductRepository extends BaseRepository
                 'unique' => $value['unique'],
                 'bar_code' => $value['bar_code'],
                 'is_show' => $value['is_show'],
-                'is_default_select' => $value['is_default_select'] ?? 0
+                'is_default_select' => $value['is_default_select'] ?? 0,
+                // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（回退商品级统一在 apiProductDetail 做）
+                'unit' => (string)($value['unit'] ?? ''),
+                'box_spec' => (string)($value['box_spec'] ?? ''),
             ];
             if (isset($value['cardRule'])) {
                 $_value['card_rule'] = $this->formatProductCardRule($value['cardRule']);
@@ -2826,7 +2955,7 @@ class ProductRepository extends BaseRepository
                 $_value['extension_one'] = $value['bc_extension_one'];
                 $_value['extension_two'] = $value['bc_extension_two'];
             }
-            $sku[$value['sku']] = $_value;
+            $sku[$comboKey] = $_value;
         }
         return $sku;
     }
@@ -3569,9 +3698,17 @@ class ProductRepository extends BaseRepository
             if ($val == false) throw new ValidateException('该时间段库存不足');
             $sku['stock'] = $val;
         } else  {
+            // 2026-12-23 B1：规格名放开自由命名后，C 端传上来的 product_attr_unique 可能是
+            // value_id / 规格名 / 历史 unique 三种里的任意一种 —— 按 value_id → 规格名 → unique 依次匹配，
+            // 三档都命中不了才报「规格不存在」（老 SKU 的名字就是拼串，第②档照样命中，行为不变）。
             $value_make = app()->make(ProductAttrValueRepository::class);
-            $sku = $value_make->getOptionByUnique($data['product_attr_unique']);
-            if (!$sku) throw new ValidateException('SKU不存在');
+            $sku = $value_make->resolveSku((int)$data['product_id'], $data['product_attr_unique'] ?? '');
+            if (!$sku) throw new ValidateException('规格不存在，请重新选择规格');
+            // 命中后把标识归一成历史 unique：购物车/限购/扣库存都按这一列串起来，
+            // 买家这次不管传的是哪种标识，落库口径都一致，改名也不会让老购物车失联。
+            if ((string)($sku['unique'] ?? '') !== '') {
+                $data['product_attr_unique'] = (string)$sku['unique'];
+            }
         }
         //分销礼包
         if ($product['is_gift_bag']) {
@@ -4037,7 +4174,7 @@ class ProductRepository extends BaseRepository
         if (!$data['cate_id'] || !$this->CatExists($data['cate_id']))
             throw new ValidateException('平台分类不存在');
         if (isset($data['mer_cate_id']) && !$this->merCatExists($data['mer_cate_id'], $merId))
-            throw new ValidateException('不存在的商户分类');
+            throw new ValidateException('不存在的品牌分类');
 
         $deliveryWay = is_array($data['delivery_way'] ?? null)
             ? $data['delivery_way']
@@ -4125,39 +4262,52 @@ class ProductRepository extends BaseRepository
             $append = ['productCdkey','cdkeyLibrary','cardRule'];
             if (!$isCopy)$append = ['productCdkey','cdkeyLibrary','cardRule'];
             $_sukValue = $make->search(['product_id' => $productId])->with($append)->select()->toArray();
+            // 2026-12-23 B1：规格名可以不再是「规格值拼串」。老行索引按组合键（改名不动）建，
+            // 名称索引只做兜底 —— 否则改过一次名，再次编辑时价格/库存/unique 会被当成新行清成 0。
+            $byCombo = [];
+            $byName = [];
             foreach ($_sukValue as $value) {
                 $value['cdkey'] = $value['productCdkey'] ?? [];
                 $value['card_rule'] = $this->formatProductCardRule($value['cardRule'] ?? []);
                 unset($value['productCdkey']);
                 unset($value['cardRule']);
+                $combo = SkuNameService::comboOfRow($value);
+                if ($combo !== '' && !isset($byCombo[$combo])) $byCombo[$combo] = $value;
+                $nm = trim((string)($value['sku'] ?? ''));
+                if ($nm !== '' && !isset($byName[$nm])) $byName[$nm] = $value;
                 $skuValue[$value['sku']] = $value;
             }
+        } else {
+            $byCombo = [];
+            $byName = [];
         }
         $valueNew = [];
         $count = 0;
         [$attr, $head] = attr_format($data);
         foreach ($attr as $suk) {
             $detail = explode(',', $suk);
+            $hit = $byCombo[$suk] ?? $byName[$suk] ?? ($skuValue[$suk] ?? []);
             foreach ($detail as $k => $v) {
                 $valueNew[$count]['value' . ($k + 1)] = $v;
             }
             $valueNew[$count]['sku'] = $suk;
-            $valueNew[$count]['cost'] = $skuValue[$suk]['cost'] ?? 0;
-            $valueNew[$count]['image'] = $skuValue[$suk]['image'] ?? '';
-            $valueNew[$count]['price'] = $skuValue[$suk]['price'] ?? 0;
-            $valueNew[$count]['stock'] = $skuValue[$suk]['stock'] ?? 0;
-            $valueNew[$count]['cdkey'] = $skuValue[$suk]['cdkey'] ?? [];
-            $valueNew[$count]['weight'] = $skuValue[$suk]['weight'] ?? 0;
-            $valueNew[$count]['volume'] = $skuValue[$suk]['volume'] ?? 0;
-            $valueNew[$count]['unique'] = $skuValue[$suk]['unique'] ?? 0;
+            $valueNew[$count]['cost'] = $hit['cost'] ?? 0;
+            $valueNew[$count]['image'] = $hit['image'] ?? '';
+            $valueNew[$count]['price'] = $hit['price'] ?? 0;
+            $valueNew[$count]['stock'] = $hit['stock'] ?? 0;
+            $valueNew[$count]['cdkey'] = $hit['cdkey'] ?? [];
+            $valueNew[$count]['weight'] = $hit['weight'] ?? 0;
+            $valueNew[$count]['volume'] = $hit['volume'] ?? 0;
+            $valueNew[$count]['unique'] = $hit['unique'] ?? 0;
             $valueNew[$count]['detail'] = array_combine($head, $detail);
-            $valueNew[$count]['bar_code'] = $skuValue[$suk]['bar_code'] ?? '';
-            $valueNew[$count]['ot_price'] = $skuValue[$suk]['ot_price'] ?? 0;
-            $valueNew[$count]['svip_price'] = $skuValue[$suk]['svip_price'] ?? 0;
-            $valueNew[$count]['extension_one'] = $skuValue[$suk]['extension_one'] ?? 0;
-            $valueNew[$count]['extension_two'] = $skuValue[$suk]['extension_two'] ?? 0;
-            $valueNew[$count]['cdkeyLibrary'] = $skuValue[$suk]['cdkeyLibrary'] ?? null;
-            $valueNew[$count]['library_id'] = !$isCopy ? $skuValue[$suk]['library_id'] ?? 0 : 0;
+            $valueNew[$count]['bar_code'] = $hit['bar_code'] ?? '';
+            $valueNew[$count]['ot_price'] = $hit['ot_price'] ?? 0;
+            $valueNew[$count]['svip_price'] = $hit['svip_price'] ?? 0;
+            $valueNew[$count]['extension_one'] = $hit['extension_one'] ?? 0;
+            $valueNew[$count]['extension_two'] = $hit['extension_two'] ?? 0;
+            $valueNew[$count]['cdkeyLibrary'] = $hit['cdkeyLibrary'] ?? null;
+            $valueNew[$count]['library_id'] = !$isCopy ? $hit['library_id'] ?? 0 : 0;
+            $valueNew[$count]['value_id'] = $hit['value_id'] ?? 0;
             $count++;
         }
         return ['attr' => $data, 'value' => $valueNew];
@@ -4826,22 +4976,14 @@ class ProductRepository extends BaseRepository
                     ->select();
                 break;
         }
-        // D-412：SKU 成本仅用于档位价兜底（D-070），不下发
-        $skuCostMap = [];
-        if ((int)$spuData['product_type'] === self::PRODUCT_TYPE_NORMAL) {
-            foreach ($attrValue as $attrValueItem) {
-                $skuCostMap[(string)$attrValueItem['unique']] = (float)$attrValueItem['cost'];
-            }
-        }
         $attr = $this->detailAttr($attr);
         $sku = $this->detailAttrValue($attrValue, $user, $spuData['product_type'], $spuData['activity_id']);
-        // D-412/D-367/D-660：普通商品按 SKU 取价；游客也给跨客户类型起价（阶梯不下发）；成本价不下发
+        // 2026-12-23 取消多档位价：普通商品按 SKU 取售价；游客也给起价；阶梯不下发；成本价不下发
         if ((int)$spuData['product_type'] === self::PRODUCT_TYPE_NORMAL && empty($productInfo['is_price_negotiable'])) {
             $tier = app()->make(ProductTierPriceRepository::class)->detailTierMap(
                 (int)$spuData['product_id'],
                 array_column($sku, 'unique'),
-                $user,
-                $skuCostMap
+                $user
             );
             foreach ($sku as $skuKey => $skuItem) {
                 $u = (string)($skuItem['unique'] ?? '');

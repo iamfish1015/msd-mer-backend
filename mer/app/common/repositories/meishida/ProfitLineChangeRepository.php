@@ -539,7 +539,7 @@ class ProfitLineChangeRepository
                     'mer' => ['mer_id' => $mid, 'mer_name' => '', 'contact' => '', 'phone_tail' => ''],
                     'baseline' => [], 'proposed' => [], 'change_type' => null, 'diff' => [],
                     'no_change' => false, 'errors' => [],
-                    'blockers' => [['code' => 'V4_MERCHANT_NOT_FOUND', 'error_code' => 'V4_MERCHANT_NOT_FOUND', 'message' => '商户不存在或已关闭']],
+                    'blockers' => [['code' => 'V4_MERCHANT_NOT_FOUND', 'error_code' => 'V4_MERCHANT_NOT_FOUND', 'message' => '品牌不存在或已关闭']],
                     'archive_candidates' => [], 'archive_confirmed' => false, 'parent_id' => 0, 'parent' => null,
                 ];
                 continue;
@@ -551,7 +551,7 @@ class ProfitLineChangeRepository
                 $items[] = [
                     'mer_id' => $mid, 'mer' => $brief, 'baseline' => $baseline, 'proposed' => $baseline,
                     'change_type' => null, 'diff' => [], 'no_change' => false, 'errors' => [],
-                    'blockers' => [['code' => 'V4_MODE_LEGACY_SKIP', 'error_code' => 'V4_MODE_LEGACY_SKIP', 'message' => '旧规则商户不参与批量调整，请单商户切换合作线']],
+                    'blockers' => [['code' => 'V4_MODE_LEGACY_SKIP', 'error_code' => 'V4_MODE_LEGACY_SKIP', 'message' => '旧规则品牌不参与批量调整，请单品牌切换合作线']],
                     'archive_candidates' => [], 'archive_confirmed' => false, 'need_confirm' => false, 'has_pending' => false,
                     'parent_id' => 0, 'parent' => null,
                     'skip_code' => 'V4_MODE_LEGACY_SKIP',

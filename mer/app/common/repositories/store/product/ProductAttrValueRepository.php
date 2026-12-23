@@ -100,6 +100,43 @@ class ProductAttrValueRepository extends BaseRepository
         return  $this->dao->getFieldExists(null,'unique',$unique)->find();
     }
 
+    /**
+     * 按「value_id → 规格名精确 → unique → 规格值组合串」找一条 SKU（2026-12-23 B1）。
+     *
+     * 背景：规格名放开自由命名后，C 端/老端传上来的 product_attr_unique 可能是三种东西里的任意一种：
+     *   · 新端详情接口下发的 value_id；
+     *   · 运营自定义的规格名（如「大包装」）；
+     *   · 历史 unique 哈希（老购物车、老订单快照都用它）。
+     * 三档都命中不了才返回 null —— 调用方据此报「规格不存在」，不再一档错过就整单失败。
+     *
+     * @param int    $productId 商品 ID（>0 时限定在本商品内匹配，避免同名规格串到别的商品）
+     * @param string $hint      C 端传上来的标识
+     * @return array|null
+     */
+    public function resolveSku(int $productId, $hint): ?array
+    {
+        if (is_array($hint) || is_object($hint)) return null;
+        $hint = trim((string)$hint);
+        if ($hint === '') return null;
+        $query = function () use ($productId) {
+            $q = Db::name('store_product_attr_value');
+            if ($productId > 0) $q->where('product_id', $productId);
+            return $q;
+        };
+        // ① value_id：新端最稳，详情接口每个 SKU 都下发
+        if (ctype_digit($hint)) {
+            $row = $query()->where('value_id', (int)$hint)->find();
+            if ($row) return $row;
+        }
+        // ② 规格名精确匹配（运营自定义名直接当标识用）
+        $row = $query()->where('sku', $hint)->find();
+        if ($row) return $row;
+        // ③ 历史 unique 哈希（老购物车 / 老订单里的 product_sku）
+        $row = $query()->where('unique', $hint)->find();
+        if ($row) return $row;
+        return null;
+    }
+
     public function deleteReservation($productId)
     {
         return $this->dao->deleteReservation($productId);

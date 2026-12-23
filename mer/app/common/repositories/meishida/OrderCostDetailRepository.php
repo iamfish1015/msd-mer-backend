@@ -190,7 +190,7 @@ class OrderCostDetailRepository
         // 平台代录允许在「已发货但商户一直未录成本」时兜底补录（不阻断履约，成本缺失由锁毛利告警兜底）
         $order = $this->assertEditable($orderId, self::SRC_PLATFORM_PROXY, true, true);
         if (Db::name(self::TABLE)->where('order_id', $orderId)->count() > 0) {
-            throw new ValidateException('该订单已有成本明细，平台代录仅用于商户未录成本的订单；调整请走平台调账接口');
+            throw new ValidateException('该订单已有成本明细，平台代录仅用于品牌未录成本的订单；调整请走平台调账接口');
         }
         $clean = $this->validateItems($items, $order, self::SRC_PLATFORM_PROXY, $operator);
         if (!$clean) throw new ValidateException('至少一条成本明细');
@@ -327,7 +327,7 @@ class OrderCostDetailRepository
     private function legacyReplace(int $orderId, int $merId, array $items): array
     {
         if ($orderId <= 0) throw new ValidateException('订单 ID 必填');
-        if ($merId <= 0) throw new ValidateException('商户 ID 必填');
+        if ($merId <= 0) throw new ValidateException('品牌 ID 必填');
         $clean = [];
         $now = date('Y-m-d H:i:s');
         foreach ($items as $it) {
@@ -412,7 +412,7 @@ class OrderCostDetailRepository
             $locked = Db::name(self::TABLE)->where('order_id', $orderId)->whereNotNull('locked_at')
                 ->field('MAX(locked_at) AS locked_at')->value('locked_at');
             if ($locked && !$platform) {
-                throw new ValidateException('成本已于 ' . $locked . ' 录入并锁定，商户不可修改；'
+                throw new ValidateException('成本已于 ' . $locked . ' 录入并锁定，品牌不可修改；'
                     . '如需修正请走平台代录/调账接口（需平台权限）');
             }
         }

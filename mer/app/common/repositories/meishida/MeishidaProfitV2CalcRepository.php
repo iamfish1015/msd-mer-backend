@@ -783,7 +783,7 @@ class MeishidaProfitV2CalcRepository
         if ($channelPct > $maxChannel + 0.000001) {
             $channelPct = max(0.0, round($maxChannel, 4));
             $warnings[] = ['type' => 'segment_overflow', 'scope' => 'segment_ratio',
-                'message' => '平台段+渠道段超商户保底，渠道段已压到 ' . $channelPct . '%'];
+                'message' => '平台段+渠道段超品牌保底，渠道段已压到 ' . $channelPct . '%'];
         }
         return ['platform' => round($platformPct, 4), 'channel' => round($channelPct, 4)];
     }
@@ -1283,7 +1283,7 @@ class MeishidaProfitV2CalcRepository
             if ($wantCapped > $staffCents) {
                 // 触发保底保护：记录告警（不落 profit_alert 类型白名单，随结算 warnings 返回/入快照副本）
                 $warnings[] = ['type' => 'merchant_floor_guard',
-                    'message' => '业务员提成被商户保底 ' . $floorPct . '% 限额：应发 '
+                    'message' => '业务员提成被品牌保底 ' . $floorPct . '% 限额：应发 '
                         . $this->centsToYuan($wantCapped) . ' 元 → 实发 ' . $this->centsToYuan($staffCents)
                         . ' 元（商户留存不低于 ' . $this->centsToYuan($floorCents) . ' 元）'];
             }
@@ -1401,7 +1401,7 @@ class MeishidaProfitV2CalcRepository
             }
             if (!$targets) {
                 $skips[] = ['rule_id' => (int)$rule['rule_id'], 'reason' => 'no_subject',
-                    'message' => '规则命中的角色本单无归因主体，余额回商户段'];
+                    'message' => '规则命中的角色本单无归因主体，余额回品牌段'];
                 continue;
             }
             if (count($targets) > 1) {
@@ -1755,7 +1755,7 @@ class MeishidaProfitV2CalcRepository
         // P1 T9 灰度门闸：白名单商户才走 v2；其余返回 out_of_scope 由监听器走旧链路
         if (!$this->merchantInGrayScope((int)($order['mer_id'] ?? 0))) {
             return ['order_id' => $orderId, 'status' => 'out_of_scope', 'mer_id' => (int)$order['mer_id'],
-                'message' => '商户不在灰度白名单（' . self::GRAY_WHITELIST_KEY . '）'];
+                'message' => '品牌不在灰度白名单（' . self::GRAY_WHITELIST_KEY . '）'];
         }
         $calc = $this->calculate($order);
         if ($dryRun) {

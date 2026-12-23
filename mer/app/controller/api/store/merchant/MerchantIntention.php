@@ -56,7 +56,7 @@ class MerchantIntention extends BaseController
 
         // 检查商户入驻功能是否开启
         if (!systemConfig('mer_intention_open')) {
-            return app('json')->fail('未开启商户入驻');
+            return app('json')->fail('未开启品牌入驻');
         }
 
         // 如果用户已登录，记录用户ID
@@ -69,7 +69,7 @@ class MerchantIntention extends BaseController
 
         // 检查商户名称是否已存在
         if ($make->fieldExists('mer_name', $data['mer_name'])) {
-            throw new ValidateException('商户名称已存在，不可申请');
+            throw new ValidateException('品牌名称已存在，不可申请');
         }
 
         // 检查申请电话是否已存在
@@ -92,8 +92,8 @@ class MerchantIntention extends BaseController
         SwooleTaskService::admin('notice', [
             'type' => 'new_intention',
             'data' => [
-                'title' => '商户入驻申请',
-                'message' => '您有一个新的商户入驻申请',
+                'title' => '品牌入驻申请',
+                'message' => '您有一个新的品牌入驻申请',
                 'id' => $intention->mer_intention_id
             ]
         ]);
@@ -122,7 +122,7 @@ class MerchantIntention extends BaseController
 
         // 检查商户入驻功能是否开启
         if (!systemConfig('mer_intention_open')) {
-            return app('json')->fail('未开启商户入驻');
+            return app('json')->fail('未开启品牌入驻');
         }
 
         // 重新提交生成新记录，原申请保留为审核历史。
@@ -133,8 +133,8 @@ class MerchantIntention extends BaseController
         SwooleTaskService::admin('notice', [
             'type' => 'new_intention',
             'data' => [
-                'title' => '商户入驻申请',
-                'message' => '您有一个新的商户入驻申请',
+                'title' => '品牌入驻申请',
+                'message' => '您有一个新的品牌入驻申请',
                 'id' => $newId
             ]
         ]);
@@ -234,7 +234,7 @@ class MerchantIntention extends BaseController
         // 如果验证码验证失败，则抛出异常
         // if (!$check) throw new ValidateException('验证码不正确');
         // 校验商户分类是否存在
-        if (!app()->make(MerchantCategoryRepository::class)->get($data['merchant_category_id'])) throw new ValidateException('商户分类不存在');
+        if (!app()->make(MerchantCategoryRepository::class)->get($data['merchant_category_id'])) throw new ValidateException('品牌分类不存在');
         app()->make(MerchantQualificationRepository::class)->validateApplicationImages(
             (int)$data['merchant_category_id'],
             (array)$data['platform_category'],

@@ -308,30 +308,30 @@ class MerchantRepository extends BaseRepository
         // 定义表单的验证规则和字段
         $rule = [
             // 商户名称字段
-            Elm::input('mer_name', '商户名称：')->placeholder('请输入商户名称')->required('请输入商户名称'),
+            Elm::input('mer_name', '商户名称：')->placeholder('请输入品牌名称')->required('请输入品牌名称'),
             // 商户分类字段，通过仓库获取所有选项
             Elm::select('category_id', '商户分类：')->options(function () use ($make) {
                 return $make->allOptions();
-            })->placeholder('请选择商户分类')->requiredNum('请选择商户分类'),
+            })->placeholder('请选择品牌分类')->requiredNum('请选择品牌分类'),
 
             // 商户类型字段，根据是否为保证金商户决定是否禁用
             Elm::select('type_id', '店铺类型：')->disabled($is_margin)->options($options)->requiredNum('请选择店铺类型')->col(12)->control($margin)->placeholder('请选择店铺类型'),
 
 
             // 商户账号字段，如果$id不为null，则禁用并设置为必填
-            Elm::input('mer_account', '商户账号：')->placeholder('请输入商户账号')->required('请输入商户账号')->disabled(!is_null($id))->required(!is_null($id)),
+            Elm::input('mer_account', '商户账号：')->placeholder('请输入品牌账号')->required('请输入品牌账号')->disabled(!is_null($id))->required(!is_null($id)),
             // 登录密码字段，同上
             Elm::password('mer_password', '登录密码：')->placeholder('请输入登陆密码')->required('请输入登陆密码')->disabled(!is_null($id))->required(!is_null($id)),
             // 商户姓名字段
-            Elm::input('real_name', '商户姓名：')->placeholder('请输入商户姓名'),
+            Elm::input('real_name', '商户姓名：')->placeholder('请输入品牌姓名'),
             // 商户手机号字段
-            Elm::input('mer_phone', '商户手机号：')->col(12)->placeholder('请输入商户手机号')->required('请输入商户手机号'),
+            Elm::input('mer_phone', '商户手机号：')->col(12)->placeholder('请输入品牌手机号')->required('请输入品牌手机号'),
             // 手续费字段
             Elm::number('commission_rate', '手续费(%)：')->col(12),
             // 商户关键字字段
-            Elm::input('mer_keyword', '商户关键字：')->placeholder('请输入商户关键字')->col(12),
+            Elm::input('mer_keyword', '商户关键字：')->placeholder('请输入品牌关键字')->col(12),
             // 商户地址字段
-            Elm::input('mer_address', '商户地址：')->placeholder('请输入商户地址'),
+            Elm::input('mer_address', '商户地址：')->placeholder('请输入品牌地址'),
             // 微信分账商户号字段
             Elm::input('sub_mchid', '微信分账商户号：')->placeholder('请输入微信分账商户号'),
             // 备注字段
@@ -354,7 +354,7 @@ class MerchantRepository extends BaseRepository
 
         // 设置表单的验证规则和数据
         $form->setRule($rule);
-        return $form->setTitle(is_null($id) ? '添加商户' : '编辑商户')->formData($formData);
+        return $form->setTitle(is_null($id) ? '添加品牌' : '编辑品牌')->formData($formData);
     }
 
     /**
@@ -441,7 +441,7 @@ class MerchantRepository extends BaseRepository
     {
         // 检查商家名称是否已存在
         if ($this->fieldExists('mer_name', $data['mer_name']))
-            throw new ValidateException('商户名已存在');
+            throw new ValidateException('品牌名已存在');
 
         // 验证手机号格式是否正确
         if ($data['mer_phone'] && isPhone($data['mer_phone']))
@@ -453,7 +453,7 @@ class MerchantRepository extends BaseRepository
 
         // 检查商家分类是否存在
         if (!$data['category_id'] || !$merchantCategoryRepository->exists($data['category_id']))
-            throw new ValidateException('商户分类不存在');
+            throw new ValidateException('品牌分类不存在');
 
         // 检查管理员账号是否已存在
         if ($adminRepository->fieldExists('account', $data['mer_account']))
@@ -599,12 +599,12 @@ class MerchantRepository extends BaseRepository
     {
         $merchant = $this->dao->get($id);
         if (!$merchant) {
-            throw new ValidateException('商户信息不存在，请检查');
+            throw new ValidateException('品牌信息不存在，请检查');
         }
         $merLat = $merchant['lat'];
         $merLong = $merchant['long'];
         if (!$merLat || !$merLong) {
-            throw new ValidateException('商户未设置位置信息，无法获取距离');
+            throw new ValidateException('品牌未设置位置信息，无法获取距离');
         }
         $distance = getDistance($params['latitude'], $params['longitude'], $merLat, $merLong);
         if ($distance < 0.9) {
@@ -646,7 +646,7 @@ class MerchantRepository extends BaseRepository
         // 通过API获取商家信息，并隐藏部分敏感字段
         $merchant = $this->dao->apiGetOne($id);
         if(!$merchant) {
-            throw new ValidateException('商户信息不存在，请检查');
+            throw new ValidateException('品牌信息不存在，请检查');
         }
 
         $merchant = $merchant->hidden([
@@ -854,7 +854,7 @@ class MerchantRepository extends BaseRepository
         ]);
 
         // 设置表单的标题为“删除商户”
-        return $form->setTitle( '删除商户');
+        return $form->setTitle( '删除品牌');
     }
 
     /**
@@ -945,7 +945,7 @@ class MerchantRepository extends BaseRepository
                 'link_id' => ($orderType === 'order' ? 1 : 2) . $orderId, // 根据订单类型组合链接ID
                 'mer_id' => $merId, // 商户ID
                 'status' => 0, // 资金变动状态，0表示冻结
-                'title' => '商户冻结余额', // 资金变动标题
+                'title' => '品牌冻结余额', // 资金变动标题
                 'number' => $money, // 资金变动金额
                 'mark' => '商户冻结余额', // 资金变动备注
                 'balance' => 0 // 新的余额，此处设置为0，因为是冻结资金
@@ -1035,7 +1035,7 @@ class MerchantRepository extends BaseRepository
                     'link_id' => $link_id,
                     'mer_id' => $merId,
                     'status' => 1,
-                    'title' => '商户冻结余额退款',
+                    'title' => '品牌冻结余额退款',
                     'number' => $money,
                     'mark' => '商户冻结余额退款',
                     'balance' => 0
@@ -1050,7 +1050,7 @@ class MerchantRepository extends BaseRepository
                 'link_id' => $link_id,
                 'mer_id' => $merId,
                 'status' => 1,
-                'title' => '商户冻结余额退款',
+                'title' => '品牌冻结余额退款',
                 'number' => $money,
                 'mark' => '商户冻结余额退款',
                 'balance' => 0
@@ -1105,7 +1105,7 @@ class MerchantRepository extends BaseRepository
                     'link_id' => $order->order_id,
                     'mer_id' => $order->mer_id,
                     'status' => 0,
-                    'title' => '商户待解冻余额',
+                    'title' => '品牌待解冻余额',
                     'number' => $money,
                     'mark' => '交易完成,商户待解冻余额' . floatval($money) . '元',
                     'balance' => 0
@@ -1172,7 +1172,7 @@ class MerchantRepository extends BaseRepository
         $merchant = $this->dao->get($id);
         // 检查商户是否有保证金可扣，如果没有则抛出异常
         if ($merchant->is_margin !== 10) {
-            throw new ValidateException('商户无保证金可扣');
+            throw new ValidateException('品牌无保证金可扣');
         }
         // 创建表单，并设置表单的提交URL
         $form = Elm::createForm(Route::buildUrl('systemMarginSet')->build());
@@ -1232,7 +1232,7 @@ class MerchantRepository extends BaseRepository
 
         // 检查商户是否已支付保证金，如果不是则抛出异常
         if ($merechant->is_margin !== 10) {
-            throw new ValidateException('商户未支付保证金或已申请退款');
+            throw new ValidateException('品牌未支付保证金或已申请退款');
         }
 
         // 确保要扣除的保证金数额不小于0，小于0则抛出异常
@@ -1327,7 +1327,7 @@ class MerchantRepository extends BaseRepository
         $merchant = $this->dao->get($id);
 
         // 检查商户的保证金状态，如果不在待缴状态（1）或已缴纳状态（10），则抛出异常
-        if (!in_array($merchant->is_margin,[1,10])) throw new ValidateException('商户无待缴保证金');
+        if (!in_array($merchant->is_margin,[1,10])) throw new ValidateException('品牌无待缴保证金');
 
         // 根据商户的保证金状态，计算待缴保证金金额
         if ($merchant->is_margin == 10)  {
@@ -1347,25 +1347,25 @@ class MerchantRepository extends BaseRepository
         $form->setRule([
             [
                 'type' => 'span',
-                'title' => '商户名称：',
+                'title' => '品牌名称：',
                 'native' => false,
                 'children' => [(string) $merchant->mer_name]
             ],
             [
                 'type' => 'span',
-                'title' => '商户ID：',
+                'title' => '品牌ID：',
                 'native' => false,
                 'children' => [(string) $merchant->mer_id]
             ],
             [
                 'type' => 'span',
-                'title' => '商户保证金额度：',
+                'title' => '品牌保证金额度：',
                 'native' => false,
                 'children' => [(string) $merchant->ot_margin]
             ],
             [
                 'type' => 'span',
-                'title' => '商户剩余保证金：',
+                'title' => '品牌剩余保证金：',
                 'native' => false,
                 'children' => [(string) $_number]
             ],
@@ -1399,13 +1399,13 @@ class MerchantRepository extends BaseRepository
     public function localMarginSet($id, $data)
     {
         $merchant = $this->dao->get($id);
-        if (!$merchant) throw new ValidateException('商户不存在');
+        if (!$merchant) throw new ValidateException('品牌不存在');
 
         if (!$data['status']) {
             $merchant->mark = $data['mark'];
             $merchant->save();
         } else {
-            if (!in_array($merchant->is_margin,[1,10])) throw new ValidateException('商户无待缴保证金');
+            if (!in_array($merchant->is_margin,[1,10])) throw new ValidateException('品牌无待缴保证金');
             if ($data['number'] < 0) throw new ValidateException('缴纳保证金额有误：'.$data['number']);
             $storeOrderRepository =  app()->make(StoreOrderRepository::class);
             $userBillRepository = app()->make(UserBillRepository::class);

@@ -465,7 +465,7 @@ class AdminReviewRepository
         $fromMer = (int)$bind['mer_id'];
         if ($merId > 0) {
             $staff = Db::name(self::STAFF)->where('mer_id', $merId)->where('uid', $newStaffUid)->where('is_del', 0)->find();
-            if (!$staff) throw new ValidateException('新的归属人不是该商户员工');
+            if (!$staff) throw new ValidateException('新的归属人不是该品牌员工');
         } else {
             $ps = Db::name(self::PLATFORM)->where('uid', $newStaffUid)->where('status', 1)->find();
             if (!$ps) throw new ValidateException('新的归属人不是平台业务员');

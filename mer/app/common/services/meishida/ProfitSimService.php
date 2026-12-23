@@ -724,8 +724,8 @@ class ProfitSimService
             'message' => '平台段 ' . ProfitSimRules::fmtNum($ratios['platform'] ?? 0) . '%（区间 10–20%）、渠道段 '
                 . ProfitSimRules::fmtNum($ratios['channel'] ?? 0) . '%（区间 10–60%）'
                 . ($hasClamp ? ' → 已触发钳制，请核对覆盖值' : ' → 在区间内')];
-        $checks[] = ['code' => 'merchant_floor', 'label' => '商户保底 10%', 'ok' => !$hasFloorGuard && !$hasOverflow,
-            'message' => '平台段+渠道段 ≤ 100% − 商户保底 10%；业务员提成不得击穿商户保底'
+        $checks[] = ['code' => 'merchant_floor', 'label' => '品牌保底 10%', 'ok' => !$hasFloorGuard && !$hasOverflow,
+            'message' => '平台段+渠道段 ≤ 100% − 品牌保底 10%；业务员提成不得击穿品牌保底'
                 . (($hasFloorGuard || $hasOverflow) ? ' → 已触发保底/压缩告警' : ' → 未触发')];
         $checks[] = ['code' => 'total_le_100', 'label' => '合计比例 ≤ 100%', 'ok' => ((float)($ratios['platform'] ?? 0) + (float)($ratios['channel'] ?? 0)) <= 90.0001,
             'message' => '平台段 ' . ProfitSimRules::fmtNum($ratios['platform'] ?? 0) . '% + 渠道段 '

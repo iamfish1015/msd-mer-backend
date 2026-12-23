@@ -38,7 +38,7 @@ class V6MerchantAuthMiddleware
         $tokenMerId = (int)($data['mer_id'] ?? 0);
 
         if ($guard !== 'merchant' || $adminId <= 0) {
-            return V6Support::err(403, 'WRONG_SCOPE', '该账号不属于商户端，请使用商户账号登录', ['missing' => 'scope.merchant']);
+            return V6Support::err(403, 'WRONG_SCOPE', '该账号不属于品牌端，请使用品牌账号登录', ['missing' => 'scope.merchant']);
         }
 
         /** @var V6MerchantContextService $ctxSvc */
@@ -47,7 +47,7 @@ class V6MerchantAuthMiddleware
         if (empty($ctx['ok'])) {
             $err = (string)($ctx['error'] ?? '');
             if ($err === 'merchant_admin_not_found' || $err === 'merchant_not_found') {
-                return V6Support::unauthorized('账号不存在或商户已停用');
+                return V6Support::unauthorized('账号不存在或品牌已停用');
             }
             return V6Support::err(503, 'DEPENDENCY_UNAVAILABLE', '身份服务暂不可用');
         }

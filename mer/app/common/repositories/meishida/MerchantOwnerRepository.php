@@ -76,9 +76,9 @@ class MerchantOwnerRepository
     public function save(array $data): array
     {
         $merId = (int)($data['mer_id'] ?? 0);
-        if ($merId <= 0) throw new ValidateException('商户 ID 必填');
+        if ($merId <= 0) throw new ValidateException('品牌 ID 必填');
         if (!Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)->count()) {
-            throw new ValidateException('商户不存在');
+            throw new ValidateException('品牌不存在');
         }
 
         $ownerType = (string)($data['owner_type'] ?? '');
@@ -112,7 +112,7 @@ class MerchantOwnerRepository
                 return ['owner_id' => (int)$current['owner_id'], 'updated' => true, 'transferred' => false];
             }
             $reason = trim((string)($data['transfer_reason'] ?? ''));
-            if ($reason === '') throw new ValidateException('转移商户归属必须填写原因');
+            if ($reason === '') throw new ValidateException('转移品牌归属必须填写原因');
             $remark = $remark ?: $reason;
             Db::name(self::TABLE)->where('owner_id', (int)$current['owner_id'])->update([
                 'status' => 0, 'effective_to' => date('Y-m-d'), 'update_time' => $now,

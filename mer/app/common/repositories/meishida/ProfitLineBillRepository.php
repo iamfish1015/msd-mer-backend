@@ -945,7 +945,7 @@ class ProfitLineBillRepository
                     'merchant_rate' => null,
                     'merchant_gross_per_100' => null,
                     'source_text' => '未设合作线',
-                    'hint' => '合作线未设置，联系商户/平台',
+                    'hint' => '合作线未设置，联系品牌/平台',
                 ];
             }
         }

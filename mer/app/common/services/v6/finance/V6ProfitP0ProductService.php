@@ -123,7 +123,7 @@ class V6ProfitP0ProductService
         if ($period === '') $period = date('Y-m');
         $merId = (int)($in['mer_id'] ?? 0);
         if ($merId <= 0) {
-            throw ProfitP0Caliber::err('PARAM_INVALID', '缺少 mer_id（商品口径按商户隔离）', 400, 'mer_id');
+            throw ProfitP0Caliber::err('PARAM_INVALID', '缺少 mer_id（商品口径按品牌隔离）', 400, 'mer_id');
         }
         $ps = $this->repo->productSummary(['period' => $period, 'mer_id' => $merId]);
         $totals = (array)$ps['totals'];

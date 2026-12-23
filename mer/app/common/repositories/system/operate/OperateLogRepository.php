@@ -137,7 +137,7 @@ class OperateLogRepository extends BaseRepository
                 ['label' => '店铺开启关闭', 'value' => self::MERCHANT_EDIT_AUDIT_STATUS],
             ],
             self::MERCHANT_OPERATE => [
-                ['label' => '商户创建', 'value' => self::PLATFORM_CREATE_MERCHANT],
+                ['label' => '品牌创建', 'value' => self::PLATFORM_CREATE_MERCHANT],
                 ['label' => '编辑:手续费变化', 'value' => self::PLATFORM_EDIT_MERCHANT_COMMISSION],
                 ['label' => '编辑:审核权限变化', 'value' => self::PLATFORM_EDIT_MERCHANT_AUDIT_AUTH],
                 ['label' => '编辑:店铺开启关闭', 'value' => self::PLATFORM_EDIT_MERCHANT_AUDIT_STATUS],

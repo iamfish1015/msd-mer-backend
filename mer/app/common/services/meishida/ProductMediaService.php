@@ -196,7 +196,7 @@ class ProductMediaService
         $m = Db::name('merchant')->where('mer_id', $merId)
             ->field('mer_id,is_del,status,mer_state')->find();
         if (!$m || (int)$m['is_del'] === 1 || (int)$m['status'] !== 1 || (int)$m['mer_state'] !== 1) {
-            throw new ValidateException('商户不存在或已停用');
+            throw new ValidateException('品牌不存在或已停用');
         }
     }
 

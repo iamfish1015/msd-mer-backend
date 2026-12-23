@@ -19,10 +19,10 @@ class MerchantWorkbenchRepository
     /** 工作台概览：KPI + 待办 + 快捷入口 + 资料提示 */
     public function overview(int $merId): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         $merchant = Db::name('merchant')->where('mer_id', $merId)->where('is_del', 0)
             ->field('mer_id,mer_name,mer_avatar,service_phone,mer_info,create_time')->find();
-        if (!$merchant) throw new ValidateException('商户不存在');
+        if (!$merchant) throw new ValidateException('品牌不存在');
 
         $ext = Db::name(self::EXT)->where('mer_id', $merId)->find() ?: [];
         $certLevel = (int)($ext['cert_level'] ?? 0);
@@ -57,7 +57,7 @@ class MerchantWorkbenchRepository
             ],
             [
                 'key' => 'after_sale', 'label' => '售后待审核', 'count' => $afterSalePending,
-                'link' => '', 'hint' => '请在小程序「商家工作台 → 售后审核」处理',
+                'link' => '', 'hint' => '请在小程序「品牌工作台 → 售后审核」处理',
             ],
             [
                 'key' => 'kefu', 'label' => '客服未读', 'count' => $kefuUnread,
@@ -75,7 +75,7 @@ class MerchantWorkbenchRepository
             ['key' => 'refund', 'label' => '退款单', 'desc' => '原生退款处理', 'link' => '/merchant/order/refund', 'icon' => '退'],
             ['key' => 'statistic', 'label' => '经营统计', 'desc' => '订单 / 商品分析', 'link' => '/merchant/statistic/order', 'icon' => '统'],
             ['key' => 'coupon', 'label' => '优惠券', 'desc' => '发券 / 用量', 'link' => '/merchant/marketing/coupon/list', 'icon' => '券'],
-            ['key' => 'seckill', 'label' => '秒杀', 'desc' => '本店秒杀活动', 'link' => '/merchant/marketing/seckill/store_seckill/list', 'icon' => '秒'],
+            ['key' => 'seckill', 'label' => '秒杀', 'desc' => '本品牌秒杀活动', 'link' => '/merchant/marketing/seckill/store_seckill/list', 'icon' => '秒'],
             ['key' => 'customer', 'label' => '客户管理', 'desc' => '客户 / 标签', 'link' => '/merchant/user/list', 'icon' => '客'],
             ['key' => 'store', 'label' => '店铺设置', 'desc' => '资料 / 资质 / 冷链', 'link' => '/merchant/systemForm/modifyStoreInfo', 'icon' => '店'],
             ['key' => 'service', 'label' => '客服设置', 'desc' => '客服账号 / 常用语', 'link' => '/merchant/config/service', 'icon' => '服'],
@@ -111,7 +111,7 @@ class MerchantWorkbenchRepository
     /** 近 N 日订单/GMV 趋势（按支付时间归期） */
     public function trend(int $merId, int $days = 7): array
     {
-        if ($merId <= 0) throw new ValidateException('商户参数错误');
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
         $days = max(1, min(30, $days));
         $start = date('Y-m-d', strtotime('-' . ($days - 1) . ' days'));
         $rows = $this->paidOrders($merId)

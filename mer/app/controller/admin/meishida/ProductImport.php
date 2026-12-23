@@ -47,7 +47,7 @@ class ProductImport extends BaseController
     {
         $merId = (int)$this->request->param('mer_id', 0);
         if ($merId <= 0) {
-            throw new ValidateException('请选择归属商户（mer_id）');
+            throw new ValidateException('请选择归属品牌（mer_id）');
         }
         $input = $this->readInput();
         $result = $this->service->importRows($input['rows'], $merId);

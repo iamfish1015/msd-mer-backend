@@ -83,19 +83,19 @@ class MeishidaCommissionRepository
             $existing = $this->findPool($poolId, $merId);
             $targetMerId = (int)$existing['mer_id'];
             if ($isPlatform && !empty($data['mer_id']) && (int)$data['mer_id'] !== $targetMerId) {
-                throw new ValidateException('不允许修改佣金池所属商户');
+                throw new ValidateException('不允许修改佣金池所属品牌');
             }
         } else {
             $targetMerId = $isPlatform ? (int)($data['mer_id'] ?? 0) : $merId;
         }
-        if ($targetMerId <= 0) throw new ValidateException('商户参数错误');
-        if (!$isPlatform && $targetMerId !== $merId) throw new ValidateException('无权操作其他商户');
+        if ($targetMerId <= 0) throw new ValidateException('品牌参数错误');
+        if (!$isPlatform && $targetMerId !== $merId) throw new ValidateException('无权操作其他品牌');
 
         $productId = (int)($data['product_id'] ?? 0);
         if ($productId <= 0) throw new ValidateException('请选择商品');
         $product = Db::name('store_product')->where('product_id', $productId)->where('is_del', 0)->find();
         if (!$product) throw new ValidateException('商品不存在');
-        if ((int)$product['mer_id'] !== $targetMerId) throw new ValidateException('商品不属于该商户');
+        if ((int)$product['mer_id'] !== $targetMerId) throw new ValidateException('商品不属于该品牌');
         if ($sku !== '' && !Db::name('store_product_attr_value')->where('product_id', $productId)
                 ->where('unique', $sku)->count()) {
             throw new ValidateException('SKU 不存在或不属于该商品');

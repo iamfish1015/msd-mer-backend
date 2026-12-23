@@ -104,7 +104,7 @@ class MerchantCustomerRepository
         $stats = $this->visitStats($merId, $uid, $since90, $since30);
         $order = $this->orderStats($merId, $uid);
         if ($stats['visit_count'] <= 0 && $order['order_count'] <= 0) {
-            throw new ValidateException('客户不存在或与本店无往来');
+            throw new ValidateException('客户不存在或与本品牌无往来');
         }
 
         $user = Db::name('user')->where('uid', $uid)->field('uid,nickname,avatar,customer_type')->find() ?: [];
@@ -168,7 +168,7 @@ class MerchantCustomerRepository
             ->where('v.uid', $uid)->where('v.type', 'product')
             ->where('p.mer_id', $merId)->where('p.is_del', 0)->count();
         if ($visitCount <= 0 && $order['order_count'] <= 0) {
-            throw new ValidateException('客户不存在或与本店无往来');
+            throw new ValidateException('客户不存在或与本品牌无往来');
         }
 
         $id = (int)Db::name(self::NOTE)->insertGetId([

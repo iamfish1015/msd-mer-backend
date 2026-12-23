@@ -277,6 +277,12 @@ class V6OrderService
         if (!empty($params['delivery_type'])) {
             $q->where('o.delivery_type', (string)$params['delivery_type']);
         }
+        // 2026-12-23 B1：配送方式多选（商户「配送单」页 = delivery_type[]=2,5 这类）
+        //   列是 varchar(32)，所以按**字符串**比较——用 int 会让 MySQL 把整列隐式转成数字，索引失效
+        $dtList = array_values(array_unique(array_filter(array_map('intval', (array)($params['delivery_type_list'] ?? [])))));
+        if ($dtList) {
+            $q->whereIn('o.delivery_type', array_map('strval', $dtList));
+        }
     }
 
     private function fields(): string

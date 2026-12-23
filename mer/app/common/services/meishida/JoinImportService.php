@@ -500,7 +500,7 @@ class JoinImportService
         }
         $result = json_decode((string)($task['result_json'] ?? '{}'), true) ?: [];
         if (!empty($result['mixed']['suspected'])) {
-            throw new ValidateException('识别到多个不同营业执照，疑似多个商户混包，请拆分后重新上传');
+            throw new ValidateException('识别到多个不同营业执照，疑似多个品牌混包，请拆分后重新上传');
         }
         $mode = (string)($input['mode'] ?? '');
         if (!in_array($mode, ['new', 'update'], true)) {
@@ -1389,7 +1389,7 @@ class JoinImportService
     private function validateFields(array $fields): void
     {
         if ($fields['mer_name'] === '') {
-            throw new ValidateException('请填写店铺/公司名称（或先选择归属商户）');
+            throw new ValidateException('请填写店铺/公司名称（或先选择归属品牌）');
         }
         // 联系人/手机号可后补；填了才校验格式（2026-12-10 起不阻断分批录入）
         if ($fields['phone'] !== '' && !preg_match('/^1[3-9]\d{9}$/', $fields['phone'])) {

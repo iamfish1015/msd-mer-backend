@@ -165,7 +165,7 @@ class GroupRepository extends BaseRepository
             // 选择后台类型字段，是一个下拉列表，必须选择。
             Elm::select('user_type', '后台类型：', 0)->options([
                 ['label' => '总后台配置', 'value' => 0],
-                ['label' => '商户后台配置', 'value' => 1],
+                ['label' => '品牌后台配置', 'value' => 1],
             ])->placeholder('请选择后台类型')->requiredNum('请选择后台类型'),
             // 输入组合数据名称字段，必须输入。
             Elm::input('group_name', '组合数据名称：')->placeholder('请输入组合数据名称')->required('请输入组合数据名称'),

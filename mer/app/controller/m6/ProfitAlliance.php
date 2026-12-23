@@ -35,7 +35,7 @@ class ProfitAlliance extends BaseController
     {
         $merId = (int)$this->request->merId();
         if ($merId <= 0) {
-            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定商户');
+            return V6Support::err(403, 'MERCHANT_REQUIRED', '未绑定品牌');
         }
         try {
             $res = app()->make(ProfitAllianceService::class)->myAlliance($merId);
@@ -58,7 +58,7 @@ class ProfitAlliance extends BaseController
     {
         $merId = (int)$this->request->merId();
         if ($merId <= 0) {
-            return json(V6WriteSupport::errBody(403, 'MERCHANT_REQUIRED', '未绑定商户'), 403);
+            return json(V6WriteSupport::errBody(403, 'MERCHANT_REQUIRED', '未绑定品牌'), 403);
         }
         $ctx = $this->ctx($merId);
         if (empty($ctx['is_owner'])) {

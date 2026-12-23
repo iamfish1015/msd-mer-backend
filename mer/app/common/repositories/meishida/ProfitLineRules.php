@@ -656,7 +656,7 @@ class ProfitLineRules
                 case self::LINE_STATUS_LINE_MISSING:
                     return ['type' => 'line_missing', 'text' => '未设合作线·待核对'];
                 case self::LINE_STATUS_NOT_BOUND:
-                    return ['type' => 'distributor_not_bound', 'text' => '非本店职人·待核对'];
+                    return ['type' => 'distributor_not_bound', 'text' => '非本品牌职人·待核对'];
             }
             return ['type' => 'natural', 'text' => '自然单（不扣佣）'];
         }

@@ -92,7 +92,7 @@ class LogisticsNodeController extends BaseController
         }
         $merId = (int)($order['mer_id'] ?? 0);
         if ($merId <= 0) {
-            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '订单归属商户无效，无法打卡');
+            throw new LogisticsException(LogisticsErrorCode::ROLE_DENIED, '订单归属品牌无效，无法打卡');
         }
         return [
             'role' => 'courier',

@@ -232,7 +232,7 @@ class BetaApplyAdminRepository
                 'mer_name' => (string)Db::name('merchant')->where('mer_id', (int)$row['mer_id'])->value('mer_name'),
                 'mer_account' => (string)$row['phone'],
                 'mer_password' => '',
-                'message' => '该申请已开通商户（#' . (int)$row['mer_id'] . '），未重复创建',
+                'message' => '该申请已开通品牌（#' . (int)$row['mer_id'] . '），未重复创建',
             ];
         }
 
@@ -245,7 +245,7 @@ class BetaApplyAdminRepository
             $status = 1;
         }
         if (!in_array($status, [0, 1], true)) {
-            throw new ValidateException('当前状态不能通过（需补件/已驳回请让商户重新提交后再审）');
+            throw new ValidateException('当前状态不能通过（需补件/已驳回请让品牌重新提交后再审）');
         }
 
         if ($fast) {
@@ -257,16 +257,16 @@ class BetaApplyAdminRepository
 
         $uid = (int)$row['uid'];
         $phone = (string)$row['phone'];
-        if ($uid <= 0) throw new ValidateException('该资料未绑定账号，请让商户先登录后重新提交');
+        if ($uid <= 0) throw new ValidateException('该资料未绑定账号，请让品牌先登录后重新提交');
         $user = Db::name(self::USER_TABLE)->where('uid', $uid)->field('uid,phone,status')->find();
         if (!$user || (string)$user['phone'] !== $phone) {
-            throw new ValidateException('账号与资料手机号不一致，请让商户重新登录提交');
+            throw new ValidateException('账号与资料手机号不一致，请让品牌重新登录提交');
         }
         if ((int)$user['status'] !== 1) throw new ValidateException('该账号已停用');
 
         $merName = trim((string)($input['mer_name'] ?? ''));
         $merName = mb_substr($merName !== '' ? $merName : (string)$row['mer_name'], 0, 30);
-        if ($merName === '') throw new ValidateException('商户名称不能为空');
+        if ($merName === '') throw new ValidateException('品牌名称不能为空');
 
         $now = date('Y-m-d H:i:s');
 
@@ -307,7 +307,7 @@ class BetaApplyAdminRepository
                 'fast' => $fast,
             ]);
             $this->writeTimeline($id, (int)$row['uid'], 'approve', $adminAccount, ['mer_id' => $merId, 'mode' => 'update_existing', 'fast' => $fast]);
-            $this->notifyResult($row, '已通过', '该手机号已有商户（#' . $merId . '），已更新现有商户资料，登录账号：' . $phone, true);
+            $this->notifyResult($row, '已通过', '该手机号已有品牌（#' . $merId . '），已更新现有品牌资料，登录账号：' . $phone, true);
             return [
                 'id' => $id,
                 'already' => false,
@@ -320,7 +320,7 @@ class BetaApplyAdminRepository
             ];
         }
         if (Db::name('meishida_merchant_staff')->where('uid', $uid)->where('is_del', 0)->count()) {
-            throw new ValidateException('该账号已绑定其他商户');
+            throw new ValidateException('该账号已绑定其他品牌');
         }
 
         $categoryId = max(1, (int)($input['merchant_category_id'] ?? 1));
@@ -360,7 +360,7 @@ class BetaApplyAdminRepository
                 'mode' => 'intention_backfill',
             ]);
             $this->writeTimeline($id, (int)$row['uid'], 'approve', $adminAccount, ['mer_id' => $merId]);
-            $this->notifyResult($row, '已通过', '已开通商户（#' . $merId . '），登录账号：' . $phone, false);
+            $this->notifyResult($row, '已通过', '已开通品牌（#' . $merId . '），登录账号：' . $phone, false);
             return [
                 'id' => $id,
                 'already' => false,
@@ -369,7 +369,7 @@ class BetaApplyAdminRepository
                 'mer_account' => $phone,
                 'mer_password' => '',
                 'mer_name' => $merName,
-                'message' => '商户已开通（初始密码仅在首次开通成功时返回一次，请在平台后台重置密码）',
+                'message' => '品牌已开通（初始密码仅在首次开通成功时返回一次，请在平台后台重置密码）',
             ];
         }
 
@@ -441,7 +441,7 @@ class BetaApplyAdminRepository
                 'fast' => $fast,
             ]);
             $this->writeTimeline($id, (int)$row['uid'], 'approve', $adminAccount, ['mer_id' => $merId, 'fast' => $fast]);
-            $this->notifyResult($row, '已通过', '已开通商户（#' . $merId . '），可进入商户工作台完善店铺资料与商品；登录账号：' . (string)$result['mer_account'], false);
+            $this->notifyResult($row, '已通过', '已开通品牌（#' . $merId . '），可进入品牌工作台完善店铺资料与商品；登录账号：' . (string)$result['mer_account'], false);
 
             return [
                 'id' => $id,
@@ -473,13 +473,13 @@ class BetaApplyAdminRepository
     {
         $row = Db::name(self::TABLE)->where('id', $id)->where('is_del', 0)->find();
         if (!$row) throw new ValidateException('入驻申请不存在');
-        if ((int)$row['mer_id'] > 0) throw new ValidateException('该申请已开通商户，不能驳回（如需停业请走商户下线流程）');
+        if ((int)$row['mer_id'] > 0) throw new ValidateException('该申请已开通品牌，不能驳回（如需停业请走品牌下线流程）');
         $status = (int)$row['status'];
         if (!in_array($status, [0, 1, 3], true)) {
             throw new ValidateException('当前状态不能驳回');
         }
         $reason = mb_substr(trim($reason), 0, 500);
-        if (mb_strlen($reason) < 4) throw new ValidateException('请填写驳回原因（至少 4 个字），商户端可见');
+        if (mb_strlen($reason) < 4) throw new ValidateException('请填写驳回原因（至少 4 个字），品牌端可见');
 
         $now = date('Y-m-d H:i:s');
         Db::name(self::TABLE)->where('id', $id)->update([
@@ -498,7 +498,7 @@ class BetaApplyAdminRepository
             'status' => 4,
             'status_text' => self::STATUS_MAP[4],
             'reason' => $reason,
-            'message' => '已驳回，商户端可见原因并可重新提交',
+            'message' => '已驳回，品牌端可见原因并可重新提交',
         ];
     }
 
@@ -511,13 +511,13 @@ class BetaApplyAdminRepository
     {
         $row = Db::name(self::TABLE)->where('id', $id)->where('is_del', 0)->find();
         if (!$row) throw new ValidateException('入驻申请不存在');
-        if ((int)$row['mer_id'] > 0) throw new ValidateException('已开通商户不能退回，请使用商户下线流程');
+        if ((int)$row['mer_id'] > 0) throw new ValidateException('已开通品牌不能退回，请使用品牌下线流程');
         $status = (int)$row['status'];
         if (!in_array($status, [0, 1], true)) throw new ValidateException('当前状态不能退回补件（如需重新开始请驳回）');
         if (!in_array($stage, [1, 2, 3], true)) throw new ValidateException('请选择退回阶段');
 
         $reason = mb_substr(trim($reason), 0, 500);
-        if (mb_strlen($reason) < 4) throw new ValidateException('请填写退回说明（至少 4 个字），让商户知道改什么');
+        if (mb_strlen($reason) < 4) throw new ValidateException('请填写退回说明（至少 4 个字），让品牌知道改什么');
 
         $cleanItems = [];
         foreach ((array)$items as $item) {
@@ -553,7 +553,7 @@ class BetaApplyAdminRepository
             'stage' => $stage,
             'items' => $cleanItems,
             'reason' => $reason,
-            'message' => '已退回补件，等待商户补充后重新提交',
+            'message' => '已退回补件，等待品牌补充后重新提交',
         ];
     }
 
@@ -742,7 +742,7 @@ class BetaApplyAdminRepository
             $others = (int)Db::name(self::TABLE)->where('mer_id', $merId)
                 ->where('id', '<>', $id)->where('status', 2)->where('is_del', 0)->count();
             if ($others <= 0) {
-                throw new ValidateException('该申请已开通商户且是该商户唯一有效申请，不能删除；如需停业请走商户下线流程');
+                throw new ValidateException('该申请已开通品牌且是该品牌唯一有效申请，不能删除；如需停业请走品牌下线流程');
             }
         }
         $now = date('Y-m-d H:i:s');
@@ -763,7 +763,7 @@ class BetaApplyAdminRepository
         return [
             'id' => $id,
             'deleted' => 1,
-            'message' => '已删除（记录保留可恢复；不影响已开通商户）',
+            'message' => '已删除（记录保留可恢复；不影响已开通品牌）',
             'mer_id' => $merId,
             'mer_name' => (string)($row['mer_name'] ?? ''),
         ];

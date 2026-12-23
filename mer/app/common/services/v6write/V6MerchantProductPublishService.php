@@ -43,6 +43,8 @@ use app\common\services\meishida\ProductAuditConfig;
 use app\common\services\meishida\MerchantLocalDeliveryService;
 use app\common\services\meishida\ProductMaterialPendingService;
 use app\common\services\meishida\ProductPublishGuardService;
+use app\common\services\meishida\SkuNameService;
+use app\common\services\meishida\SkuUnitService;
 use app\common\services\v6\V6Support;
 use think\exception\ValidateException;
 use think\facade\Db;
@@ -70,14 +72,14 @@ class V6MerchantProductPublishService
         'image' => '商品主图',
     ];
 
-    /** 提交审核前合规必填（与平台闸门同口径：2026-12-20 老板拍板 3 项） */
+    /** 提交审核前合规必填（与平台闸门同口径：2026-12-23 老板口径 3 项） */
     // 2026-12-19 老板口径：产地/生产商改选填（小商户常拿不到），SC/执行标准沿用选填
-    // 2026-12-20 老板拍板：三层同改（本类 + ProductSchemaService + 小程序/PC 页面），提交审核只卡
-    //   净含量/保质期/贮存条件 三项；产地/生产商/SC/执行标准/包装图留空不拦（建议填写）。
+    // 2026-12-20 老板拍板：三层同改（本类 + ProductSchemaService + 小程序/PC 页面）
+    // 2026-12-23 老板最终口径：提交审核只卡 保质期 / 储存温度（贮存条件）两项（包装图改选填，不做提交阻塞）；
+    //   净含量、产地、生产商、SC、执行标准（含产品标准证号）、品种、品牌等全部留空不拦（选填）。
     const COMPLIANCE_REQUIRED = [
-        'net_content' => '净含量',
         'shelf_life' => '保质期',
-        'storage' => '贮存条件',
+        'storage' => '储存温度（贮存条件）',
     ];
 
     /** 合规外部 key → eb_meishida_product_ext 列名 */
@@ -101,6 +103,12 @@ class V6MerchantProductPublishService
 
     /** 待审/已通过时允许改的字段（fail-closed：其它一律 409） */
     const PRICE_STOCK_FIELDS = ['price', 'stock', 'cost', 'skus', 'tiers', 'save_type', 'request_id', 'idempotency_key', 'note'];
+
+    /**
+     * SKU 级可保存字段白名单（2026-12-23 B1：每个规格自己的规格名称 / 售卖单位 / 包装规格）。
+     * 不在此列的 SKU 字段一律忽略（老端多传 weight/ot_price 等不报错、不落库）。
+     */
+    const SKU_PATCH_FIELDS = ['price', 'stock', 'cost', 'sku', 'unit', 'box_spec'];
     /**
      * 「资料类」字段白名单：只有出现在这里的键才视为「改了资料」→ 待审/已通过时 409。
      * 用白名单而不是「payload 里所有键取反」，是因为 TP 会把路由变量（id/controller/action）合并进 param()，
@@ -212,6 +220,7 @@ class V6MerchantProductPublishService
                 'product' => $read['product'],
                 'sku_count' => (int)$read['sku_count'],
                 'tier_count' => (int)$read['tier_count'],
+                'filter_ignored' => $meta['filter_ignored'] ?? [],
                 'compliance_missing' => $this->complianceMissing($read['ext']),
                 'operator' => $this->operatorOut($operator, $identity),
                 'readback' => 1,
@@ -365,6 +374,7 @@ class V6MerchantProductPublishService
                 'product' => $read['product'],
                 'sku_count' => (int)$read['sku_count'],
                 'tier_count' => (int)$read['tier_count'],
+                'filter_ignored' => $meta['filter_ignored'] ?? [],
                 'compliance_missing' => $this->complianceMissing($read['ext']),
                 'cost_pending' => !empty($costPendingFull) ? 1 : 0,
                 'cost_pending_hint' => !empty($costPendingFull) ? '供货价修改需平台审核，审核期间按原供货价结算' : '',
@@ -397,8 +407,14 @@ class V6MerchantProductPublishService
     private function patchPriceStock(array $payload, array $before, int $merId, int $adminId, array $operator, array $identity, array $ctx = []): array
     {
         $pid = (int)$before['product']['product_id'];
+        // 2026-12-23 B1：SKU 级 unit / box_spec（DDL 未上时不写这两列，读侧回退商品级，接口不 500）
+        $unitColsReady = SkuUnitService::available();
         $skuRows = Db::name('store_product_attr_value')->where('product_id', $pid)
-            ->field('value_id,unique,sku,price,cost,stock,is_show')->select()->toArray();
+            ->field('value_id,unique,sku,detail,price,cost,stock,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
+            ->select()->toArray();
+        // 商品级回退值（SKU 未填单位/包装规格时用它，不报错）
+        $productUnitName = (string)($before['product']['unit_name'] ?? '');
+        $productBoxSpec = (string)($before['ext']['box_spec'] ?? '');
         $visible = array_values(array_filter($skuRows, static fn($r) => (int)$r['is_show'] === 1));
         $specType = (int)$before['product']['spec_type'];
         $patch = [];        // 即时生效：售价 / 库存（商品级）
@@ -439,6 +455,10 @@ class V6MerchantProductPublishService
                 $byId[(int)$r['value_id']] = $r;
                 $byUnique[(string)$r['unique']] = $r;
             }
+            // 本次每个 SKU 的最终规格名称（未改则用库中原值），用于「同商品内不得重名」校验
+            $finalSkuName = [];
+            foreach ($skuRows as $r) $finalSkuName[(int)$r['value_id']] = (string)($r['sku'] ?? '');
+            $skuNameTouched = false;
             foreach ($payload['skus'] as $item) {
                 if (!is_array($item)) continue;
                 $vid = (int)($item['value_id'] ?? 0);
@@ -469,13 +489,80 @@ class V6MerchantProductPublishService
                     }
                     $p[$f] = $f === 'stock' ? (int)$item[$f] : round((float)$item[$f], 2);
                 }
-                if ($p) $skuPatch[(int)$row['value_id']] = $p;
+                // ---------- 规格名称 / 售卖单位 / 包装规格（每个规格自己的三列）----------
+                $rowVid = (int)$row['value_id'];
+                $rowLabel = (string)($row['sku'] ?? '') !== '' ? '「' . (string)$row['sku'] . '」' : 'value_id ' . $rowVid;
+                if (array_key_exists('sku', $item)) {
+                    // 2026-12-23 B1：规格名放开自由命名（中文/英文/数字/斜杠/空格…），只挡空名、
+                    // 控制字符、逗号分隔符与超长；重名在下面统一按「第 N 行」指认。
+                    $nameRaw = $item['sku'];
+                    if (is_array($nameRaw) || is_object($nameRaw)) $nameRaw = '';
+                    $nameIn = trim((string)$nameRaw);
+                    $bad = SkuNameService::problem($nameIn);
+                    if ($bad !== null) {
+                        throw new V6WriteException(400, 'SKU_NAME_INVALID',
+                            SkuNameService::message($bad, '规格' . $rowLabel),
+                            ['field' => 'skus.sku', 'value_id' => $rowVid]);
+                    }
+                    $skuName = SkuNameService::clean($nameIn);
+                    if ($skuName !== '') {
+                        $p['sku'] = $skuName;
+                        $finalSkuName[$rowVid] = $skuName;
+                        $skuNameTouched = true;
+                    }
+                }
+                if (array_key_exists('unit', $item)) {
+                    if (SkuUnitService::tooLong($item['unit'], SkuUnitService::UNIT_MAX)) {
+                        throw new V6WriteException(400, 'PARAM_INVALID', '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX
+                            . ' 个字符（' . $rowLabel . '）', ['field' => 'skus.unit', 'value_id' => $rowVid]);
+                    }
+                    if ($unitColsReady) {
+                        $unit = SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX);
+                        // 必填兜底：空则回退商品级 unit_name（老端没有此字段也不报错）
+                        $p['unit'] = $unit !== '' ? $unit : SkuUnitService::clean($productUnitName, SkuUnitService::UNIT_MAX);
+                    }
+                }
+                if (array_key_exists('box_spec', $item)) {
+                    if (SkuUnitService::tooLong($item['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                        throw new V6WriteException(400, 'PARAM_INVALID', '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX
+                            . ' 个字符（' . $rowLabel . '）', ['field' => 'skus.box_spec', 'value_id' => $rowVid]);
+                    }
+                    if ($unitColsReady) {
+                        $boxSpec = SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX);
+                        $p['box_spec'] = $boxSpec !== '' ? $boxSpec : SkuUnitService::clean($productBoxSpec, SkuUnitService::BOX_SPEC_MAX);
+                    }
+                }
+                if ($p) $skuPatch[$rowVid] = $p;
+            }
+            // 同商品内规格名称不得重名：C 端「规格值串 → SKU」就是按这个串匹配的，
+            // 重名会让买家点规格时选到另一条，必须 fail-closed 并指明冲突行。
+            // 只在本次真的改了规格名称时校验 —— 纯改价/改库存的请求不该被历史数据卡住。
+            if ($skuNameTouched) {
+                $nameGroups = [];
+                $vidRow = [];
+                foreach ($skuRows as $ri => $r) $vidRow[(int)$r['value_id']] = $ri;
+                foreach ($finalSkuName as $vidKey => $nm) {
+                    if ($nm === '') continue;
+                    $nameGroups[$nm][] = $vidRow[(int)$vidKey] ?? (int)$vidKey;
+                }
+                $dups = [];
+                foreach ($nameGroups as $nm => $rowsIdx) {
+                    if (count($rowsIdx) > 1) $dups[] = [(string)$nm, array_values($rowsIdx)];
+                }
+                if ($dups) {
+                    throw new V6WriteException(400, 'SKU_NAME_DUPLICATE',
+                        '规格名不能重复：' . SkuNameService::duplicateMessage($dups),
+                        ['field' => 'skus.sku', 'conflicts' => array_map(static fn($d) => [
+                            'sku' => $d[0],
+                            'rows' => array_map(static fn($i) => SkuNameService::rowLabel((int)$i), $d[1]),
+                        ], $dups)]);
+                }
             }
         }
         if (!$patch && !$skuPatch && $costPatch === null && !$skuCostPatch) {
-            throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的字段（当前状态只允许改价格/库存/成本）', [
+            throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的字段（当前状态只允许改价格/库存/成本/规格名称/售卖单位/包装规格）', [
                 'field' => 'body',
-                'allowed' => ['price', 'stock', 'cost', 'skus'],
+                'allowed' => array_merge(self::SKU_PATCH_FIELDS, ['skus', 'tiers']),
             ]);
         }
         if (!$skuPatch && count($visible) > 1 && $specType === 1) {
@@ -567,12 +654,31 @@ class V6MerchantProductPublishService
         $costPendingPayload = $useCostPending
             ? ProductMaterialPendingService::normalizeCostPayload($costPatch, $skuCostPayload)
             : [];
-        $out = Db::transaction(function () use ($pid, $merId, $adminId, $operator, $patch, $skuPatch, $before, $now, $identity, $useCostPending, $costPendingPayload, $costPatch, $skuCostPatch, $costPendingReason, $missingCostNow) {
+        $out = Db::transaction(function () use ($pid, $merId, $adminId, $operator, $patch, $skuPatch, $before, $now, $identity, $useCostPending, $costPendingPayload, $costPatch, $skuCostPatch, $costPendingReason, $missingCostNow, $unitColsReady) {
             if ($patch) {
                 Db::name('store_product')->where('product_id', $pid)->where('mer_id', $merId)->update($patch);
             }
             foreach ($skuPatch as $vid => $p) {
                 Db::name('store_product_attr_value')->where('product_id', $pid)->where('value_id', $vid)->update($p);
+            }
+            // 不许假成功：规格名称/售卖单位/包装规格写后逐条回读（这三列运营要能「存得住、看得见」）
+            $skuTextMismatch = [];
+            foreach ($skuPatch as $vid => $p) {
+                $want = [];
+                foreach (['sku', 'unit', 'box_spec'] as $f) {
+                    if (array_key_exists($f, $p)) $want[$f] = (string)$p[$f];
+                }
+                if (!$want) continue;
+                $got = Db::name('store_product_attr_value')->where('product_id', $pid)->where('value_id', $vid)
+                    ->field('sku' . ($unitColsReady ? ',unit,box_spec' : ''))->find() ?: [];
+                foreach ($want as $f => $v) {
+                    if ((string)($got[$f] ?? '') !== $v) {
+                        $skuTextMismatch['value_id ' . $vid . '.' . $f] = ['want' => $v, 'actual' => (string)($got[$f] ?? '')];
+                    }
+                }
+            }
+            if ($skuTextMismatch) {
+                throw new V6WriteException(500, 'READBACK_MISMATCH', '保存后回读不一致，已回滚，请联系平台', ['mismatch' => $skuTextMismatch]);
             }
             // 供货价待审：只进待审区，主表/SKU 保持旧值 → 审核期间分润/毛利仍按旧值计算
             if ($useCostPending) {
@@ -594,8 +700,6 @@ class V6MerchantProductPublishService
                     Db::name('meishida_product_ext')->insert(array_merge($extPatch, ['product_id' => $pid]));
                 }
             }
-            // 价格变动后同步「1 件档」档位价（与 MerchantProductRepository::syncTier1 同口径）
-            $this->syncTierOne($pid);
             // 多规格且本次按 SKU 改了价：回算主表「最低售价」= 可见 SKU 最低价（否则主表/SPU/SKU 三处不一致）。
             // 仅传商品级 price（未传 skus）时保持旧行为，不在这里改写，避免与商户明确输入冲突。
             $skuPriceChanged = false;
@@ -858,17 +962,28 @@ class V6MerchantProductPublishService
             $compliance[$col] = (string)($ext[$col] ?? '');
         }
         $skus = array_map(static function ($s) {
+            // 规格名可自由命名后，sku 列不再等于规格值拼串 —— detail（规格值组合）取库里的 detail 列，
+            // 只有历史行没有 detail 时才退回按 sku 列拆（那时 sku 就是拼串）。
+            $combo = SkuNameService::comboOfRow((array)$s);
             return [
                 'value_id' => (int)$s['value_id'],
                 'unique' => (string)$s['unique'],
-                'detail' => $s['sku'] === '' ? [] : array_values(array_filter(array_map('trim', explode(',', (string)$s['sku'])))),
+                // sku = 规格显示名（运营自定义；历史行等于规格值拼串），name 同值，给前端语义化用
+                'sku' => (string)$s['sku'],
+                'name' => (string)$s['sku'],
+                'combo' => $combo,
+                'detail' => $combo === '' ? [] : explode(',', $combo),
                 'price' => $s['price'],
                 'cost' => $s['cost'],
                 'stock' => (int)$s['stock'],
                 'is_show' => (int)$s['is_show'],
+                // 每个规格自己的售卖单位 / 包装规格（缺失已在 readBack 回退商品级）
+                'unit' => (string)($s['unit'] ?? ''),
+                'box_spec' => (string)($s['box_spec'] ?? ''),
             ];
         }, (array)$read['skus']);
-        $tiers = array_map(static fn($t) => ['min_qty' => (int)$t['min_qty'], 'price' => $t['price'], 'sku_unique' => (string)$t['sku_unique']], (array)$read['tiers']);
+        // 2026-12-23 取消多档位价：详情不再下发档位（历史数据保留归档）
+        $tiers = [];
         $product = (array)$read['product'];
         // 2026-12-20 G2/G6：详情下发「待审供货价」——商品级 pending_cost + 每个 SKU 一行 pending_cost（原→新）。
         // 与审核台 cost_impact 同源（ProductMaterialPendingService::pendingCostOf），字段缺失即无待审，不编造。
@@ -946,6 +1061,8 @@ class V6MerchantProductPublishService
                 'subtitle' => (string)($product['store_info'] ?? ''),
                 'keyword' => (string)($product['keyword'] ?? ''),
                 'unit' => (string)($product['unit_name'] ?? '件'),
+                // 商品级包装规格（单规格时与 SKU 行同源；多规格以 skus[].box_spec 为准）
+                'box_spec' => (string)($ext['box_spec'] ?? ''),
                 'brand' => (string)($ext['brand_name'] ?? ''),
                 'image' => (string)$product['image'],
                 'slider_images' => (array)$product['slider_images'],
@@ -1082,13 +1199,7 @@ class V6MerchantProductPublishService
                 $skuCounts[(int)$r['product_id']] = (int)$r['c'];
             }
         }
-        $tierCounts = [];
-        if ($ids) {
-            foreach (Db::name('product_tier_price')->whereIn('product_id', $ids)->where('status', 1)
-                         ->field('product_id,COUNT(*) c')->group('product_id')->select()->toArray() as $r) {
-                $tierCounts[(int)$r['product_id']] = (int)$r['c'];
-            }
-        }
+
         $list = [];
         foreach ($rows as $r) {
             $pid = (int)$r['product_id'];
@@ -1106,7 +1217,7 @@ class V6MerchantProductPublishService
                 'stock' => (int)$r['stock'],
                 'spec_type' => (int)$r['spec_type'],
                 'sku_count' => $skuCounts[$pid] ?? 0,
-                'tier_count' => $tierCounts[$pid] ?? 0,
+                'tier_count' => 0,
                 'audit_status' => (int)$r['audit_status'],
                 'audit_status_text' => self::AUDIT_STATUS_TEXT[(int)$r['audit_status']] ?? '',
                 'reject_reason' => (string)($r['reject_reason'] ?? ''),
@@ -1358,9 +1469,11 @@ class V6MerchantProductPublishService
                 ->order('value_id asc')->column('cost');
             $oldProductCost = round((float)(Db::name('store_product')->where('product_id', $productId)->value('cost') ?? 0), 2);
         }
-        $name = trim((string)($payload['store_name'] ?? ''));
-        if ($name === '') $errors[] = ['field' => 'store_name', 'name' => '商品名称'];
-        if (V6WriteSupport::cut($name, 128) !== $name) $errors[] = ['field' => 'store_name', 'name' => '商品名称不能超过 128 字'];
+        // 商品名（用户填的）单独一个变量：2026-12-24 P0 修复 —— 原变量 $name 在规格行循环里被规格名覆盖，
+        // 导致 store_name 落库成最后一行规格名。此处固定为 $productName，规格名用 $skuName。
+        $productName = trim((string)($payload['store_name'] ?? ''));
+        if ($productName === '') $errors[] = ['field' => 'store_name', 'name' => '商品名称'];
+        if (V6WriteSupport::cut($productName, 128) !== $productName) $errors[] = ['field' => 'store_name', 'name' => '商品名称不能超过 128 字'];
 
         $cateId = (int)($payload['cate_id'] ?? 0);
         if ($cateId <= 0) $errors[] = ['field' => 'cate_id', 'name' => '商品分类'];
@@ -1392,6 +1505,25 @@ class V6MerchantProductPublishService
         $priceList = [];
         $stockSum = 0;
         $costList = [];
+        // ---- 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格 ----
+        // 商品级兜底值：老端不传 unit/box_spec 时 SKU 行回退到这两个值（不报错）；
+        // 老端只传 unit_name 时也认（payload.unit 优先，其次 unit_name）。
+        $unitNameTop = trim((string)($payload['unit'] ?? $payload['unit_name'] ?? ''));
+        if ($unitNameTop === '') $unitNameTop = '件';
+        $compRaw = is_array($payload['compliance'] ?? null) ? $payload['compliance'] : [];
+        $boxSpecTop = trim((string)($payload['box_spec'] ?? ($compRaw['box_spec'] ?? '')));
+        if ($boxSpecTop === '' && is_array($payload['frozen_attrs'] ?? null)) {
+            $boxSpecTop = trim((string)($payload['frozen_attrs']['box_spec'] ?? ''));
+        }
+        if ($boxSpecTop === '' && $productId > 0) {
+            $boxSpecTop = SkuUnitService::productBoxSpec($productId); // 编辑时未提交 → 沿用库里已有值
+        }
+        // 规格级 unit / box_spec 两列只有 DDL 上过才写（未上时读侧回退商品级，接口不会 500）
+        $unitColsReady = SkuUnitService::available();
+        // 2026-12-23 B1：规格名放开自由命名 —— 各行的规格名（显示名）收在这里，逐行校验空/控制字符/超长/重名。
+        // 单维度时它同时就是规格树里的值标签；多维度时只当显示名，规格值组合逻辑不动。
+        $rowNames = [];
+        $rowNameErrors = [];
         if ($specType === 1) {
             if (!$skusIn) {
                 $errors[] = ['field' => 'skus', 'name' => '多规格商品必须至少提交 1 个规格组合'];
@@ -1399,10 +1531,35 @@ class V6MerchantProductPublishService
             foreach ($skusIn as $i => $s) {
                 $detail = $this->listOf($s['detail'] ?? []);
                 $detail = array_values(array_map(static fn($v) => trim((string)(is_array($v) ? ($v['value'] ?? '') : $v)), $detail));
-                if (!$detail) {
-                    $errors[] = ['field' => 'skus[' . $i . '].detail', 'name' => '规格组合不能为空'];
+                // 规格名：显式传了就用传的（自由命名），没传就沿用规格值拼串（老端/老页面的行为）
+                $nameRaw = $s['sku'] ?? null;
+                if (is_array($nameRaw) || is_object($nameRaw)) $nameRaw = '';
+                $nameIn = trim((string)$nameRaw);
+                $skuName = $nameIn;
+                if ($nameIn !== '') {
+                    $bad = SkuNameService::problem($nameIn);
+                    if ($bad !== null) {
+                        $rowNameErrors[] = ['field' => 'skus[' . $i . '].sku',
+                            'name' => SkuNameService::message($bad, SkuNameService::rowLabel($i))];
+                    }
+                    $skuName = SkuNameService::clean($nameIn);
+                }
+                if (!$detail && $skuName === '') {
+                    $errors[] = ['field' => 'skus[' . $i . '].detail', 'name' => SkuNameService::rowLabel($i) . '规格不能为空'];
+                    $rowNames[$i] = '';
                     continue;
                 }
+                // 单维度「规格」：值标签就是各行名称 —— 让 eb_store_product_attr.attr_values、
+                // attr_result 的值标签、attr_value.sku 三处口径一致，C 端选项上显示的就是这个名字。
+                if (count($attr) === 1 && $skuName !== '') {
+                    $detail = [$skuName];
+                }
+                if (!$detail) {
+                    $errors[] = ['field' => 'skus[' . $i . '].detail', 'name' => SkuNameService::rowLabel($i) . '规格组合不能为空'];
+                    $rowNames[$i] = $skuName;
+                    continue;
+                }
+                $rowNames[$i] = $skuName !== '' ? $skuName : implode(',', $detail);
                 $price = $this->numOrNull($s['price'] ?? null);
                 $stock = $this->intOrNull($s['stock'] ?? null);
                 $cost = $this->numOrNull($s['cost'] ?? null);
@@ -1415,14 +1572,23 @@ class V6MerchantProductPublishService
                         if ($cost <= 0) $missingCost = true;
                     } else {
                         $errors[] = ['field' => 'skus[' . $i . '].cost',
-                            'name' => '规格「' . implode('/', $detail) . '」请填写供货价（必须大于 0 元）'];
+                            'name' => '规格「' . ($rowNames[$i] ?? SkuNameService::rowLabel($i)) . '」请填写供货价（必须大于 0 元）'];
                         $cost = 0.0;
                     }
                 }
                 if ($price !== null) $priceList[] = $price;
                 if ($cost !== null) $costList[] = $cost;
                 if ($stock !== null) $stockSum += $stock;
-                $attrValue[] = [
+                // 售卖单位 / 包装规格：空则回退商品级（老端无此字段不报错）
+                if (array_key_exists('unit', $s) && SkuUnitService::tooLong($s['unit'], SkuUnitService::UNIT_MAX)) {
+                    $errors[] = ['field' => 'skus[' . $i . '].unit',
+                        'name' => '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字符（' . SkuNameService::rowLabel($i) . '）'];
+                }
+                if (array_key_exists('box_spec', $s) && SkuUnitService::tooLong($s['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                    $errors[] = ['field' => 'skus[' . $i . '].box_spec',
+                        'name' => '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符（' . SkuNameService::rowLabel($i) . '）'];
+                }
+                $skuRow = [
                     'detail' => $detail,
                     'price' => (float)$price,
                     'ot_price' => (float)($this->numOrNull($s['ot_price'] ?? null) ?? $price),
@@ -1432,7 +1598,48 @@ class V6MerchantProductPublishService
                     'is_default_select' => $i === 0 ? 1 : 0,
                     'image' => trim((string)($s['image'] ?? '')),
                     'bar_code' => trim((string)($s['bar_code'] ?? '')),
+                    // 规格显示名（自由命名）；空则下游按规格值拼串落库
+                    'sku' => $rowNames[$i],
+                    // 带上库里的 value_id：setAttrValue 用它把历史 unique 沿下来 → 改名不动身份
+                    'value_id' => (int)($s['value_id'] ?? 0),
                 ];
+                if ($unitColsReady) {
+                    $unitIn = SkuUnitService::clean($s['unit'] ?? '', SkuUnitService::UNIT_MAX);
+                    $boxIn = SkuUnitService::clean($s['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
+                    $skuRow['unit'] = $unitIn !== '' ? $unitIn : SkuUnitService::clean($unitNameTop, SkuUnitService::UNIT_MAX);
+                    $skuRow['box_spec'] = $boxIn !== '' ? $boxIn : SkuUnitService::clean($boxSpecTop, SkuUnitService::BOX_SPEC_MAX);
+                }
+                $attrValue[] = $skuRow;
+            }
+            // 规格名本身不合规（空/控制字符/逗号/超长）：单独报 400，话术里带「第 N 行」
+            if ($rowNameErrors) {
+                throw new V6WriteException(400, 'SKU_NAME_INVALID',
+                    implode('；', array_map(static fn($e) => $e['name'], $rowNameErrors)),
+                    ['field' => 'skus.sku', 'errors' => $rowNameErrors]);
+            }
+            // 同商品内不得重名 —— 重名会让买家点规格时选到另一条，必须 fail-closed 并指认冲突行
+            $dups = SkuNameService::duplicates(array_values($rowNames));
+            if ($dups) {
+                $conflicts = [];
+                foreach ($dups as $dup) {
+                    [$nm, $idx] = $dup;
+                    $lines = array_map(static fn($i) => SkuNameService::rowLabel((int)$i), $idx);
+                    $conflicts[] = ['sku' => (string)$nm, 'rows' => $lines];
+                }
+                throw new V6WriteException(400, 'SKU_NAME_DUPLICATE',
+                    '规格名不能重复：' . SkuNameService::duplicateMessage($dups),
+                    ['field' => 'skus.sku', 'conflicts' => $conflicts]);
+            }
+            if (!$rowNameErrors && !$errors && count($attr) === 1) {
+                // 单维度：规格树的值标签跟各行名称对齐（attr_values 落库、C 端选项文案都取这里）
+                $labels = [];
+                foreach ($attrValue as $row) {
+                    $v = (string)($row['detail'][0] ?? '');
+                    if ($v !== '') $labels[] = $v;
+                }
+                if ($labels) {
+                    $attr[0]['detail'] = array_map(static fn($v) => ['value' => $v], array_values(array_unique($labels)));
+                }
             }
         } else {
             // 单规格：attrs 为空 → attrValue 恰好 1 条（checkParams 硬约束）
@@ -1452,7 +1659,30 @@ class V6MerchantProductPublishService
                 }
             }
             if ($price !== null) $priceList[] = $price;
-            $attrValue[] = [
+            // 单规格：规格名称可自由命名（老端不传 → 保持空串，与现状一致）；
+            // 售卖单位 / 包装规格取首条 skus[]，未传则用商品级值。
+            $singleIn = is_array($skusIn[0] ?? null) ? $skusIn[0] : [];
+            $singleName = '';
+            if (array_key_exists('sku', $singleIn)) {
+                $singleRaw = $singleIn['sku'];
+                if (is_array($singleRaw) || is_object($singleRaw)) $singleRaw = '';
+                $singleRaw = trim((string)$singleRaw);
+                if ($singleRaw !== '') {
+                    $bad = SkuNameService::problem($singleRaw);
+                    if ($bad !== null) {
+                        throw new V6WriteException(400, 'SKU_NAME_INVALID',
+                            SkuNameService::message($bad, '单规格'), ['field' => 'skus[0].sku']);
+                    }
+                    $singleName = SkuNameService::clean($singleRaw);
+                }
+            }
+            if (array_key_exists('unit', $singleIn) && SkuUnitService::tooLong($singleIn['unit'], SkuUnitService::UNIT_MAX)) {
+                $errors[] = ['field' => 'skus[0].unit', 'name' => '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字符'];
+            }
+            if (array_key_exists('box_spec', $singleIn) && SkuUnitService::tooLong($singleIn['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                $errors[] = ['field' => 'skus[0].box_spec', 'name' => '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符'];
+            }
+            $skuRow = [
                 'detail' => [],
                 'price' => (float)$price,
                 'ot_price' => (float)($this->numOrNull($payload['ot_price'] ?? null) ?? $price),
@@ -1462,38 +1692,23 @@ class V6MerchantProductPublishService
                 'is_default_select' => 1,
                 'image' => '',
                 'bar_code' => trim((string)($payload['bar_code'] ?? '')),
+                'value_id' => (int)($singleIn['value_id'] ?? 0),
             ];
+            if ($singleName !== '') $skuRow['sku'] = $singleName;
+            if ($unitColsReady) {
+                $unitIn = SkuUnitService::clean($singleIn['unit'] ?? '', SkuUnitService::UNIT_MAX);
+                $boxIn = SkuUnitService::clean($singleIn['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
+                $skuRow['unit'] = $unitIn !== '' ? $unitIn : SkuUnitService::clean($unitNameTop, SkuUnitService::UNIT_MAX);
+                $skuRow['box_spec'] = $boxIn !== '' ? $boxIn : SkuUnitService::clean($boxSpecTop, SkuUnitService::BOX_SPEC_MAX);
+            }
+            $attrValue[] = $skuRow;
             $stockSum = (int)$stock;
             $costList[] = (float)$cost;
         }
 
-        // 档位价（qty/price）：至少 1 条（提交审核时平台闸门强制每个 SKU 覆盖 1 件档）
-        $tiers = $this->listOf($payload['tiers'] ?? []);
-        $tierRows = [];
-        $minPrice = $priceList ? min($priceList) : 0.0;
-        foreach ($tiers as $i => $t) {
-            $qty = $this->intOrNull($t['min_qty'] ?? $t['qty'] ?? null);
-            $price = $this->numOrNull($t['price'] ?? null);
-            if ($qty === null || $qty < 1) {
-                $errors[] = ['field' => 'tiers[' . $i . '].min_qty', 'name' => '档位起订量必须是 ≥1 的整数'];
-                continue;
-            }
-            if ($price === null || $price <= 0) {
-                $errors[] = ['field' => 'tiers[' . $i . '].price', 'name' => '档位价必须大于 0'];
-                continue;
-            }
-            // 1 件档必须等于该规格对外批发价（防「报一套存一套」）
-            $tierRows[] = ['min_qty' => $qty, 'price' => $price, 'sku' => trim((string)($t['sku'] ?? ''))];
-        }
-        if ($tierRows && $minPrice > 0) {
-            foreach ($tierRows as $i => $t) {
-                if ((int)$t['min_qty'] !== 1) continue;
-                if ($t['sku'] === '' && abs((float)$t['price'] - $minPrice) > 0.0101) {
-                    $errors[] = ['field' => 'tiers[' . $i . '].price',
-                        'name' => '1 件档价格必须等于售价（¥' . number_format($minPrice, 2, '.', '') . '）'];
-                }
-            }
-        }
+        // 2026-12-23 老板拍板取消多档位价：不再解析、不再落 eb_product_tier_price。
+        // 老客户端/旧后台仍会传 tiers（或 tier_prices），一律忽略、不报错，并在响应里回 filter_ignored。
+        $ignored = $this->ignoredTierFields($payload);
 
         // 合规（未传的键不写库，避免清空已有值；提交审核时另有必填闸门）
         $compliance = [];
@@ -1515,7 +1730,9 @@ class V6MerchantProductPublishService
             $compliance[$key] = trim((string)$v);
         }
         // 顶层便利键（老板口径 6 项）
-        foreach (['producer', 'sc_no', 'net_content', 'shelf_life', 'exec_standard', 'origin', 'packshot', 'storage_temp'] as $k) {
+        // 2026-12-23 B1：加入 box_spec —— 前端把「每件内装数/包装规格」放在顶层（与 compliance 同级），
+        // 原先不在这一组里会被静默丢弃，导致 eb_meishida_product_ext.box_spec 在 m6 通道永远存不上。
+        foreach (['producer', 'sc_no', 'net_content', 'shelf_life', 'exec_standard', 'origin', 'packshot', 'storage_temp', 'box_spec'] as $k) {
             if (!array_key_exists($k, $payload)) continue;
             $key = $aliases[$k] ?? $k;
             if ($key === 'packaging_image') {
@@ -1568,7 +1785,7 @@ class V6MerchantProductPublishService
         }
 
         $repo = [
-            'store_name' => $name,
+            'store_name' => $productName,
             'store_info' => trim((string)($payload['subtitle'] ?? $payload['store_info'] ?? '')),
             'keyword' => trim((string)($payload['keyword'] ?? '')),
             'cate_id' => $cateId,
@@ -1576,7 +1793,7 @@ class V6MerchantProductPublishService
             'cate_l1_code' => $cate['l1'],
             'image' => $image,
             'slider_image' => $slider,
-            'unit_name' => trim((string)($payload['unit'] ?? $payload['unit_name'] ?? '件')),
+            'unit_name' => $unitNameTop,
             'spec_type' => $specType,
             'attr' => $attr,
             'attrValue' => $attrValue,
@@ -1592,7 +1809,6 @@ class V6MerchantProductPublishService
         // 2026-12-19 商品文案 5 段：交给仓储同一条写入路径（详情 → content 表段落 HTML；3 参数 → ext 三列）
         if ($copyContent !== null) $repo['content_text'] = $copyContent;
         if ($copyParams !== null) $repo['product_params'] = $copyParams;
-        if ($tierRows) $repo['tier_prices'] = $tierRows;
         if ($compliance) $repo['compliance'] = $compliance;
         if ($frozen) $repo['frozen_attrs'] = $frozen;
         // 与小程序同源：先按 ProductRepository::CREATE_PARAMS 补齐默认键。
@@ -1603,7 +1819,9 @@ class V6MerchantProductPublishService
         $meta = [
             'spec_type' => $specType,
             'sku_count' => count($attrValue),
-            'tier_count' => count($tierRows),
+            'tier_count' => 0,
+            // 2026-12-23 取消多档位价：本次被忽略的档位参数（老客户端仍会传），空数组=没有可忽略项
+            'filter_ignored' => $ignored,
             'cate_code' => $cate['code'],
             'delivery_way' => $deliveryWay,
             'save_type' => $saveType,
@@ -1722,18 +1940,24 @@ class V6MerchantProductPublishService
             throw new V6WriteException(404, 'NOT_FOUND', '商品不存在或已删除', ['product_id' => $productId]);
         }
         if ((int)$p['mer_id'] !== $merId) {
-            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权操作其它商户的商品', [
+            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权操作其它品牌的商品', [
                 'missing' => 'mer.scope',
                 'product_id' => $productId,
             ]);
         }
         $ext = $this->extRow($productId);
+        $unitColsReady = SkuUnitService::available();
         $skus = Db::name('store_product_attr_value')->where('product_id', $productId)
-            ->field('value_id,sku,unique,price,cost,ot_price,stock,sales,image,bar_code,is_show')
+            ->field('value_id,sku,unique,detail,price,cost,ot_price,stock,sales,image,bar_code,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
             ->order('value_id', 'asc')->select()->toArray();
-        $tiers = Db::name('product_tier_price')->where('product_id', $productId)->where('status', 1)
-            ->field('tier_price_id,attr_unique,customer_type,min_qty,price')
-            ->order('min_qty', 'asc')->select()->toArray();
+        // SKU 自己没填单位/包装规格时回退商品级（口径唯一实现见 SkuUnitService）
+        $unitDefaults = [
+            'unit' => (string)($p['unit_name'] ?? ''),
+            'box_spec' => (string)($ext['box_spec'] ?? ''),
+        ];
+        // 2026-12-23 取消多档位价：回读不再查 eb_product_tier_price（历史数据保留归档）
+        $tiers = [];
+
         $cates = $this->cateNames([(int)$p['cate_id']]);
         $status = (int)($ext['audit_status'] ?? self::AUDIT_DRAFT);
 
@@ -1770,6 +1994,8 @@ class V6MerchantProductPublishService
                 'cost' => V6Support::moneyOrNull($s['cost']),
                 'stock' => (int)$s['stock'],
                 'is_show' => (int)$s['is_show'],
+                'unit' => SkuUnitService::unitOf($s, $unitDefaults['unit']),
+                'box_spec' => SkuUnitService::boxSpecOf($s, $unitDefaults['box_spec']),
             ], $skus),
             'sku_count' => count($skus),
             'tiers' => array_map(static fn($t) => [
@@ -1788,7 +2014,7 @@ class V6MerchantProductPublishService
     }
 
     /**
-     * 合规缺项（结构化）：返回 [{field, name}]；必填=净含量/保质期/贮存条件 + 进口条件项（3 项，2026-12-20 拍板）。
+     * 合规缺项（结构化）：返回 [{field, name}]；必填=保质期/储存温度 + 进口条件项（2026-12-23 老板最终口径）。
      * 只做「前置友好提示」，最终仍由 ProductPublishGuardService / publish() 兜底（口径同源 = ProductSchemaService）。
      */
     public function complianceMissing(array $ext): array
@@ -1818,37 +2044,6 @@ class V6MerchantProductPublishService
         return $out;
     }
 
-    /** 「1 件档」档位价同步 = 各 SKU 对外批发价（与 MerchantProductRepository::syncTier1 同口径） */
-    private function syncTierOne(int $productId): void
-    {
-        $skus = Db::name('store_product_attr_value')->where('product_id', $productId)
-            ->field('unique,price')->select()->toArray();
-        if (!$skus) return;
-        $now = V6WriteSupport::now();
-        foreach ($skus as $s) {
-            $unique = (string)$s['unique'];
-            $price = round((float)$s['price'], 2);
-            $exists = Db::name('product_tier_price')->where('product_id', $productId)
-                ->where('attr_unique', $unique)->where('customer_type', 'restaurant')->where('min_qty', 1)
-                ->value('tier_price_id');
-            if ($exists) {
-                Db::name('product_tier_price')->where('tier_price_id', (int)$exists)
-                    ->update(['price' => $price, 'status' => 1, 'update_time' => $now]);
-            } elseif ($price > 0) {
-                Db::name('product_tier_price')->insert([
-                    'product_id' => $productId,
-                    'attr_unique' => $unique,
-                    'customer_type' => 'restaurant',
-                    'min_qty' => 1,
-                    'price' => $price,
-                    'status' => 1,
-                    'price_version' => 1,
-                    'create_time' => $now,
-                    'update_time' => $now,
-                ]);
-            }
-        }
-    }
 
     // ==================================================================
     // 内部：小工具
@@ -1890,7 +2085,7 @@ class V6MerchantProductPublishService
             ];
         }
         throw new V6WriteException(403, 'MISSING_MERCHANT_IDENTITY',
-            '当前商户账号未绑定用户身份，无法发布商品（请用店主账号登录）', ['missing' => 'uid']);
+            '当前品牌账号未绑定用户身份，无法发布商品（请用店主账号登录）', ['missing' => 'uid']);
     }
 
     /**
@@ -1933,7 +2128,7 @@ class V6MerchantProductPublishService
         if (!array_key_exists('mer_id', $payload)) return;
         $bodyMer = (int)$payload['mer_id'];
         if ($bodyMer > 0 && $bodyMer !== $merId) {
-            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权在其它商户名下操作商品', [
+            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权在其它品牌名下操作商品', [
                 'missing' => 'mer.scope',
             ]);
         }
@@ -1962,7 +2157,7 @@ class V6MerchantProductPublishService
             return $merId;
         }
         if ($uid <= 0) {
-            throw new V6WriteException(403, 'MISSING_MERCHANT_IDENTITY', '商户身份上下文缺失，请重新登录后再试', [
+            throw new V6WriteException(403, 'MISSING_MERCHANT_IDENTITY', '品牌身份上下文缺失，请重新登录后再试', [
                 'missing' => 'mer_id',
             ]);
         }
@@ -1970,7 +2165,7 @@ class V6MerchantProductPublishService
         $mers = array_values(array_unique(array_map('intval', (array)$mers)));
         if (count($mers) > 1) {
             throw new V6WriteException(400, 'MERCHANT_AMBIGUOUS',
-                '当前账号绑定多家店铺，请在商户端选择店铺后重试', ['mer_ids' => $mers]);
+                '当前账号绑定多家店铺，请在品牌端选择店铺后重试', ['mer_ids' => $mers]);
         }
         if (count($mers) === 1) return (int)$mers[0];
         throw new V6WriteException(403, 'MISSING_MERCHANT_IDENTITY', '当前账号未绑定任何店铺，无法发布商品', [
@@ -1982,6 +2177,22 @@ class V6MerchantProductPublishService
     {
         $t = strtolower(trim((string)($payload['save_type'] ?? 'draft')));
         return $t === 'submit' ? 'submit' : 'draft';
+    }
+
+    /**
+     * 2026-12-23 取消多档位价：识别旧客户端仍在提交的档位参数，供响应回 filter_ignored（忽略且不报错）。
+     * @return array<int,array{field:string,count:int,reason:string}>
+     */
+    private function ignoredTierFields(array $payload): array
+    {
+        $out = [];
+        foreach (['tiers', 'tier_prices'] as $key) {
+            if (!array_key_exists($key, $payload)) continue;
+            $rows = is_array($payload[$key]) ? $payload[$key] : [];
+            if (!$rows) continue;
+            $out[] = ['field' => $key, 'count' => count($rows), 'reason' => '已取消多档位价，商品按各规格售价成交'];
+        }
+        return $out;
     }
 
     /** @return array<int,array> */

@@ -234,7 +234,7 @@ class ProfitRoleOverrideRepository
         }
         if ($childUid <= 0) throw new ValidateException('下属分销员用户ID必填');
         if ($merId > 0 && !Db::name('merchant')->where('mer_id', $merId)->count()) {
-            throw new ValidateException('商户不存在：' . $merId);
+            throw new ValidateException('品牌不存在：' . $merId);
         }
         if ($parentRole === 'platform') {
             if ($parentUid !== 0) throw new ValidateException('平台直管的上级用户ID必须为 0');
@@ -287,7 +287,7 @@ class ProfitRoleOverrideRepository
             })
             ->find();
         if ($other) {
-            throw new ValidateException('该分销员在相同商户维度已有其他上级设置的覆盖比例，请先停用');
+            throw new ValidateException('该分销员在相同品牌维度已有其他上级设置的覆盖比例，请先停用');
         }
 
         $now = date('Y-m-d H:i:s');

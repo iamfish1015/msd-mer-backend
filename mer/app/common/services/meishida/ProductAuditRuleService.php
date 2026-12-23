@@ -8,13 +8,13 @@
 // |  - AI 初审只做「第二双眼睛 + 话术」，规则体检结论为唯一真源，AI 不得改判。
 // |
 // | 口径（与 ProductPublishGuardService / ProductAuditGuardService / ProductSchemaService 对齐）：
-// |  - 阻断（不可通过）：售价 <= 0；缺主图；无可售规格；1 件档未覆盖全部可售规格；
+// |  - 阻断（不可通过）：售价 <= 0；缺主图；无可售规格；
 // |    缺最低成本价（可见规格成本价 <= 0；无可售规格时成本待补录，与「无可见规格」合并为 1 项阻断）；
-// |  - 需人工确认（不阻断但须确认）：负毛利（售价/档位价 < 成本价）；
+// |  - 需人工确认（不阻断但须确认）：负毛利（售价 < 成本价）；
 // |  - 可整改/建议（不阻断通过）：合规必填 3 项（净含量/保质期/贮存条件）+
 // |    进口单证（仅进口商品条件必填）；选填建议：产地/生产商/每件内装数（箱规）/SC/执行标准/包装图；
 // |    主图不足 3 张、商品详情为空、包装图内容非图片链接（数据异常提示）；
-// |  - 通过项：售价、主图、可售规格、1 件档覆盖、成本价、负毛利、合规必填。
+// |  - 通过项：售价、主图、可售规格、成本价、负毛利、合规必填。
 // |
 // | 安全边界：
 // |  - 本类不写库、不调用模型；
@@ -28,23 +28,26 @@ use think\facade\Db;
 
 class ProductAuditRuleService
 {
-    public const RULE_VERSION = 'audit-rule-20261220-1';
+    public const RULE_VERSION = 'audit-rule-20261223-1';
 
-    /** 合规必填 3 项（与 ProductSchemaService::requiredComplianceFields 一致；storage 取 ext.storage_temp） */
+    /**
+     * 合规必填 2 项（与 ProductSchemaService::requiredComplianceFields 一致；storage 取 ext.storage_temp）
+     * 2026-12-23 老板最终口径：只有 保质期 / 储存温度（贮存条件）是必填，其余（含包装图）全部选填。
+     */
     public const REQUIRED_FIELDS = [
-        'net_content' => '净含量',
         'shelf_life' => '保质期',
-        'storage' => '贮存条件',
+        'storage' => '储存温度（贮存条件）',
     ];
 
-    /** 选填/建议项（2026-12-20 3+ 口径：产地/生产商（建议填写）、箱规、SC、执行标准、包装图；包装图建议上传） */
+    /** 选填/建议项（2026-12-23 口径：除必填 3 项外全部选填；未填只给中性提示，不问责） */
     public const OPTIONAL_FIELDS = [
+        'packaging_image' => '包装图片',
+        'net_content' => '净含量',
         'origin' => '产地',
         'producer' => '生产商',
         'box_spec' => '每件内装数（箱规）',
         'license_no' => '生产许可证号（SC）',
-        'exec_standard' => '执行标准',
-        'packaging_image' => '包装图片',
+        'exec_standard' => '执行标准 / 产品标准号',
     ];
 
     /** 合规字段中文名（与旧页/小程序一致） */
@@ -69,7 +72,7 @@ class ProductAuditRuleService
 
     /**
      * 从 DB 构建事实（控制器可传入已查好的数据，避免重复查询）。
-     * @param array $opts images/skus/tiers/negative_profit/below_cost_approved/content_text
+     * @param array $opts images/skus/negative_profit/below_cost_approved/content_text
      */
     public static function buildFacts(int $productId, array $product, array $ext, array $opts = []): array
     {
@@ -82,13 +85,7 @@ class ProductAuditRuleService
             $skus = Db::name('store_product_attr_value')->where('product_id', $productId)
                 ->field('sku,unique,price,cost,stock,is_show')->order('value_id', 'asc')->select()->toArray();
         }
-        $tiers = $opts['tiers'] ?? null;
-        if (!is_array($tiers)) {
-            $tiers = Db::name('product_tier_price')->where('product_id', $productId)->where('status', 1)
-                ->where('customer_type', 'restaurant')
-                ->field('attr_unique,customer_type,min_qty,price')
-                ->order('attr_unique', 'asc')->order('min_qty', 'asc')->select()->toArray();
-        }
+
         $neg = $opts['negative_profit'] ?? null;
         if (!is_array($neg)) {
             $neg = ProductPublishGuardService::negativeProfitIssues($productId, $product);
@@ -121,7 +118,6 @@ class ProductAuditRuleService
                 return trim($u) !== '';
             }))),
             'skus' => $skus,
-            'tiers' => $tiers,
             'negative_profit' => $neg,
             'below_cost_approved' => (bool)$belowApproved,
             'content_text' => (string)$contentText,
@@ -149,7 +145,6 @@ class ProductAuditRuleService
         $ext = $facts['ext'] ?? [];
         $images = isset($facts['images']) && is_array($facts['images']) ? array_values($facts['images']) : [];
         $skus = isset($facts['skus']) && is_array($facts['skus']) ? $facts['skus'] : [];
-        $tiers = isset($facts['tiers']) && is_array($facts['tiers']) ? $facts['tiers'] : [];
         $neg = isset($facts['negative_profit']) && is_array($facts['negative_profit']) ? $facts['negative_profit'] : [];
         $belowApproved = !empty($facts['below_cost_approved']);
         $contentText = (string)($facts['content_text'] ?? '');
@@ -167,33 +162,13 @@ class ProductAuditRuleService
             if ($show === 1) $visibleSkus[] = $s;
         }
 
-        // 可售规格 unique（去重保序）
-        $uniques = [];
+        // 可售规格 unique 与规格名（去重保序）
         $skuLabelByUnique = [];
         foreach ($visibleSkus as $s) {
             $u = (string)($s['unique'] ?? '');
             $label = trim((string)($s['sku'] ?? ''));
             if ($label === '') $label = $u !== '' ? $u : '默认规格';
-            if (!isset($uniques[$u])) $uniques[$u] = true;
             if (!isset($skuLabelByUnique[$u])) $skuLabelByUnique[$u] = $label;
-        }
-        $uniqueKeys = array_keys($uniques);
-
-        // 1 件档覆盖（status=1、customer_type=restaurant、min_qty=1；与 ProductPublishGuardService::tierUniqueSet 一致）
-        $tierSet = [];
-        foreach ($tiers as $t) {
-            if (!is_array($t)) continue;
-            if (array_key_exists('status', $t) && (int)$t['status'] !== 1) continue;
-            if (array_key_exists('customer_type', $t) && (string)$t['customer_type'] !== 'restaurant') continue;
-            if ((int)($t['min_qty'] ?? 0) !== 1) continue;
-            $tierSet[(string)($t['attr_unique'] ?? '')] = true;
-        }
-        $isTierRequired = (int)($product['is_price_negotiable'] ?? 0) !== 1;
-        $missingTierUniques = [];
-        if ($visibleSkus && $isTierRequired) {
-            foreach ($uniqueKeys as $u) {
-                if (!isset($tierSet[$u])) $missingTierUniques[] = $u;
-            }
         }
 
         // 成本：可见规格逐个 > 0（与 ProductPublishGuardService::costIssues 一致）
@@ -212,7 +187,7 @@ class ProductAuditRuleService
         // 2) 独立 P0-2（无 P0-3 服务）时，走 localBlocks 同口径兜底（规则与 precheck 一致，含主图 JSON 串异常）。
         $blocks = $precheck && isset($precheck['blockers']) && is_array($precheck['blockers'])
             ? self::mapPrecheckBlocks($precheck['blockers'], $product)
-            : self::localBlocks($product, $visibleSkus, $missingTierUniques, $skuLabelByUnique, $missingCostLabels, $isTierRequired);
+            : self::localBlocks($product, $visibleSkus, $missingCostLabels);
 
         // ---------------- 需人工确认（不阻断通过） ----------------
         $confirms = [];
@@ -265,13 +240,11 @@ class ProductAuditRuleService
         $packAbnormal = ($packRaw !== '' && $packValid === 0);
         if (!$missingRequired) {
             foreach (self::OPTIONAL_FIELDS as $key => $label) {
-                $raw = $key === 'packaging_image' ? $packRaw : trim((string)($extValues[$key] ?? ''));
+                $raw = trim((string)($extValues[$key] ?? ''));
                 if ($raw !== '') continue;
-                $fix = $key === 'packaging_image'
-                    ? '不阻断通过；建议上传清晰包装图，审核更快'
-                    : ($key === 'box_spec'
-                        ? '不阻断通过；可提示商户补充，便于确认单箱数量与下单'
-                        : '不阻断通过；可提示商户补充');
+                $fix = $key === 'box_spec'
+                    ? '不阻断通过；可提示商户补充，便于确认单箱数量与下单'
+                    : '不阻断通过；可提示商户补充';
                 $suggestions[] = [
                     'key' => 'opt-' . $key,
                     'title' => '选填未填：' . $label,
@@ -324,13 +297,11 @@ class ProductAuditRuleService
         }
         if ($visibleSkus) {
             $passed[] = ['key' => 'sku', 'label' => '可售规格', 'evidence' => count($visibleSkus) . ' 个可售规格'];
-            if ($isTierRequired && !$missingTierUniques) {
-                $passed[] = ['key' => 'tier', 'label' => '1 件档覆盖', 'evidence' => '全部可售规格已覆盖'];
-            }
+
             if (!$missingCostLabels) {
                 $passed[] = ['key' => 'cost', 'label' => '成本价', 'evidence' => '各规格最低成本价已填齐'];
                 if (!$negative) {
-                    $passed[] = ['key' => 'negative', 'label' => '负毛利', 'evidence' => '未发现负毛利（售价/档位价 ≥ 成本价）'];
+                    $passed[] = ['key' => 'negative', 'label' => '负毛利', 'evidence' => '未发现负毛利（售价 ≥ 成本价）'];
                 }
             }
         }
@@ -431,7 +402,6 @@ class ProductAuditRuleService
             '图片数量（张，仅数量，未识别图片内容）' => $imageCount,
             '商品详情字数' => self::uLen(trim($contentText)),
             '可售规格数' => count($visibleSkus),
-            '档位价档数' => count($tiers),
             '成本价情况' => $costState,
             '负毛利情况' => $negState,
             '能力边界' => '未识别图片内容；未读取证照原件、配料表/包装标签实拍；仅依据上述业务文本与规则体检结果；AI 不引用法规、不打分、不判定通过/驳回',
@@ -525,17 +495,14 @@ class ProductAuditRuleService
             if (!empty($it['price_below_cost'])) {
                 $lows[] = '对外批发价 ' . self::money($it['price'] ?? 0);
             }
-            foreach ((array)($it['tier_below_cost'] ?? []) as $t) {
-                $t = is_array($t) ? $t : [];
-                $lows[] = '起订 ' . (int)($t['min_qty'] ?? 0) . ' 件 ' . self::money($t['price'] ?? 0);
-            }
+
             $sku = (string)($it['sku'] ?? ($it['sku_unique'] ?? '默认规格'));
             if ($sku === '') $sku = '默认规格';
             $parts[] = $sku . '：' . ($lows ? implode('、', $lows) : '低于成本') . '；成本 ' . self::money($it['cost'] ?? 0);
         }
         $out = implode('；', $parts);
         if (count($items) > 4) $out .= '；等 ' . count($items) . ' 项';
-        return $out !== '' ? $out : '售价或档位价低于成本价';
+        return $out !== '' ? $out : '售价低于成本价';
     }
 
     // ==================================================================
@@ -604,24 +571,14 @@ class ProductAuditRuleService
                     'key' => 'sku',
                     'title' => '暂无可售规格（无可见规格）',
                     'evidence' => $ev,
-                    'fix' => '补齐可售规格与 1 件档（对外批发价），并为各规格填写最低成本价后重新提交；或由平台代录重建；不可通过',
+                    'fix' => '补齐可售规格，并为各规格填写最低成本价后重新提交；或由平台代录重建；不可通过',
                     'who' => '商户 / 平台运营',
                     'tag' => '阻断',
                     'extra' => ['sku_count' => 0],
                 ];
                 continue;
             }
-            if ($key === 'tier') {
-                $out[] = [
-                    'key' => 'tier',
-                    'title' => '1 件档未覆盖全部可售规格',
-                    'evidence' => $detail !== '' ? $detail : '1 件档未覆盖全部可售规格',
-                    'fix' => '补齐每个可售规格的 1 件档（对外批发价）后重新提交；缺 1 件档覆盖不能通过审核',
-                    'who' => '商户 / 平台运营',
-                    'tag' => '阻断',
-                ];
-                continue;
-            }
+
             if ($key === 'cost') {
                 $out[] = [
                     'key' => 'cost',
@@ -663,9 +620,9 @@ class ProductAuditRuleService
 
     /**
      * 本地兜底阻断（与 P0-3 ProductAuditPrecheckService 同口径；独立 P0-2/旧后端时使用）：
-     * 售价≤0 / 主图空或格式异常 / 无可见规格 / 1 件档未覆盖 / 缺成本（可见规格成本≤0，无规格回退商品级）。
+     * 售价≤0 / 主图空或格式异常 / 无可见规格 / 缺成本（可见规格成本≤0，无规格回退商品级）。
      */
-    public static function localBlocks(array $product, array $visibleSkus, array $missingTierUniques, array $skuLabelByUnique, array $missingCostLabels, bool $isTierRequired): array
+    public static function localBlocks(array $product, array $visibleSkus, array $missingCostLabels): array
     {
         $out = [];
         $price = (float)($product['price'] ?? 0);
@@ -715,7 +672,7 @@ class ProductAuditRuleService
                 'key' => 'sku',
                 'title' => '暂无可售规格（无可见规格）',
                 'evidence' => $ev,
-                'fix' => '补齐可售规格与 1 件档（对外批发价），并为各规格填写最低成本价后重新提交；或由平台代录重建；不可通过',
+                'fix' => '补齐可售规格，并为各规格填写最低成本价后重新提交；或由平台代录重建；不可通过',
                 'who' => '商户 / 平台运营',
                 'tag' => '阻断',
                 'extra' => ['sku_count' => 0],
@@ -733,18 +690,7 @@ class ProductAuditRuleService
             }
             return $out;
         }
-        if ($isTierRequired && $missingTierUniques) {
-            $labels = [];
-            foreach ($missingTierUniques as $u) $labels[] = $skuLabelByUnique[$u] ?? ($u !== '' ? $u : '默认规格');
-            $out[] = [
-                'key' => 'tier',
-                'title' => '1 件档未覆盖全部可售规格',
-                'evidence' => '1 件档未覆盖规格：' . implode('、', array_slice($labels, 0, 5)),
-                'fix' => '补齐每个可售规格的 1 件档（对外批发价）后重新提交；缺 1 件档覆盖不能通过审核',
-                'who' => '商户 / 平台运营',
-                'tag' => '阻断',
-            ];
-        }
+
         if ($missingCostLabels) {
             $out[] = [
                 'key' => 'cost',
