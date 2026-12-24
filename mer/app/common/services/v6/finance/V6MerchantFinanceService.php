@@ -675,19 +675,21 @@ class V6MerchantFinanceService
         try {
             $b = ['mer' => $merId, 'from' => $period['from'], 'to' => $period['to']];
             $sql = 'SELECT'
-                . ' ' . V6FinanceSupport::centsExpr('p.merchant_gross') . ' AS gross_cents,'
+                . ' ' . V6FinanceSupport::centsExpr('CASE WHEN p.status <> 3 THEN p.merchant_gross ELSE 0 END') . ' AS gross_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('CASE WHEN p.status = 1 THEN p.merchant_gross ELSE 0 END') . ' AS pending_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('CASE WHEN p.status = 2 THEN p.merchant_gross ELSE 0 END') . ' AS settled_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('CASE WHEN p.status = 3 THEN p.merchant_gross ELSE 0 END') . ' AS reversed_cents,'
-                . ' COUNT(*) AS cnt'
+                . ' SUM(CASE WHEN p.status <> 3 THEN 1 ELSE 0 END) AS valid_cnt,'
+                . ' SUM(CASE WHEN p.status = 3 THEN 1 ELSE 0 END) AS reversed_cnt'
                 . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p'
                 . ' WHERE p.mer_id = :mer AND p.create_time BETWEEN :from AND :to AND p.is_test = 0';
             $r = Db::query($sql, $b);
             $rr = is_array($r) && isset($r[0]) ? $r[0] : null;
             if ($rr !== null) {
                 $book = [
-                    'source' => 'eb_meishida_order_profit（分润快照商户毛利）',
-                    'snapshot_count' => (int)$rr['cnt'],
+                    'source' => 'eb_meishida_order_profit（分润快照商户毛利；合计剔除已冲正 status=3，冲正单单列 reversed）',
+                    'snapshot_count' => (int)$rr['valid_cnt'],
+                    'reversed_count' => (int)$rr['reversed_cnt'],
                     'merchant_gross_cents' => (int)$rr['gross_cents'],
                     'merchant_gross' => V6FinanceSupport::centsToYuan((int)$rr['gross_cents']),
                     'pending_cents' => (int)$rr['pending_cents'],
@@ -732,6 +734,10 @@ class V6MerchantFinanceService
         // ---- 差异明细（四类，各自 try/catch，最后合并分页）----
         $items = [];
         $counts = ['missing_snapshot' => 0, 'amount_mismatch' => 0, 'refund_not_reversed' => 0, 'pay_recon' => 0];
+        $handledCounts = ['missing_snapshot' => 0, 'amount_mismatch' => 0, 'refund_not_reversed' => 0, 'pay_recon' => 0];
+        $excludedTestCounts = ['missing_snapshot' => 0, 'amount_mismatch' => 0, 'refund_not_reversed' => 0, 'pay_recon' => 0];
+        $handledTimeSkew = 0;
+        $testOrderIds = V6FinanceSupport::testOrderIds();
 
         // 1) 漏结：本期内已支付订单没有分润快照
         if ($diffType === 'all' || $diffType === 'missing_snapshot') {
@@ -781,6 +787,7 @@ class V6MerchantFinanceService
                 $w = ' WHERE p.mer_id = :mer AND p.create_time BETWEEN :from AND :to AND p.is_test = 0'
                     . ' AND o.order_id IS NOT NULL'
                     . ' AND ABS(p.settle_amount - (o.pay_price - o.pay_postage)) > 0.01';
+                $w .= V6FinanceSupport::profitExcludeSql('p.', $b);
                 $w2 = '';
                 $base = ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p'
                     . ' LEFT JOIN ' . self::P . V6FinanceSupport::T_ORDER . ' o ON o.order_id = p.order_id';
@@ -810,6 +817,7 @@ class V6MerchantFinanceService
                 $b = ['mer' => $merId, 'from' => $period['from'], 'to' => $period['to']];
                 $w = ' WHERE p.mer_id = :mer AND p.create_time BETWEEN :from AND :to AND p.is_test = 0'
                     . ' AND o.status = -1 AND p.status <> 3';
+                $w .= V6FinanceSupport::profitExcludeSql('p.', $b);
                 $base = ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p'
                     . ' LEFT JOIN ' . self::P . V6FinanceSupport::T_ORDER . ' o ON o.order_id = p.order_id';
                 $c = Db::query('SELECT COUNT(*) AS c' . $base . $w, $b);
@@ -832,20 +840,36 @@ class V6MerchantFinanceService
         }
 
         // 4) 支付对账差异（平台支付对账落库，按 mer_id 维度取本店）
+        //    口径：已处理(handled=true)单列不计入「待核对」；测试订单(profit.test_order_ids)的 fake_paid 等噪音单列 excluded，不进明细/待核对
         if ($diffType === 'all' || $diffType === 'pay_recon') {
             try {
                 $b = ['mer' => $merId];
                 $w = ' WHERE d.mer_id = :mer';
-                $c = Db::query('SELECT COUNT(*) AS c FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d' . $w, $b);
-                $counts['pay_recon'] = (int)($c[0]['c'] ?? 0);
+                $notTest = $testOrderIds
+                    ? ' AND d.local_order_id NOT IN (' . implode(',', array_map('intval', $testOrderIds)) . ')'
+                    : '';
+                $c = Db::query('SELECT'
+                    . ' SUM(CASE WHEN d.status = 0 THEN 1 ELSE 0 END) AS pending_cnt,'
+                    . ' SUM(CASE WHEN d.status <> 0 THEN 1 ELSE 0 END) AS handled_cnt,'
+                    . ' SUM(CASE WHEN d.status <> 0 AND d.diff_type = \'time_skew\' THEN 1 ELSE 0 END) AS handled_skew_cnt'
+                    . ' FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d' . $w . $notTest, $b);
+                $counts['pay_recon'] = (int)($c[0]['pending_cnt'] ?? 0);
+                $handledCounts['pay_recon'] = (int)($c[0]['handled_cnt'] ?? 0);
+                $handledTimeSkew = (int)($c[0]['handled_skew_cnt'] ?? 0);
+                if ($testOrderIds) {
+                    $ex = Db::query('SELECT COUNT(*) AS c FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d' . $w
+                        . ' AND d.local_order_id IN (' . implode(',', array_map('intval', $testOrderIds)) . ')', $b);
+                    $excludedTestCounts['pay_recon'] = (int)($ex[0]['c'] ?? 0);
+                }
                 if ($diffType !== 'all') {
                     $rows = Db::query('SELECT d.diff_id, d.bill_date, d.diff_type, d.fund_flag, d.out_trade_no, d.local_order_id,'
                         . ' d.local_amount, d.wx_amount, d.status, d.evidence'
-                        . ' FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d' . $w
+                        . ' FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d' . $w . $notTest
                         . ' ORDER BY d.bill_date DESC, d.diff_id DESC LIMIT ' . (int)$offset . ',' . (int)$pageSize, $b);
                     foreach ((array)$rows as $r) {
                         $lc = V6FinanceSupport::toCents($r['local_amount']);
                         $wc = V6FinanceSupport::toCents($r['wx_amount']);
+                        $handled = (int)$r['status'] !== 0;
                         $items[] = [
                             'diff_type' => 'pay_recon',
                             'diff_type_text' => '支付对账差异（' . (string)$r['diff_type'] . '）',
@@ -861,7 +885,8 @@ class V6MerchantFinanceService
                             'diff' => V6FinanceSupport::centsToYuan($this->subCents($lc, $wc)),
                             'happened_at' => V6FinanceSupport::strOrNull($r['bill_date']),
                             'evidence' => V6FinanceSupport::strOrNull($r['evidence']),
-                            'handled' => (int)$r['status'] !== 0,
+                            'handled' => $handled,
+                            'handled_text' => $handled ? '已处理' : '待核对',
                         ];
                     }
                 }
@@ -869,7 +894,17 @@ class V6MerchantFinanceService
                 $degraded[] = 'reconcile.pay_recon';
                 $detail['reconcile.pay_recon'] = '支付对账差异表不可读';
                 $counts['pay_recon'] = null;
+                $handledCounts['pay_recon'] = null;
             }
+        }
+
+        $handledTotal = 0;
+        foreach ($handledCounts as $v) {
+            $handledTotal += (int)$v;
+        }
+        $excludedTestTotal = 0;
+        foreach ($excludedTestCounts as $v) {
+            $excludedTestTotal += (int)$v;
         }
 
         // all 模式：四类明细在内存里合并后按时间倒序分页（数据量小，且跨 4 张表）
@@ -889,20 +924,31 @@ class V6MerchantFinanceService
                 $diffTotal += (int)$v;
             }
         } else {
-            $total = (int)($counts[$diffType] ?? 0);
+            // 列表含已处理行（handled=true），分页 total 与列表一致；diff_total 只算未处理待核对
+            $total = (int)($counts[$diffType] ?? 0) + (int)($handledCounts[$diffType] ?? 0);
             $totalAvailable = $counts[$diffType] !== null;
-            $diffTotal = $total;
+            $diffTotal = (int)($counts[$diffType] ?? 0);
         }
 
+        $handledNote = $handledTotal > 0
+            ? ('另有 ' . $handledTotal . ' 条已处理' . ($handledTimeSkew > 0 && $handledTimeSkew === $handledTotal ? '时间偏差' : '差异') . '（不计入待核对）')
+            : '';
         $data = V6FinanceSupport::pageEnvelope($items, $total, $page, $pageSize, [
             'period' => ['code' => $period['code_period'], 'label' => $period['label'], 'from' => $period['from'], 'to' => $period['to']],
             'book' => $book,
             'cash' => $cash,
             'diff_counts' => $counts,
+            'handled_counts' => $handledCounts,
+            'excluded_test_order_counts' => $excludedTestCounts,
             'diff_total' => $diffTotal,
+            'pending_total' => $diffTotal,
+            'handled_total' => $handledTotal,
+            'handled_time_skew_count' => $handledTimeSkew,
+            'excluded_test_order_count' => $excludedTestTotal,
+            'handled_note' => $handledNote,
             'total_available' => $totalAvailable,
             'filters' => ['diff_type' => $diffType],
-            'note' => '对账口径：账面=分润快照品牌毛利；流水=提现单与实际支付。差异四类：漏结 / 金额不一致 / 退款未冲正 / 支付对账差异。',
+            'note' => '对账口径：账面=分润快照品牌毛利（合计剔除已冲正，冲正单单列 reversed）；流水=提现单与实际支付。差异四类：漏结 / 金额不一致 / 退款未冲正 / 支付对账差异。diff_total/「发现 N 项差异」只统计未处理待核对；handled=true 的已处理项（如 time_skew 时间偏差）单列 handled_total 与 handled_time_skew_count；测试订单（profit.test_order_ids）的差异单列 excluded_test_order_count，不计入待核对。',
             'caliber' => V6FinanceSupport::merchantCaliber([
                 'reconcile_sources' => 'order_profit + store_order + financial + pay_recon_diff',
             ]),
@@ -915,13 +961,15 @@ class V6MerchantFinanceService
     {
         $out = [];
         $b = ['mer' => $merId, 'from' => $period['from'], 'to' => $period['to']];
+        $testOrderIds = V6FinanceSupport::testOrderIds();
 
         try {
+            $wTest = V6FinanceSupport::orderExcludeSql('o.', $b);
             $rows = Db::query('SELECT o.order_id, o.order_sn, o.pay_price, o.pay_time'
                 . ' FROM ' . self::P . V6FinanceSupport::T_ORDER . ' o'
                 . ' LEFT JOIN ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ON p.order_id = o.order_id AND p.is_test = 0'
                 . ' WHERE o.paid = 1 AND o.is_del = 0 AND o.status <> -1 AND o.mer_id = :mer'
-                . ' AND o.pay_time BETWEEN :from AND :to AND p.id IS NULL'
+                . ' AND o.pay_time BETWEEN :from AND :to AND p.id IS NULL' . $wTest
                 . ' ORDER BY o.pay_time DESC LIMIT 200', $b);
             foreach ((array)$rows as $r) {
                 $c = V6FinanceSupport::toCents($r['pay_price']);
@@ -947,11 +995,12 @@ class V6MerchantFinanceService
         }
 
         try {
+            $wTest = V6FinanceSupport::profitExcludeSql('p.', $b);
             $rows = Db::query('SELECT p.order_id, p.settle_amount, o.order_sn, o.pay_price, o.pay_postage, p.create_time'
                 . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p'
                 . ' LEFT JOIN ' . self::P . V6FinanceSupport::T_ORDER . ' o ON o.order_id = p.order_id'
                 . ' WHERE p.mer_id = :mer AND p.create_time BETWEEN :from AND :to AND p.is_test = 0'
-                . ' AND o.order_id IS NOT NULL AND ABS(p.settle_amount - (o.pay_price - o.pay_postage)) > 0.01'
+                . ' AND o.order_id IS NOT NULL AND ABS(p.settle_amount - (o.pay_price - o.pay_postage)) > 0.01' . $wTest
                 . ' ORDER BY p.create_time DESC LIMIT 200', $b);
             foreach ((array)$rows as $r) {
                 $bookC = V6FinanceSupport::toCents($r['settle_amount']);
@@ -964,11 +1013,12 @@ class V6MerchantFinanceService
         }
 
         try {
+            $wTest = V6FinanceSupport::profitExcludeSql('p.', $b);
             $rows = Db::query('SELECT p.order_id, p.merchant_gross, p.status AS pstatus, o.order_sn, p.create_time'
                 . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p'
                 . ' LEFT JOIN ' . self::P . V6FinanceSupport::T_ORDER . ' o ON o.order_id = p.order_id'
                 . ' WHERE p.mer_id = :mer AND p.create_time BETWEEN :from AND :to AND p.is_test = 0'
-                . ' AND o.status = -1 AND p.status <> 3'
+                . ' AND o.status = -1 AND p.status <> 3' . $wTest
                 . ' ORDER BY p.create_time DESC LIMIT 200', $b);
             foreach ((array)$rows as $r) {
                 $out[] = $this->diffItem('refund_not_reversed', '订单已退款但分润快照未冲正', 'high',
@@ -980,13 +1030,17 @@ class V6MerchantFinanceService
         }
 
         try {
+            $notTest = $testOrderIds
+                ? ' AND d.local_order_id NOT IN (' . implode(',', array_map('intval', $testOrderIds)) . ')'
+                : '';
             $rows = Db::query('SELECT d.diff_id, d.bill_date, d.diff_type, d.fund_flag, d.out_trade_no, d.local_order_id,'
                 . ' d.local_amount, d.wx_amount, d.status, d.evidence'
-                . ' FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d WHERE d.mer_id = :mer'
+                . ' FROM ' . self::P . V6FinanceSupport::T_RECON_DIFF . ' d WHERE d.mer_id = :mer' . $notTest
                 . ' ORDER BY d.bill_date DESC, d.diff_id DESC LIMIT 200', ['mer' => $merId]);
             foreach ((array)$rows as $r) {
                 $lc = V6FinanceSupport::toCents($r['local_amount']);
                 $wc = V6FinanceSupport::toCents($r['wx_amount']);
+                $handled = (int)$r['status'] !== 0;
                 $out[] = [
                     'diff_type' => 'pay_recon',
                     'diff_type_text' => '支付对账差异（' . (string)$r['diff_type'] . '）',
@@ -1002,7 +1056,8 @@ class V6MerchantFinanceService
                     'diff' => V6FinanceSupport::centsToYuan($this->subCents($lc, $wc)),
                     'happened_at' => V6FinanceSupport::strOrNull($r['bill_date']),
                     'evidence' => V6FinanceSupport::strOrNull($r['evidence']),
-                    'handled' => (int)$r['status'] !== 0,
+                    'handled' => $handled,
+                    'handled_text' => $handled ? '已处理' : '待核对',
                 ];
             }
         } catch (\Throwable $e) {

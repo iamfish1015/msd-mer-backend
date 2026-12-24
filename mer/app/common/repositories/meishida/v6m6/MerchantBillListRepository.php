@@ -105,6 +105,9 @@ class MerchantBillListRepository
         if ($status > 0) {
             $where .= ' AND p.status = :st';
             $bind['st'] = $status;
+        } else {
+            // 口径：status=all（默认）时合计与明细均剔除已冲正（status=3）；查看冲正单请传 status=3/reversed
+            $where .= ' AND p.status <> 3';
         }
 
         $sql = "SELECT p.id AS profit_id, p.order_id, p.mer_id, p.status, p.rule_mode, p.line_status,
@@ -143,6 +146,7 @@ class MerchantBillListRepository
                 "SELECT COUNT(*) AS order_count,
                         " . $this->sumCents('p.profit_amount') . " AS profit_total_cents,
                         " . $this->sumCents('p.cost_amount + p.cost_module_amount + COALESCE(o.pay_postage, 0)') . " AS cost_total_cents,
+                        " . $this->sumCents('COALESCE(o.pay_price, 0)') . " AS pay_total_cents,
                         " . $this->sumCents('p.platform_fee') . " AS platform_fee_total_cents,
                         " . $this->sumCents('p.distributor_fee') . " AS distributor_fee_total_cents,
                         " . $this->sumCents('p.merchant_gross') . " AS merchant_gross_total_cents
@@ -162,7 +166,30 @@ class MerchantBillListRepository
                 'merchant_gross_total' => V6M6Caliber::centsToAmount((int)($s['merchant_gross_total_cents'] ?? 0)),
                 'cost_total_cents' => (int)($s['cost_total_cents'] ?? 0),
                 'cost_total' => V6M6Caliber::centsToAmount((int)($s['cost_total_cents'] ?? 0)), // 含运费
+                'pay_total_cents' => (int)($s['pay_total_cents'] ?? 0),
+                'pay_total' => V6M6Caliber::centsToAmount((int)($s['pay_total_cents'] ?? 0)),
             ];
+            // 已冲正单单独统计（不计入上方合计/明细）
+            if ($status === 0) {
+                $revWhere = "p.mer_id = :mer AND p.is_test = 0 AND p.status = 3";
+                $revBind = ['mer' => $merId];
+                if ($testIds) {
+                    $revWhere .= ' AND p.order_id NOT IN (' . implode(',', array_map('intval', $testIds)) . ')';
+                }
+                if ($from !== '') {
+                    $revWhere .= ' AND p.create_time >= :from';
+                    $revBind['from'] = $from . ' 00:00:00';
+                }
+                if ($to !== '') {
+                    $revWhere .= ' AND p.create_time <= :to';
+                    $revBind['to'] = $to . ' 23:59:59';
+                }
+                $rv = Db::query("SELECT COUNT(*) AS c, " . $this->sumCents('p.merchant_gross') . " AS mg
+                                 FROM `eb_" . V6M6Caliber::PROFIT_TABLE . "` p WHERE {$revWhere}", $revBind);
+                $summary['reversed_order_count'] = (int)($rv[0]['c'] ?? 0);
+                $summary['reversed_merchant_gross_total_cents'] = (int)($rv[0]['mg'] ?? 0);
+                $summary['reversed_merchant_gross_total'] = V6M6Caliber::centsToAmount((int)($rv[0]['mg'] ?? 0));
+            }
         } catch (\Throwable $e) {
             $degraded[] = 'bill.summary.unavailable';
             $degradedDetail['bill.summary.unavailable'] = '汇总统计失败';
@@ -502,12 +529,13 @@ class MerchantBillListRepository
 
         try {
             $row = Db::query(
-                "SELECT COUNT(*) AS order_count,
-                        " . $this->summaryCents('p.profit_amount') . " AS gross_cents,
-                        " . $this->summaryCents('p.merchant_gross') . " AS merchant_net_cents,
-                        " . $this->summaryCents('p.platform_fee') . " AS platform_fee_cents,
-                        " . $this->summaryCents('p.distributor_fee') . " AS distributor_fee_cents,
-                        " . $this->summaryCents('p.cost_amount + p.cost_module_amount') . " AS cost_cents,
+                "SELECT SUM(CASE WHEN p.status <> 3 THEN 1 ELSE 0 END) AS order_count,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN p.profit_amount ELSE 0 END') . " AS gross_cents,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN p.merchant_gross ELSE 0 END') . " AS merchant_net_cents,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN p.platform_fee ELSE 0 END') . " AS platform_fee_cents,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN p.distributor_fee ELSE 0 END') . " AS distributor_fee_cents,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN p.cost_amount + p.cost_module_amount + COALESCE(o.pay_postage, 0) ELSE 0 END') . " AS cost_cents,
+                        " . $this->summaryCents('CASE WHEN p.status <> 3 THEN COALESCE(o.pay_price, 0) ELSE 0 END') . " AS pay_cents,
                         SUM(CASE WHEN p.status = 1 THEN CAST(ROUND(p.merchant_gross * 100) AS SIGNED) ELSE 0 END) AS pending_cents,
                         SUM(CASE WHEN p.status = 2 THEN CAST(ROUND(p.merchant_gross * 100) AS SIGNED) ELSE 0 END) AS settled_cents,
                         SUM(CASE WHEN p.status = 3 THEN CAST(ROUND(p.merchant_gross * 100) AS SIGNED) ELSE 0 END) AS reversed_cents,
@@ -518,6 +546,7 @@ class MerchantBillListRepository
                         SUM(CASE WHEN p.status = 2 THEN 1 ELSE 0 END) AS settled_count,
                         SUM(CASE WHEN p.status = 3 THEN 1 ELSE 0 END) AS reversed_count
                  FROM `eb_" . V6M6Caliber::PROFIT_TABLE . "` p
+                 LEFT JOIN `eb_" . V6M6Caliber::ORDER_TABLE . "` o ON o.order_id = p.order_id
                  WHERE {$where}",
                 $bind
             );
@@ -557,14 +586,17 @@ class MerchantBillListRepository
             'merchant_net' => V6M6Caliber::centsToAmount((int)($r['merchant_net_cents'] ?? 0)),
             'cost_total_cents' => (int)($r['cost_cents'] ?? 0),
             'cost_total' => V6M6Caliber::centsToAmount((int)($r['cost_cents'] ?? 0)),
+            'pay_total_cents' => (int)($r['pay_cents'] ?? 0),
+            'pay_total' => V6M6Caliber::centsToAmount((int)($r['pay_cents'] ?? 0)),
             'reversed_cents' => (int)($r['reversed_cents'] ?? 0),
             'reversed' => V6M6Caliber::centsToAmount((int)($r['reversed_cents'] ?? 0)),
+            'reversed_order_count' => (int)($r['reversed_count'] ?? 0),
             'status_breakdown' => [
                 'pending' => ['count' => (int)($r['pending_count'] ?? 0), 'amount' => V6M6Caliber::centsToAmount((int)($r['pending_cents'] ?? 0))],
                 'settled' => ['count' => (int)($r['settled_count'] ?? 0), 'amount' => V6M6Caliber::centsToAmount((int)($r['settled_cents'] ?? 0))],
                 'reversed' => ['count' => (int)($r['reversed_count'] ?? 0), 'amount' => V6M6Caliber::centsToAmount((int)($r['reversed_cents'] ?? 0))],
             ],
-            'rule' => '本期口径：待结=status1 商户毛利合计；已结=status2；逾期=待结中超账期（' . $creditDays . ' 天，起算点=分润快照生成时间 create_time）的部分；金额含运费不含税',
+            'rule' => '本期口径：合计（单量/可分配利润/成本/实付/三项分佣）剔除已冲正(status=3)，冲正单单列 reversed；待结=status1 商户毛利合计；已结=status2；逾期=待结中超账期（' . $creditDays . ' 天，起算点=分润快照生成时间 create_time）的部分；成本含运费；金额含运费不含税',
         ];
 
         return $this->summaryOk($period, $data, $degraded, $degradedDetail, $t0, [
@@ -573,10 +605,10 @@ class MerchantBillListRepository
         ]);
     }
 
-    /** 金额列 → 整数分（SUM 前先四舍五入到分，避免 decimal 转浮点） */
+    /** 金额列 → 整数分（SUM 前先四舍五入到分，避免 decimal 转浮点；表达式整体加括号，保证 a+b 先算再 *100） */
     private function sumCents(string $expr): string
     {
-        return 'SUM(CAST(ROUND(' . $expr . ' * 100) AS SIGNED))';
+        return 'SUM(CAST(ROUND((' . $expr . ') * 100) AS SIGNED))';
     }
 
     /** 金额列 → 整数分（SUM 前先四舍五入到分，避免 decimal 转浮点） */
@@ -642,7 +674,7 @@ class MerchantBillListRepository
             'caliber' => $this->meta($t0, [], $degraded, $degradedDetail, array_merge([
                 'period' => $period,
                 'amount_unit' => '出参 *_cents 为整数分；不带 _cents 的为两位小数字符串（仅展示）',
-                'summary_rule' => '本期应收=status1 待结商户毛利；已收=status2 已结；逾期=待结中超账期（起算点=分润快照生成时间 create_time）',
+                'summary_rule' => '合计（单量/可分配利润/成本/实付/三项分佣）剔除已冲正(status=3)，冲正单单列 reversed/status_breakdown.reversed；本期应收=status1 待结商户毛利；已收=status2 已结；逾期=待结中超账期（起算点=分润快照生成时间 create_time）；成本含运费',
             ], $more)),
             'degraded' => array_values(array_unique($degraded)),
         ];

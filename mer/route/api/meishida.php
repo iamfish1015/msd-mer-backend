@@ -699,6 +699,8 @@ Route::group('meishida/profit', function () {
     Route::get('orders', [app\controller\api\meishida\ProfitController::class, 'orders']);
     Route::get('rule', [app\controller\api\meishida\ProfitController::class, 'rule']);
     Route::get('mine', [app\controller\api\meishida\ProfitController::class, 'mine']);
+    // 2026-12-25：我的页「待结算/分润」摘要（统一口径，只读本人；分销员+供货方）
+    Route::get('settle-summary', [app\controller\api\meishida\ProfitController::class, 'settleSummary']);
 })->middleware(UserTokenMiddleware::class);
 
 // D-456: 人气榜周榜（D-456 快照）

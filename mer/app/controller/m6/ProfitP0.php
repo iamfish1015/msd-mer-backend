@@ -143,19 +143,77 @@ class ProfitP0 extends BaseController
     {
         return $this->read('m6/product/profit-summary', function () {
             $hasProfitPerm = false;
+            $hasCostPerm = false;
             try {
                 /** @var V6MerchantContextService $ctxSvc */
                 $ctxSvc = app()->make(V6MerchantContextService::class);
                 $ctx = $ctxSvc->resolve((int)$this->request->adminId());
                 $hasProfitPerm = $ctxSvc->can($ctx, 'profit.bill.view');
+                $hasCostPerm = $ctxSvc->can($ctx, 'product.cost.view');
             } catch (\Throwable $e) {
                 $hasProfitPerm = false;
+                $hasCostPerm = false;
             }
-            return app()->make(V6ProfitP0ProductService::class)->summary(
+            // 服务层先按「全量」计算，再由控制器按权限码裁剪（成本/净利=product.cost.view；毛利/分润=profit.bill.view；店主天然全有）
+            $res = app()->make(V6ProfitP0ProductService::class)->summary(
                 $this->params(['product_id', 'sku_unique', 'period', 'date_from', 'date_to']),
                 $this->merId(),
-                $hasProfitPerm
+                true
             );
+            $d = (array)($res['data'] ?? []);
+            $profitKeys = ['gross_cents', 'platform_cents', 'distributor_cents', 'staff_cents', 'merchant_net_cents', 'rounding_cents', 'zero_profit_count'];
+            $costKeys = ['supply_cents', 'delivery_cents', 'packing_cents', 'cost_total_cents'];
+            $addDegraded = [];
+            if (!$hasProfitPerm) {
+                $d['profit'] = null;
+                $d['rate'] = ['natural' => null, 'lines' => []];
+                $addDegraded[] = 'profit_perm_denied';
+            }
+            if (!$hasCostPerm) {
+                $d['cost'] = null;
+                if (is_array($d['profit'] ?? null)) {
+                    $d['profit']['merchant_net_cents'] = null;
+                }
+                $addDegraded[] = 'cost_perm_denied';
+            }
+            if ((!$hasProfitPerm || !$hasCostPerm) && isset($d['products']) && is_array($d['products'])) {
+                foreach ($d['products'] as &$row) {
+                    if (!$hasProfitPerm) {
+                        foreach ($profitKeys as $k) {
+                            if (array_key_exists($k, $row)) $row[$k] = null;
+                        }
+                    }
+                    if (!$hasCostPerm) {
+                        foreach ($costKeys as $k) {
+                            if (array_key_exists($k, $row)) $row[$k] = null;
+                        }
+                        if (array_key_exists('merchant_net_cents', $row)) $row['merchant_net_cents'] = null;
+                    }
+                }
+                unset($row);
+            }
+            if ((!$hasProfitPerm || !$hasCostPerm) && isset($d['totals']) && is_array($d['totals'])) {
+                if (!$hasProfitPerm) {
+                    foreach ($profitKeys as $k) {
+                        if (array_key_exists($k, $d['totals'])) $d['totals'][$k] = null;
+                    }
+                }
+                if (!$hasCostPerm) {
+                    foreach ($costKeys as $k) {
+                        if (array_key_exists($k, $d['totals'])) $d['totals'][$k] = null;
+                    }
+                    if (array_key_exists('merchant_net_cents', $d['totals'])) $d['totals']['merchant_net_cents'] = null;
+                }
+            }
+            $d['profit_perm'] = $hasProfitPerm;
+            $d['cost_perm'] = $hasCostPerm;
+            $deg = array_merge((array)($res['degraded'] ?? []), $addDegraded);
+            if (is_array($d['cost'] ?? null) && (in_array('delivery_cost_missing', $deg, true) || in_array('packing_cost_missing', $deg, true))) {
+                $d['cost']['degraded_hint'] = '成本明细未配置/未确认，毛利偏高（不补 0）';
+            }
+            $res['data'] = $d;
+            $res['degraded'] = array_values(array_unique($deg));
+            return $res;
         });
     }
 

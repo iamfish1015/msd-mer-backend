@@ -25,6 +25,7 @@ use app\common\repositories\store\product\{
     ProductAttrValueRepository,
     ProductRepository
 };
+use app\common\services\meishida\OrderSkuSnapshotService;
 use app\common\repositories\user\{
     UserAddressRepository,
     UserBillRepository,
@@ -287,6 +288,8 @@ class MerchantOrderCreateRepository extends StoreOrderRepository
                 // 1. 减库存,加销量,加使用积分抵扣金额总数 product_attr, attr_value,  product
                 $remainingPrice = $groupOrder['pay_price'];
                 foreach ($carts as $key => $cart) {
+                    // 规格级售卖单位/包装规格随 cart_info 冻结（SKU 级优先，缺失回退商品级）
+                    $cart = OrderSkuSnapshotService::freeze($cart);
                     $productAttrValueRepository->descStock($cart['productAttr']['product_id'], $cart['productAttr']['unique'], $cart['cart_num']);
                     $productRepository->descStock($cart['product']['product_id'], $cart['cart_num']);
                     if ($cart['integral'] && $cart['integral']['use'] > 0) {

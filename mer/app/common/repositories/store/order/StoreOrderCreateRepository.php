@@ -39,6 +39,7 @@ use app\common\repositories\store\product\{
 };
 use app\common\repositories\meishida\MeishidaPromotionRepository;
 use app\common\repositories\meishida\MeishidaCommissionConfigRepository;
+use app\common\services\meishida\OrderSkuSnapshotService;
 
 class StoreOrderCreateRepository extends StoreOrderRepository
 {
@@ -2015,6 +2016,8 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                             app()->make(ProductPresellSkuRepository::class)->incCount($cart['source_id'], $cart['productAttr']['unique'], 'one_take');
                         }
 
+                        // 规格级售卖单位/包装规格随 cart_info 冻结（SKU 级优先，缺失回退商品级；历史订单读取侧兜底）
+                        $cart = OrderSkuSnapshotService::freeze($cart);
                         $order_cart = [
                             'product' => $cart['product'],
                             'productAttr' => $cart['productAttr'],

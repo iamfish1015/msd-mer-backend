@@ -34,7 +34,7 @@ class ProfitExternalConfig
         'msd_profit_ext_plat_max',
     ];
 
-    /** @var array|null 进程内缓存 */
+    /** 进程内缓存（仅单次请求内有效：Swoole 常驻进程跨 worker 不共享，改配置要立刻生效故不跨请求缓存） */
     private static $cache = null;
 
     public static function reset(): void
@@ -44,14 +44,14 @@ class ProfitExternalConfig
 
     /**
      * 读配置（容错：缺表/缺行/脏值全部回落默认，不抛错）
+     * 说明：Swoole 常驻进程下多 worker 各自持有静态缓存 → 平台改区间/开关后其它 worker 会读到旧值；
+     *       故本方法每次直读 eb_system_config_value（单次查询很轻），保证 config/save 后下一单立即生效。
      * @return array{enabled:bool,range:array{staff_min:float,staff_max:float,plat_min:float,plat_max:float},
      *               raw:array<string,string>,source:string}
      */
     public static function get(): array
     {
-        if (self::$cache !== null) {
-            return self::$cache;
-        }
+        self::$cache = null;
         $values = [];
         $source = 'default';
         try {

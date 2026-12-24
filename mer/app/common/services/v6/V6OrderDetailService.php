@@ -41,6 +41,7 @@
 
 namespace app\common\services\v6;
 
+use app\common\services\meishida\OrderSkuSnapshotService;
 use app\common\services\meishida\logistics\LogisticsSupport;
 use app\common\services\meishida\TestDataIsolationService;
 use think\facade\Db;
@@ -364,6 +365,8 @@ class V6OrderDetailService
             $prod = isset($ci['product']) && is_array($ci['product']) ? $ci['product'] : [];
             $attr = isset($ci['productAttr']) && is_array($ci['productAttr']) ? $ci['productAttr'] : [];
             $snap = isset($ci['price_snapshot']) && is_array($ci['price_snapshot']) ? $ci['price_snapshot'] : [];
+            // 规格级单位/包装规格：订单快照优先；历史订单无快照时回退当前 SKU → 商品级
+            $skuUnit = OrderSkuSnapshotService::resolve($ci, (int)($r['product_id'] ?? 0), (string)($r['product_sku'] ?? ''));
 
             $name = trim((string)($prod['store_name'] ?? ''));
             if ($name === '') {
@@ -435,7 +438,9 @@ class V6OrderDetailService
                 'store_name' => $name !== '' ? $name : null,
                 'image' => $image !== '' ? $image : null,
                 'sku' => $sku !== '' ? $sku : null,
-                'unit_name' => trim((string)($prod['unit_name'] ?? '')) ?: null,
+                // unit_name 改为该行 SKU 的售卖单位（快照 → 当前 SKU → 商品级），不再直接取商品级
+                'unit_name' => $skuUnit['unit'] !== '' ? $skuUnit['unit'] : null,
+                'box_spec' => $skuUnit['box_spec'] !== '' ? $skuUnit['box_spec'] : null,
                 // price 保留兼容：语义已改为「行单价」（= unit_price），不再是行实付金额
                 'price' => $unitPrice,
                 'unit_price' => $unitPrice,

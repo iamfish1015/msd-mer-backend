@@ -12,11 +12,11 @@
 namespace app\controller\merchant\meishida;
 
 use app\common\repositories\meishida\KefuAutoReplyRepository;
-use app\common\repositories\meishida\MerchantProductRepository;
 use app\common\services\meishida\MerchantPermService;
 use crmeb\basic\BaseController;
 use think\App;
 use think\exception\ValidateException;
+use think\facade\Db;
 
 class KefuAiAutoReply extends BaseController
 {
@@ -32,9 +32,8 @@ class KefuAiAutoReply extends BaseController
     /** GET state */
     public function state()
     {
-        $staff = $this->staff();
-        if (!$this->can($staff, 'kefu.view')) return $this->deny('kefu.view');
-        $merId = (int)$staff['mer_id'];
+        if (!$this->can('kefu.view')) return $this->deny('kefu.view');
+        $merId = $this->merId();
         $sw = $this->repo->switchState();
         $m = $this->repo->merchantState($merId);
         return app('json')->success([
@@ -46,7 +45,7 @@ class KefuAiAutoReply extends BaseController
                 'effective' => $sw['effective'],
             ],
             'complaint_24h' => $this->repo->complaints24h($merId),
-            'can_toggle' => $this->can($staff, 'kefu.reply'),
+            'can_toggle' => $this->can('kefu.reply'),
             'note' => '关闭后本品牌不再自动回复买家，买家消息仍会进入客服队列由人工回复；若已被熔断需平台解除。',
         ]);
     }
@@ -54,15 +53,14 @@ class KefuAiAutoReply extends BaseController
     /** POST toggle */
     public function toggle()
     {
-        $staff = $this->staff();
-        if (!$this->can($staff, 'kefu.reply')) return $this->deny('kefu.reply');
-        $merId = (int)$staff['mer_id'];
+        if (!$this->can('kefu.reply')) return $this->deny('kefu.reply');
+        $merId = $this->merId();
         $enabled = (int)$this->request->param('enabled', 1) === 1;
         try {
             $state = $this->repo->setMerchantEnabled(
                 $merId,
                 $enabled,
-                'merchant#' . (int)$this->request->uid(),
+                'merchant#' . (int)$this->request->merAdminId(),
                 mb_substr(trim((string)$this->request->param('reason', '')), 0, 200)
             );
         } catch (\Throwable $e) {
@@ -73,17 +71,27 @@ class KefuAiAutoReply extends BaseController
 
     // ------------------------------------------------------------------
 
-    private function staff(): array
+    /** 本店 mer_id（PC 商户 token；Request::merId() 取 MerchantTokenMiddleware 写入的 merchantId） */
+    private function merId(): int
     {
-        $uid = (int)$this->request->uid();
-        $staff = app()->make(MerchantProductRepository::class)->scopedStaffRow($uid, 0, false);
-        if ((int)$staff['mer_id'] <= 0) throw new ValidateException('品牌未绑定');
-        return $staff;
+        $merId = (int)$this->request->merId();
+        if ($merId <= 0) throw new ValidateException('品牌参数错误');
+        return $merId;
     }
 
-    private function can(array $staff, string $code): bool
+    /** PC 账号级别：0=主账号（店主）；与 Kefu.php::level() 同口径 */
+    private function level(): int
     {
-        return app()->make(MerchantPermService::class)->canWithRow($staff, $code);
+        $raw = $this->request->adminInfo();
+        $a = is_array($raw) ? $raw : (is_object($raw) ? get_object_vars($raw) : []);
+        if (array_key_exists('level', $a)) return (int)$a['level'];
+        return (int)(Db::name('merchant_admin')->where('merchant_admin_id', (int)$this->request->adminId())->value('level') ?? 1);
+    }
+
+    /** 判权：与 Kefu.php 同口径（canPc；level>0 的 PC 子账号 fail-closed，返回 403） */
+    private function can(string $code): bool
+    {
+        return app()->make(MerchantPermService::class)->canPc(['level' => $this->level(), 'mer_id' => $this->merId()], $code);
     }
 
     private function deny(string $code)

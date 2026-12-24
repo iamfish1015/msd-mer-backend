@@ -4,7 +4,7 @@
 // ----------------------------------------------------------------------
 // 路由：route/m6-profit-statement.fragment.php（glob 升序先于 route/m6.php 载入）
 // 归属：profit-statements（对账单）｜**只读**
-// 权限码（复用商户端 CATALOG）：profit.bill.view（看分润账单/对账单；ownerOnly 红线页）
+// 权限码（复用商户端 CATALOG）：profit.bill.view（看分润账单/对账单；店主天然全权，员工须店主显式授权该码）
 // 隔离：mer_id 只取会话（V6MerchantAuthMiddleware 注入 $this->request->merId()），
 //       前端传的 mer_id 一律忽略 —— 商户 A 不能查商户 B 的对账单。
 // -----------------------------------------------------------------------

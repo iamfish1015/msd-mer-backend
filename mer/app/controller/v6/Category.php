@@ -15,6 +15,7 @@
 namespace app\controller\v6;
 
 use app\common\services\meishida\ListFilter;
+use app\common\services\v6\V6CategoryFilter;
 use app\common\services\v6\V6CategoryService;
 use app\common\services\v6\V6Support;
 use crmeb\basic\BaseController;
@@ -110,7 +111,22 @@ class Category extends BaseController
      */
     public function tree()
     {
+        // 2026-12-24：平台商品列表「全部分类」要 v3 树；走已有路由（_perm product.manage.view），不改路由文件。
+        //   taxonomy=v3 → msd_cate_def 15 个一级 + 各自二级 + 未删商品数；不带该参数时与改造前逐字一致（旧平台分类树）。
+        if ((string)$this->request->param('taxonomy', '') === 'v3') {
+            return $this->cateV3Tree();
+        }
         return $this->lst();
+    }
+
+    /**
+     * GET /v6/api/product/category/tree?taxonomy=v3（2026-12-24 新增）
+     * 平台商品列表分类筛选树（商品库 v3 分类）：只读，无写库。
+     * 权限沿用 tree 路由的 _auth + _perm product.manage.view（平台商品库查看权限）。
+     */
+    public function cateV3Tree()
+    {
+        return V6Support::ok(V6CategoryFilter::platformCodeTree(), []);
     }
 
     /** POST /v6/api/product/category/save */

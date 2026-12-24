@@ -917,19 +917,19 @@ class ProfitLineBillRepository
         $merNames = $this->merNameMap($merIds);
         $list = [];
         foreach ($merIds as $mid) {
-            $name = (string)($merNames[$mid] ?? ('商户#' . $mid));
+            $name = (string)($merNames[$mid] ?? ('品牌#' . $mid));
             if (isset($lineMap[$mid])) {
                 $l = $lineMap[$mid];
+                // 2026-12-25 敏感信息收口：职人端只下发本人分成比例（distributor_rate）；
+                // 不下发平台抽成（platform_rate）、品牌留存（merchant_rate / merchant_gross_per_100）。
                 $list[] = [
                     'mer_id' => $mid,
                     'mer_name' => $name,
                     'line_id' => $l['line_id'],
+                    'distributor_name' => $l['distributor_name'],
                     'status' => 'active',
                     'status_text' => '合作中',
-                    'platform_rate' => $l['platform_rate'],
                     'distributor_rate' => $l['distributor_rate'],
-                    'merchant_rate' => $l['merchant_rate'],
-                    'merchant_gross_per_100' => $l['merchant_gross_per_100'],
                     'source_text' => $l['distributor_name'] . '线 ' . ProfitLineRules::rateText($l['distributor_rate']) . '%',
                     'hint' => '',
                 ];
@@ -938,12 +938,10 @@ class ProfitLineBillRepository
                     'mer_id' => $mid,
                     'mer_name' => $name,
                     'line_id' => 0,
+                    'distributor_name' => '',
                     'status' => 'no_line',
                     'status_text' => '未设合作线',
-                    'platform_rate' => null,
                     'distributor_rate' => null,
-                    'merchant_rate' => null,
-                    'merchant_gross_per_100' => null,
                     'source_text' => '未设合作线',
                     'hint' => '合作线未设置，联系品牌/平台',
                 ];
@@ -987,7 +985,7 @@ class ProfitLineBillRepository
                 'line_id' => (int)$p['line_id'],
                 'line_status' => (string)$p['line_status'],
                 'line_source_text' => $src['text'],
-                'platform_rate' => ProfitLineRules::rateNum($p['platform_rate']),
+                // 2026-12-25 敏感信息收口：职人收益明细不下发平台抽成比例
                 'distributor_rate' => ProfitLineRules::rateNum($p['distributor_rate']),
                 'distributor_fee' => ProfitLineRules::money($p['distributor_fee']),
                 'profit_amount' => ProfitLineRules::money($p['profit_amount']),

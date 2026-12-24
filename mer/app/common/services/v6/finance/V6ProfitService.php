@@ -103,8 +103,9 @@ class V6ProfitService
             'pending_verify' => null,
         ];
 
-        // 1) 主聚合（快照三段 + 单量 + 可分配利润）
+        // 1) 主聚合（快照三段 + 单量 + 可分配利润）；口径：合计剔除已冲正（status=3），冲正单只在 status_breakdown.reversed 单列
         try {
+            $whereActive = $where . ' AND p.status <> 3';
             $sql = 'SELECT COUNT(*) AS order_count,'
                 . ' ' . V6FinanceSupport::centsExpr('p.settle_amount') . ' AS gmv_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('p.profit_amount') . ' AS pool_cents,'
@@ -113,7 +114,7 @@ class V6ProfitService
                 . ' ' . V6FinanceSupport::centsExpr('p.merchant_gross') . ' AS mer_cents,'
                 . ' SUM(CASE WHEN p.pending_verify = 1 THEN 1 ELSE 0 END) AS pending_verify_cnt,'
                 . ' ' . V6FinanceSupport::centsExpr('CASE WHEN p.pending_verify = 1 THEN p.merchant_gross ELSE 0 END') . ' AS pending_verify_cents'
-                . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ' . $where;
+                . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ' . $whereActive;
             $row = Db::query($sql, $bind);
             $row = is_array($row) && isset($row[0]) ? $row[0] : null;
             if ($row === null) {
@@ -204,7 +205,7 @@ class V6ProfitService
             $sql = 'SELECT COALESCE(p.rule_mode, \'\') AS rm, COUNT(*) AS c,'
                 . ' ' . V6FinanceSupport::centsExpr('p.platform_fee') . ' AS plat_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('p.merchant_gross') . ' AS mer_cents'
-                . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ' . $where
+                . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ' . $whereActive
                 . ' GROUP BY COALESCE(p.rule_mode, \'\')';
             $rows = Db::query($sql, $bind);
             $map = ['new' => null, 'legacy' => null, 'unmarked' => null];
@@ -762,6 +763,9 @@ class V6ProfitService
         })));
         if ($statusList) {
             $where .= ' AND p.status IN (' . implode(',', $statusList) . ')';
+        } elseif ($status === 0) {
+            // 口径：默认 all 合计/明细剔除已冲正（status=3）；要查看冲正单请显式 status=3/reversed
+            $where .= ' AND p.status <> 3';
         }
         //   订单号精确/模糊（order_sn_like 由控制器并入 keyword；这里另给"只按订单号"的窄口径）
         $snLike = trim((string)($params['order_sn_like'] ?? ''));

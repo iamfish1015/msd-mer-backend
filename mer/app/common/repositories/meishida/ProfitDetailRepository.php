@@ -191,7 +191,7 @@ class ProfitDetailRepository
 
         // ---- 单型 ----
         $splitType = $this->splitTypeOf($p, $lineType);
-        if (!self::hasColumn(self::T_PROFIT, 'split_type') || $splitType === 0) {
+        if ($lineType !== self::LINE_EXTERNAL && (!self::hasColumn(self::T_PROFIT, 'split_type') || $splitType === 0)) {
             $degraded[] = 'profit.split.legacy_snapshot';
             $detail['profit.split.legacy_snapshot'] = '该单是旧规则快照（没有单型标记），展示平台/成交商户两段，不含绑定方';
         }
@@ -219,7 +219,7 @@ class ProfitDetailRepository
                 $degraded,
                 $detail
             );
-        } elseif ($lineType === self::LINE_EXTERNAL) {
+        } elseif ($lineType === self::LINE_EXTERNAL && $bindMerId > 0) {
             $bind = $this->merchantSubject(
                 $bindMerId,
                 $bindRate,
@@ -317,6 +317,10 @@ class ProfitDetailRepository
 
         // ---- 对账自证：三段（+旧职人）相加 = 可分利润 ----
         $sum = $platformAmount + ($bind['amount_cents'] ?? 0) + ($deal['amount_cents'] ?? 0);
+        if ($lineType === self::LINE_EXTERNAL) {
+            // 对外合作线：平台 + 成交商户(merchant_gross) + 外部职人(distributor_fee) = 可分利润
+            $sum += $distCents;
+        }
         if ($splitType === 0 && $lineType !== self::LINE_EXTERNAL) {
             $sum = $platformAmount + $merchantGrossCents + $distCents;
         }
@@ -356,7 +360,7 @@ class ProfitDetailRepository
             $items[] = $this->itemRow('merchant', '商户（成交）', $merchant['rate'], $merchant['amount'], (int)$merchant['mer_id'], $merchant['mer_name'], 'me');
         }
         if ($distributor !== null) {
-            $items[] = $this->itemRow('distributor', '分销职人佣金', $distributor['rate'], $distributor['amount'], 0, $distributor['name'], 'other');
+            $items[] = $this->itemRow('distributor', $lineType === self::LINE_EXTERNAL ? '外部职人佣金' : '分销职人佣金', $distributor['rate'], $distributor['amount'], 0, $distributor['name'], 'other');
         }
 
         $payPrice = $order !== null && isset($order['pay_price']) ? self::centsToFloatOrNull(self::toCentsOrNull($order['pay_price'])) : null;
@@ -373,7 +377,7 @@ class ProfitDetailRepository
             'line_type' => $lineType,
             'line_type_text' => self::LINE_TYPE_TEXT[$lineType] ?? '品牌联盟线',
             'split_type' => $splitType,
-            'split_type_text' => self::SPLIT_TEXT[$splitType] ?? '未知单型',
+            'split_type_text' => $lineType === self::LINE_EXTERNAL ? '对外合作单' : (self::SPLIT_TEXT[$splitType] ?? '未知单型'),
             'profit_amount' => self::centsToFloat($profitCents),
             'platform' => ['rate' => $platformRate, 'amount' => self::centsToFloat($platformAmount)],
             'bind' => $bind === null ? null : [

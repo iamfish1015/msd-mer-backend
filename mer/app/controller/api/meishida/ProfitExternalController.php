@@ -56,12 +56,27 @@ class ProfitExternalController extends BaseController
             'summary'   => $res['summary'],
             'list'      => $res['list'],
             'total'     => $res['total'],
-            'lines'     => ProfitExternalRules::twoLineTable(),
-            'config'    => ProfitExternalConfig::payload(),
+            // 2026-12-25：两条线对照文案中性化（不出现「商户」「平台允许区间」字样/数值）
+            'lines'     => array_map(static function (array $row): array {
+                $isExt = (int)$row['line_type'] === ProfitExternalRules::LINE_EXTERNAL;
+                return [
+                    'line_type' => $row['line_type'],
+                    'title' => $row['title'],
+                    'icon' => $row['icon'],
+                    'color' => $row['color'],
+                    'who_rules' => str_replace('商户', '品牌', (string)$row['who_rules']),
+                    'rates' => $isExt ? '品牌自设比例（平台审核）' : '平台统一固定比例（由平台统一发布）',
+                    'partner' => str_replace('商户', '品牌', (string)$row['partner']),
+                    'how_bind' => str_replace('商户', '品牌', (string)$row['how_bind']),
+                ];
+            }, ProfitExternalRules::twoLineTable()),
+            // 2026-12-25 敏感信息收口：职人端只下发「是否开通对外合作线」，不再下发平台允许区间
+            // （职人分成 / 平台抽成 / 品牌最少留存等区间常量属平台与品牌内部口径）
+            'config'    => ['enabled' => (bool)(ProfitExternalConfig::payload()['enabled'] ?? true)],
             'tips'      => [
-                '对外合作是商户自己找上门谈的合作，比例由商户定（在平台允许区间内）',
+                '对外合作是品牌与你洽谈的合作，比例由品牌设定并经平台审核',
                 '审核通过 + 合作生效后，你推广的订单才按这个比例分润',
-                '和「品牌联盟」不是一条线：联盟是平台规则，对外合作是商户自设',
+                '和「品牌联盟」不是一条线：联盟是平台统一规则，对外合作是品牌自设',
             ],
         ];
         return json([

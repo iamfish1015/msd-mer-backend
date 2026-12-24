@@ -12,6 +12,8 @@
 
 namespace app\common\repositories\meishida;
 
+use app\common\services\meishida\OrderSkuSnapshotService;
+
 use think\facade\Db;
 use think\exception\ValidateException;
 use app\common\model\delivery\DeliveryStation;
@@ -174,10 +176,15 @@ class MeishidaOrderRepository
             foreach ($items as $it) {
                 $snap = json_decode((string)($it['cart_info'] ?? ''), true) ?: [];
                 $p = $snap['product'] ?? [];
+                $pa = $snap['productAttr'] ?? [];
+                $skuUnit = OrderSkuSnapshotService::resolve($snap, (int)$it['product_id']);
                 $row['products'][] = [
                     'product_id' => (int)$it['product_id'],
                     'product_name' => (string)($p['store_name'] ?? '商品'),
                     'product_image' => (string)($p['image'] ?? ''),
+                    'sku' => (string)($pa['sku'] ?? ''),
+                    'unit' => $skuUnit['unit'],
+                    'box_spec' => $skuUnit['box_spec'],
                     'product_num' => $it['product_num'],
                     'product_price' => $it['product_price'],
                 ];

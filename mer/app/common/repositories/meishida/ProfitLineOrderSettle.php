@@ -13,6 +13,7 @@
 
 namespace app\common\repositories\meishida;
 
+use app\common\services\meishida\ProfitSplitExternalService;
 use think\facade\Db;
 
 class ProfitLineOrderSettle
@@ -23,6 +24,28 @@ class ProfitLineOrderSettle
     public function __construct(?ProfitLineRepository $repo = null)
     {
         $this->repo = $repo ?: new ProfitLineRepository();
+    }
+
+    /** order_profit 是否已部署对外合作线两列（line_type / external_bind_id；缺列时不做对外线、不写新列，旧逻辑零变化） */
+    private function externalColumnsReady(): bool
+    {
+        static $ready = null;
+        if ($ready !== null) {
+            return $ready;
+        }
+        try {
+            $fields = Db::name(ProfitLineRepository::ORDER_PROFIT)->getTableFields();
+            if (!is_array($fields)) {
+                $ready = false;
+            } elseif (array_is_list($fields)) {
+                $ready = in_array('line_type', $fields, true) && in_array('external_bind_id', $fields, true);
+            } else {
+                $ready = array_key_exists('line_type', $fields) && array_key_exists('external_bind_id', $fields);
+            }
+        } catch (\Throwable $e) {
+            $ready = false;
+        }
+        return $ready;
     }
 
     private function now(): string
@@ -215,6 +238,40 @@ class ProfitLineOrderSettle
         $mode = $plan['mode'];
         $legacy = $this->repo->legacyRates($merId);
 
+        // ---- 对外合作线判定（老板三步优先级：买家绑定→品牌线；无绑定+外部职人推广+合作生效→对外合作线；否则品牌线）----
+        // 规则：开关 msd_profit_ext_enabled / 买家店铺码绑定 / 外部职人合作绑定（审核+启用+有效期+区间复检）。
+        // 降级（关开关/无合作/待审/停用/过期/超区间）一律回品牌联盟线并记录 degraded，绝不抛错打断结算。
+        $extJudge = null;
+        $extJudgeBranch = '';
+        $extJudgeReason = '';
+        $extJudgeDegraded = [];
+        $extPromoterUid = 0;
+        $isExternalLine = false;
+        $extBindId = 0;
+        if ($this->externalColumnsReady()) {
+            try {
+                /** @var ProfitSplitExternalService $extSvc */
+                $extSvc = app()->make(ProfitSplitExternalService::class);
+                $promoterOverride = array_key_exists('promoter_uid', $opts) ? $opts['promoter_uid'] : null;
+                $extJudge = $extSvc->judgeOrder($orderId, $promoterOverride);
+                $extJudgeBranch = (string)($extJudge['branch'] ?? '');
+                $extJudgeReason = (string)($extJudge['reason'] ?? '');
+                $extJudgeDegraded = (array)($extJudge['degraded'] ?? []);
+                $extPromoterUid = (int)($extJudge['promoter_uid'] ?? 0);
+                if (empty($extJudge['unavailable']) && (int)($extJudge['line_type'] ?? 1) === ProfitExternalRules::LINE_EXTERNAL) {
+                    $isExternalLine = true;
+                    $extBindId = (int)($extJudge['external_bind_id'] ?? 0);
+                }
+            } catch (\Throwable $e) {
+                $isExternalLine = false;
+                $extBindId = 0;
+                $extJudgeBranch = 'external_judge_error';
+                $extJudgeReason = '对外合作线判定异常，按品牌联盟线结算：' . $e->getMessage();
+                $extJudgeDegraded = ['ext_judge_error'];
+                \think\facade\Log::warning('msd profit external judge fail: order=' . $orderId . ' err=' . $e->getMessage());
+            }
+        }
+
         // ---- 每单毛利 ----
         $settleAmount = round((float)($order['pay_price'] ?? 0) - (float)($order['pay_postage'] ?? 0), 2);
         if (isset($opts['gross_profit']) && $opts['gross_profit'] !== null && $opts['gross_profit'] !== '') {
@@ -240,8 +297,32 @@ class ProfitLineOrderSettle
         $mRate = 0.0;
         $lineRow = null;
         $attr = ['uid' => 0, 'source' => 'none'];
+        $snapMode = $mode;
 
-        if ($mode === 'legacy') {
+        if ($isExternalLine) {
+            // 对外合作线：比例取合作绑定快照（平台 X / 外部职人 Y / 商户 100-X-Y）
+            $attr = ['uid' => (int)($extJudge['promoter_uid'] ?? 0), 'source' => 'external_bind'];
+            $distUid = (int)$attr['uid'];
+            $attrSource = 'external_bind';
+            $extRates = (array)($extJudge['rates'] ?? []);
+            $pRate = round((float)($extRates['platform'] ?? 0), 2);
+            $dRate = round((float)($extRates['staff'] ?? 0), 2);
+            $mRate = round((float)($extRates['merchant'] ?? 0), 2);
+            $distName = '';
+            try {
+                $bindRow = (new ProfitExternalRepository())->findBind($merId, $distUid);
+                if ($bindRow && !empty($bindRow['staff_name'])) {
+                    $distName = (string)$bindRow['staff_name'];
+                }
+            } catch (\Throwable $e) {
+                $distName = '';
+            }
+            if ($distName === '') {
+                $distName = $this->repo->distributorName($distUid);
+            }
+            $lineStatus = ProfitLineRules::LINE_STATUS_MATCHED;
+            $snapMode = 'new';
+        } elseif ($mode === 'legacy') {
             $attr = $this->resolveLegacyAttribution($order);
             $distUid = (int)$attr['uid'];
             $attrSource = (string)$attr['source'];
@@ -303,6 +384,18 @@ class ProfitLineOrderSettle
             if ($pendingReason === '') {
                 $pendingReason = 'negative_profit';
             }
+        } elseif ($isExternalLine) {
+            // 对外合作线：整数分分账（平台/职人 floor，尾差归商户，严格闭合）
+            $split = ProfitExternalRules::splitCents(ProfitLineRules::toCents($gross), $pRate, $mRate, $dRate);
+            $fees = [
+                'platform_fee'      => ProfitLineRules::fromCents($split['platform_cents']),
+                'distributor_fee'   => ProfitLineRules::fromCents($split['staff_cents']),
+                'merchant_gross'    => ProfitLineRules::fromCents($split['merchant_cents']),
+                'platform_cents'    => (int)$split['platform_cents'],
+                'distributor_cents' => (int)$split['staff_cents'],
+                'merchant_cents'    => (int)$split['merchant_cents'],
+                'closed'            => !empty($split['closed']),
+            ];
         } else {
             $fees = ProfitLineRules::calcFees($gross, $pRate, $dRate);
         }
@@ -310,44 +403,79 @@ class ProfitLineOrderSettle
         $dFee = $fees['distributor_fee'];
         $mGross = $fees['merchant_gross'];
 
-        // 旧规则快照不应因 G<0 改变 line_status；pending 仍标记
-        $sourceInfo = ProfitLineRules::sourceInfo([
-            'rule_mode' => $mode === 'new' ? 'new' : 'legacy',
-            'line_status' => $lineStatus,
-            'distributor_name' => $distName,
-            'distributor_rate' => $dRate,
-            'distributor_fee' => $dFee,
-        ]);
-        $human = ProfitLineRules::settleHuman($sourceInfo['text'], $gross, $pRate, $pFee, $dRate, $dFee, $mGross);
-
-        $mg100 = ProfitLineRules::calcFees(100, $pRate, $dRate);
-        $distribute = [
-            'calc_version' => 'v4',
-            'rule_mode' => $mode,
-            'line' => $lineRow ? [
-                'line_id' => (int)$lineRow['line_id'],
-                'distributor_uid' => (int)$lineRow['distributor_uid'],
-                'distributor_name' => (string)$lineRow['distributor_name'],
-                'platform_rate' => $pRate,
+        if ($isExternalLine) {
+            // 对外合作线：来源文案 / 一句话公式 / 分账明细（列表结构，职人收益可被角色收益入账识别）
+            $sourceInfo = ['type' => 'external', 'text' => '对外合作线·' . ($distName !== '' ? $distName : '外部职人') . ' ' . ProfitLineRules::rateText($dRate) . '%'];
+            $human = '对外合作线：每单毛利 ' . ProfitLineRules::moneyText($gross) . '；平台 ' . ProfitLineRules::rateText($pRate) . '% = '
+                . ProfitLineRules::moneyText($pFee) . '；外部职人 ' . ProfitLineRules::rateText($dRate) . '% = '
+                . ProfitLineRules::moneyText($dFee) . '；商户 ' . ProfitLineRules::rateText($mRate) . '% = ' . ProfitLineRules::moneyText($mGross)
+                . '（尾差归商户）';
+            $mg100 = ProfitExternalRules::splitCents(10000, $pRate, $mRate, $dRate);
+            $mg100Fees = [
+                'platform_fee'    => ProfitLineRules::fromCents($mg100['platform_cents']),
+                'distributor_fee' => ProfitLineRules::fromCents($mg100['staff_cents']),
+                'merchant_gross'  => ProfitLineRules::fromCents($mg100['merchant_cents']),
+            ];
+            $distribute = [
+                [
+                    'role_key'  => 'platform',
+                    'role_name' => '平台',
+                    'rate'      => $pRate,
+                    'amount'    => $pFee,
+                    'cents'     => ProfitLineRules::toCents($pFee),
+                ],
+                [
+                    'role_key'  => 'external_distributor',
+                    'role_name' => $distName !== '' ? $distName : '外部职人',
+                    'rate'      => $dRate,
+                    'amount'    => $dFee,
+                    'cents'     => ProfitLineRules::toCents($dFee),
+                    'uid'       => $distUid,
+                    'staff_uid' => $distUid,
+                    'bind_id'   => $extBindId,
+                    'source'    => 'external',
+                ],
+            ];
+        } else {
+            // 旧规则快照不应因 G<0 改变 line_status；pending 仍标记
+            $sourceInfo = ProfitLineRules::sourceInfo([
+                'rule_mode' => $mode === 'new' ? 'new' : 'legacy',
+                'line_status' => $lineStatus,
+                'distributor_name' => $distName,
                 'distributor_rate' => $dRate,
-                'merchant_rate' => $mRate,
-            ] : null,
-            'natural' => ['platform_rate' => round((float)($mode === 'new' ? $plan['base_platform_rate'] : $legacy['natural']['platform_rate']), 2), 'distributor_rate' => 0.0, 'merchant_rate' => round(100 - (float)($mode === 'new' ? $plan['base_platform_rate'] : $legacy['natural']['platform_rate']), 2)],
-            'legacy' => [
-                'platform_rate' => $legacy['platform_rate'],
-                'distributor_rate' => $legacy['distributor_rate'],
-                'merchant_rate' => $legacy['merchant_rate'],
-                'natural' => $legacy['natural'],
-                'rule_name' => $legacy['rule_name'],
-                'rule_id' => $legacy['rule_id'],
-            ],
-            'platform' => ['rate' => $pRate, 'fee' => $pFee],
-            'distributor' => ['uid' => $distUid, 'name' => $distName, 'rate' => $dRate, 'fee' => $dFee, 'source' => $sourceInfo['type'], 'source_text' => $sourceInfo['text'], 'attr_source' => $attrSource],
-            'merchant' => ['rate' => $mRate, 'gross' => $mGross],
-            'pending_verify' => ['flag' => $pending, 'reason' => $pendingReason],
-            'gross_per_100' => ['platform_fee' => $mg100['platform_fee'], 'distributor_fee' => $mg100['distributor_fee'], 'merchant_gross' => $mg100['merchant_gross']],
-            'human' => [$human],
-        ];
+                'distributor_fee' => $dFee,
+            ]);
+            $human = ProfitLineRules::settleHuman($sourceInfo['text'], $gross, $pRate, $pFee, $dRate, $dFee, $mGross);
+
+            $mg100 = ProfitLineRules::calcFees(100, $pRate, $dRate);
+            $distribute = [
+                'calc_version' => 'v4',
+                'rule_mode' => $mode,
+                'line' => $lineRow ? [
+                    'line_id' => (int)$lineRow['line_id'],
+                    'distributor_uid' => (int)$lineRow['distributor_uid'],
+                    'distributor_name' => (string)$lineRow['distributor_name'],
+                    'platform_rate' => $pRate,
+                    'distributor_rate' => $dRate,
+                    'merchant_rate' => $mRate,
+                ] : null,
+                'natural' => ['platform_rate' => round((float)($mode === 'new' ? $plan['base_platform_rate'] : $legacy['natural']['platform_rate']), 2), 'distributor_rate' => 0.0, 'merchant_rate' => round(100 - (float)($mode === 'new' ? $plan['base_platform_rate'] : $legacy['natural']['platform_rate']), 2)],
+                'legacy' => [
+                    'platform_rate' => $legacy['platform_rate'],
+                    'distributor_rate' => $legacy['distributor_rate'],
+                    'merchant_rate' => $legacy['merchant_rate'],
+                    'natural' => $legacy['natural'],
+                    'rule_name' => $legacy['rule_name'],
+                    'rule_id' => $legacy['rule_id'],
+                ],
+                'platform' => ['rate' => $pRate, 'fee' => $pFee],
+                'distributor' => ['uid' => $distUid, 'name' => $distName, 'rate' => $dRate, 'fee' => $dFee, 'source' => $sourceInfo['type'], 'source_text' => $sourceInfo['text'], 'attr_source' => $attrSource],
+                'merchant' => ['rate' => $mRate, 'gross' => $mGross],
+                'pending_verify' => ['flag' => $pending, 'reason' => $pendingReason],
+                'gross_per_100' => ['platform_fee' => $mg100['platform_fee'], 'distributor_fee' => $mg100['distributor_fee'], 'merchant_gross' => $mg100['merchant_gross']],
+                'human' => [$human],
+            ];
+        }
         $changeId = 0;
         if ($mode === 'new') {
             $changeId = (int)($lineRow['effective_change_id'] ?? 0);
@@ -358,7 +486,7 @@ class ProfitLineOrderSettle
         $ruleSnapshot = [
             'calc_version' => 'v4',
             'profit_v4_enabled' => true,
-            'mode' => $mode,
+            'mode' => $snapMode,
             'base_platform_rate' => $mode === 'new' ? round((float)$plan['base_platform_rate'], 2) : null,
             'plan' => ['mode' => $mode, 'base_platform_rate' => $plan['base_platform_rate'], 'effective_change_id' => $plan['effective_change_id']],
             'line' => $lineRow ? [
@@ -378,8 +506,40 @@ class ProfitLineOrderSettle
             'test_order_ids' => $this->testOrderIds(),
             'settled_at' => $now,
         ];
+        if ($isExternalLine) {
+            $ruleSnapshot['line_type'] = ProfitExternalRules::LINE_EXTERNAL;
+            $ruleSnapshot['external'] = [
+                'bind_id'        => $extBindId,
+                'staff_uid'      => $distUid,
+                'staff_name'     => $distName,
+                'platform_rate'  => $pRate,
+                'staff_rate'     => $dRate,
+                'merchant_rate'  => $mRate,
+                'branch'         => $extJudgeBranch,
+                'reason'         => $extJudgeReason,
+                'degraded'       => $extJudgeDegraded,
+                'judge'          => (array)($extJudge['snapshot'] ?? []),
+                'split_cents'    => [
+                    'platform' => ProfitLineRules::toCents($pFee),
+                    'staff'    => ProfitLineRules::toCents($dFee),
+                    'merchant' => ProfitLineRules::toCents($mGross),
+                    'closed'   => ProfitLineRules::toCents($pFee) + ProfitLineRules::toCents($dFee) + ProfitLineRules::toCents($mGross) === ProfitLineRules::toCents($gross),
+                ],
+            ];
+        } elseif ($extJudge !== null && ($extPromoterUid > 0 || !empty($extJudgeDegraded))) {
+            // 品牌联盟线（含对外合作降级：关开关/无合作/待审/停用/过期/超区间）→ 标记 degraded 供核对，不静默
+            $ruleSnapshot['line_type'] = ProfitExternalRules::LINE_BRAND;
+            $ruleSnapshot['external_judge'] = [
+                'line_type'    => ProfitExternalRules::LINE_BRAND,
+                'promoter_uid' => $extPromoterUid,
+                'branch'       => $extJudgeBranch,
+                'reason'       => $extJudgeReason,
+                'degraded'     => $extJudgeDegraded,
+                'hard_degraded'=> (array)($extJudge['hard_degraded'] ?? []),
+            ];
+        }
         $hash = md5(json_encode([
-            'order_id' => $orderId, 'mer_id' => $merId, 'mode' => $mode, 'line_id' => $lineId,
+            'order_id' => $orderId, 'mer_id' => $merId, 'mode' => $snapMode, 'line_id' => $lineId,
             'line_status' => $lineStatus, 'distributor_uid' => $distUid,
             'p' => $pRate, 'd' => $dRate, 'm' => $mRate,
             'pf' => $pFee, 'df' => $dFee, 'mg' => $mGross, 'g' => $gross,
@@ -407,7 +567,7 @@ class ProfitLineOrderSettle
             'rule_set_version' => 0,
             'status' => 1,
             'biz_key' => $bizKey,
-            'rule_mode' => $mode,
+            'rule_mode' => $snapMode,
             'line_id' => $lineId,
             'line_status' => $lineStatus,
             'distributor_uid' => $distUid,
@@ -430,6 +590,14 @@ class ProfitLineOrderSettle
             'create_time' => $now,
             'update_time' => $now,
         ];
+        if ($this->externalColumnsReady()) {
+            $row['line_type'] = $isExternalLine ? ProfitExternalRules::LINE_EXTERNAL : ProfitExternalRules::LINE_BRAND;
+            $row['external_bind_id'] = $isExternalLine ? $extBindId : null;
+        }
+        if ($isExternalLine) {
+            // 对外合作单：line_type=2 + split_type=1（成交商户拿 merchant_gross；外部职人拿 distributor_fee）
+            $row['split_type'] = 1;
+        }
 
         // 只算不写库（演练/对拍/命令 --order 不带 --apply）
         if (!empty($opts['dry_run'])) {
@@ -511,6 +679,11 @@ class ProfitLineOrderSettle
             'pending_verify_action' => (string)($row['pending_verify_action'] ?? ''),
             'pending_verify_remark' => (string)($row['pending_verify_remark'] ?? ''),
             'is_test' => (int)($row['is_test'] ?? 0),
+            'line_type' => (int)($row['line_type'] ?? ProfitExternalRules::LINE_BRAND) === ProfitExternalRules::LINE_EXTERNAL
+                ? ProfitExternalRules::LINE_EXTERNAL : ProfitExternalRules::LINE_BRAND,
+            'line_type_text' => ProfitExternalRules::LINE_TEXT[(int)($row['line_type'] ?? ProfitExternalRules::LINE_BRAND) === ProfitExternalRules::LINE_EXTERNAL
+                ? ProfitExternalRules::LINE_EXTERNAL : ProfitExternalRules::LINE_BRAND],
+            'external_bind_id' => (int)($row['external_bind_id'] ?? 0),
             'status' => (int)($row['status'] ?? 1),
             'calc_version' => (string)($row['calc_version'] ?? ''),
             'snapshot_hash' => (string)($row['snapshot_hash'] ?? ''),

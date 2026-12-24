@@ -88,7 +88,7 @@ class ProfitExternal extends BaseController
             'agreement_url' => (string)$this->request->param('agreement_url', ''),
             'remark'        => (string)$this->request->param('remark', ''),
         ];
-        $operator = (int)($this->request->merId() > 0 ? $this->request->merchantAdminId() : 0);
+        $operator = (int)($this->request->merId() > 0 ? $this->request->adminId() : 0);
         try {
             $res = (new ProfitExternalRepository())->create($merId, $operator, $data);
         } catch (ValidateException $e) {

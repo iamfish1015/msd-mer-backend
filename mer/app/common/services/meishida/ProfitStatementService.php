@@ -217,10 +217,13 @@ class ProfitStatementService
     private function allianceAggRows(string $from, string $to, array $q, array $s): array
     {
         $lineCond = $s['line_type'] ? 'op.line_type = 1' : 'op.rule_mode = ?';
-        $binds = [$from, $to];
+        // 占位顺序必须与 SQL 文本一致：lineCond(?) → create_time >= ? → create_time <= ?
+        $binds = [];
         if (!$s['line_type']) {
             $binds[] = 'new';
         }
+        $binds[] = $from;
+        $binds[] = $to;
         $allianceJoin = ($s['alliance'] && $s['alliance_mer'])
             ? 'LEFT JOIN ' . self::T_ALLIANCE_MER . ' am ON am.mer_id = op.bind_mer_id AND am.status = 1
                LEFT JOIN ' . self::T_ALLIANCE . ' a ON a.alliance_id = am.alliance_id'
@@ -234,7 +237,7 @@ class ProfitStatementService
                 COUNT(DISTINCT op.mer_id) AS mer_count,
                 COUNT(*) AS order_count,
                 COALESCE(SUM(op.settle_amount), 0) AS gmv,
-                COALESCE(SUM(TRUNCATE(op.profit_amount * op.platform_rate / 100, 2)), 0) AS platform_fee,
+                COALESCE(SUM(op.platform_fee), 0) AS platform_fee,
                 COALESCE(SUM(TRUNCATE(op.profit_amount * op.bind_rate / 100, 2)), 0) AS bind_fee,
                 COALESCE(SUM(op.profit_amount), 0) AS gross,
                 SUM(op.split_type = 1) AS natural_cnt,
@@ -354,13 +357,17 @@ class ProfitStatementService
             if ($having !== '') {
                 $binds[] = $allianceId;
             }
+            // 注意：eb_meishida_profit_alliance_mer 无 role 列（设计稿遗留）；圈主判定改取 a.owner_mer_id
+            $roleSelect = ($s['alliance'] && $s['alliance_mer'])
+                ? 'COALESCE(MAX(a.owner_mer_id), 0) AS owner_mer_id'
+                : '0 AS owner_mer_id';
             $sql = "SELECT op.mer_id,
                     COALESCE(MAX(m.mer_name), '') AS mer_name,
-                    COALESCE(MAX(am.role), 0) AS role,
+                    {$roleSelect},
                     COUNT(*) AS order_count,
                     COALESCE(SUM(op.settle_amount), 0) AS gmv,
                     COALESCE(SUM(op.profit_amount), 0) AS gross,
-                    COALESCE(SUM(TRUNCATE(op.profit_amount * op.platform_rate / 100, 2)), 0) AS platform_fee,
+                    COALESCE(SUM(op.platform_fee), 0) AS platform_fee,
                     COALESCE(SUM(TRUNCATE(op.profit_amount * op.bind_rate / 100, 2)), 0) AS bind_fee,
                     SUM(op.split_type = 1) AS natural_cnt,
                     SUM(op.split_type = 2) AS self_cnt,
@@ -390,7 +397,7 @@ class ProfitStatementService
                 $list[] = [
                     'mer_id' => (int)$r['mer_id'],
                     'mer_name' => (string)($r['mer_name'] ?? ''),
-                    'role_text' => ((int)($r['role'] ?? 0) === 2) ? '圈主' : '成员',
+                    'role_text' => ((int)($r['owner_mer_id'] ?? 0) > 0 && (int)($r['owner_mer_id'] ?? 0) === (int)$r['mer_id']) ? '圈主' : '成员',
                     'order_count' => (int)$r['order_count'],
                     'gmv_cents' => $this->cents($r['gmv'] ?? 0),
                     'gross_cents' => $gross,
@@ -409,7 +416,13 @@ class ProfitStatementService
             }
         }
 
-        $alliance = ['alliance_id' => $allianceId, 'alliance_name' => '未归圈（过渡口径）', 'owner_mer_id' => 0, 'owner_mer_name' => '', 'member_count' => count($list)];
+        $alliance = [
+            'alliance_id' => $allianceId,
+            'alliance_name' => $allianceId > 0 ? '未归圈（过渡口径）' : '未归圈',
+            'owner_mer_id' => 0,
+            'owner_mer_name' => '',
+            'member_count' => count($list),
+        ];
         if ($s['alliance'] && $allianceId > 0) {
             try {
                 $a = Db::query("SELECT a.alliance_id, a.name, a.owner_mer_id, COALESCE(m.mer_name,'') AS owner_mer_name
@@ -475,7 +488,8 @@ class ProfitStatementService
             $binds[] = (int)$q['distributor_uid'];
         }
 
-        $rateSelect = 'MIN(op.platform_rate) AS platform_rate, MIN(op.distributor_rate) AS distributor_rate';
+        /* 比例列：同一周期内改过合作比例时，取最近一单快照的比例展示（金额仍按逐单快照求和） */
+        $rateSelect = "SUBSTRING_INDEX(GROUP_CONCAT(op.platform_rate ORDER BY op.id DESC), ',', 1) AS platform_rate, SUBSTRING_INDEX(GROUP_CONCAT(op.distributor_rate ORDER BY op.id DESC), ',', 1) AS distributor_rate";
         $sql = "SELECT op.mer_id, COALESCE(MAX(m.mer_name), '') AS mer_name,
                 op.distributor_uid, COALESCE(MAX(op.distributor_name), '') AS distributor_name,
                 COUNT(*) AS order_count,
@@ -518,15 +532,24 @@ class ProfitStatementService
                 $merchantFee = $gross - $platform - $dist;
             }
             $rate = $bindRates[$merId . ':' . $uid] ?? null;
+            // 比例口径：历史快照不追溯 → 优先用快照比例（op.platform_rate / op.distributor_rate）；
+            // 仅当快照列为空（老快照）时才回退到当前生效绑定比例。
+            $snapPlatform = $this->numOrNull($r['platform_rate'] ?? null);
+            $snapDist = $this->numOrNull($r['distributor_rate'] ?? null);
+            $platformRate = $snapPlatform !== null ? $snapPlatform : ($rate['platform_rate'] ?? null);
+            $distributorRate = $snapDist !== null ? $snapDist : ($rate['bind_rate'] ?? null);
+            $merchantRate = ($platformRate !== null && $distributorRate !== null)
+                ? round(100 - $platformRate - $distributorRate, 2)
+                : ($rate['merchant_rate'] ?? null);
             $rows[] = [
                 'key' => 'ext-' . $merId . '-' . $uid,
                 'mer_id' => $merId,
                 'mer_name' => (string)($r['mer_name'] ?? ''),
                 'distributor_uid' => $uid,
                 'distributor_name' => (string)($r['distributor_name'] ?? ''),
-                'platform_rate' => $rate['platform_rate'] ?? $this->numOrNull($r['platform_rate'] ?? null),
-                'distributor_rate' => $rate['bind_rate'] ?? $this->numOrNull($r['distributor_rate'] ?? null),
-                'merchant_rate' => $rate['merchant_rate'] ?? null,
+                'platform_rate' => $platformRate,
+                'distributor_rate' => $distributorRate,
+                'merchant_rate' => $merchantRate,
                 'order_count' => (int)$r['order_count'],
                 'gmv_cents' => $this->cents($r['gmv'] ?? 0),
                 'gross_cents' => $gross,
@@ -649,18 +672,13 @@ class ProfitStatementService
                 ? "DATE_FORMAT(op.create_time, '%Y-%m'), a.alliance_id, a.name"
                 : "DATE_FORMAT(op.create_time, '%Y-%m')";
             $lineCond = $s['line_type'] ? 'op.line_type = 1' : 'op.rule_mode = ?';
-            $binds = [$merId, $merId];
-            if (!$s['line_type']) {
-                $binds[] = 'new';
-            }
-            $binds[] = $from;
-            $binds[] = $to;
             $sql = "SELECT DATE_FORMAT(op.create_time, '%Y-%m') AS ym,
                     {$allianceSel},
                     COUNT(*) AS order_count,
                     COALESCE(SUM(op.settle_amount), 0) AS gmv,
                     COALESCE(SUM(op.profit_amount), 0) AS gross,
-                    COALESCE(SUM(TRUNCATE(op.profit_amount * op.platform_rate / 100, 2)), 0) AS platform_fee,
+                    COALESCE(SUM(op.platform_fee), 0) AS platform_fee,
+                    COALESCE(SUM(CASE WHEN op.mer_id = ? THEN op.merchant_gross ELSE 0 END), 0) AS my_deal_fee,
                     COALESCE(SUM(CASE WHEN op.mer_id <> ? THEN TRUNCATE(op.profit_amount * op.bind_rate / 100, 2) ELSE 0 END), 0) AS my_bind_fee,
                     SUM(op.status = 1) AS pending_cnt,
                     SUM(op.status = 2) AS settled_cnt,
@@ -675,8 +693,9 @@ class ProfitStatementService
                   AND op.create_time >= ? AND op.create_time <= ? AND op.is_test = 0 AND op.status <> 3
                 GROUP BY {$groupBy}
                 ORDER BY ym DESC, gmv DESC";
-            /* 说明：绑定方补充项用「成交方不是自己」判定，避免自店单重复计 */
-            $binds = [$merId];
+            /* 说明：成交方得自己的快照商户毛利 merchant_gross；绑定方补充项用「成交方不是自己」判定，避免自店单重复计
+               占位顺序：SELECT my_deal_fee(?) → my_bind_fee(?) → lineCond(?) → WHERE mer_id(?) / bind_mer_id(?) / mer_id<>(?) → from / to */
+            $binds = [$merId, $merId];
             if (!$s['line_type']) {
                 $binds[] = 'new';
             }
@@ -691,10 +710,10 @@ class ProfitStatementService
                 $raw = [];
             }
             foreach ($raw as $r) {
-                $gross = $this->cents($r['gross'] ?? 0);
-                $platform = $this->cents($r['platform_fee'] ?? 0);
+                $myDeal = $this->cents($r['my_deal_fee'] ?? 0);
                 $myBind = $this->cents($r['my_bind_fee'] ?? 0);
-                $my = max(0, $gross - $platform) + $myBind;
+                // 我拿多少 = 成交单快照商户毛利 merchant_gross（与平台口径一致）+ 作为绑定方拿的绑定方分润
+                $my = $myDeal + $myBind;
                 $pending = (int)($r['pending_cnt'] ?? 0);
                 $settled = (int)($r['settled_cnt'] ?? 0);
                 $list[] = $this->shapeMyRow(
@@ -732,13 +751,14 @@ class ProfitStatementService
                 COUNT(*) AS order_count,
                 COALESCE(SUM(op.settle_amount), 0) AS gmv,
                 COALESCE(SUM(op.profit_amount), 0) AS gross,
+                COALESCE(SUM(op.platform_fee), 0) AS platform_fee,
                 COALESCE(SUM(op.distributor_fee), 0) AS distributor_fee,
                 COALESCE(SUM(op.merchant_gross), 0) AS merchant_fee,
                 SUM(op.status = 1) AS pending_cnt,
                 SUM(op.status = 2) AS settled_cnt,
                 COALESCE(MAX(op.batch_no), '') AS batch_no,
-                MIN(op.platform_rate) AS platform_rate,
-                MIN(op.distributor_rate) AS distributor_rate
+                SUBSTRING_INDEX(GROUP_CONCAT(op.platform_rate ORDER BY op.id DESC), ',', 1) AS platform_rate,
+                SUBSTRING_INDEX(GROUP_CONCAT(op.distributor_rate ORDER BY op.id DESC), ',', 1) AS distributor_rate
             FROM " . self::T_PROFIT . " op
             WHERE {$lineCond} AND op.mer_id = ?
               AND op.create_time >= ? AND op.create_time <= ? AND op.is_test = 0 AND op.status <> 3
@@ -764,10 +784,12 @@ class ProfitStatementService
                 ($pr === null || $dr === null) ? '—' : $this->fmtRate(100 - $pr - $dr)
             );
             $gross = $this->cents($r['gross'] ?? 0);
+            $plat = $this->cents($r['platform_fee'] ?? 0);
             $dist = $this->cents($r['distributor_fee'] ?? 0);
             $my = $this->cents($r['merchant_fee'] ?? 0);
             if ($my === 0 && $gross > 0) {
-                $my = max(0, $gross - $dist - $this->cents($r['gross'] ?? 0) * 0);
+                // 快照 merchant_gross 缺失（老快照/0 值）时按恒等式回退：商户 = 可分利润 − 平台 − 职人
+                $my = $gross - $plat - $dist;
             }
             $list[] = $this->shapeMyRow(
                 'external',

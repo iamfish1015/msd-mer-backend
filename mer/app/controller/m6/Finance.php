@@ -3,10 +3,12 @@
 // | 每食达 M6 · 商户端「财务」接口（K 域：资金流水 / 提现 / 对账）
 // +----------------------------------------------------------------------
 // | 路由（见 patch/route-append-finance.txt，**不改 route/m6.php**，由 lead 合并）：
-// |   GET  finance/capital/list   finance.recon.view|profit.bill.view
+// |   GET  finance/capital/list   finance.recon.view（仅店主或显式授权财务对账码）
 // |   GET  withdraw/list          withdraw.view（红线码：仅店主）
 // |   POST withdraw/apply         withdraw.view（红线码：仅店主）
 // |   GET  finance/reconcile      finance.recon.view
+// |   GET  finance/account        finance.recon.view（只读脱敏）
+// |   POST finance/account/save   withdraw.view（红线码：仅店主）
 // | 鉴权：V6MerchantAuthMiddleware（merchant token，mer_id 强绑定 + option['_perm'] fail-closed）。
 // | 隔离：mer_id 只取会话（request->merId()），前端传 mer_id 一律忽略。
 // | 写接口：POST withdraw/apply 幂等（request_id）+ 事务（行锁 + 余额复核）+ 审计（operate_log）。

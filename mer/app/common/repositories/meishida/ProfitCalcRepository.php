@@ -514,11 +514,32 @@ class ProfitCalcRepository
             $dist = json_decode((string)$row['distribute_json'], true);
             $dist = is_array($dist) ? $dist : [];
             $negDist = [];
-            foreach ($dist as $d) {
-                $d['amount'] = round(-1 * (float)($d['amount'] ?? 0), 2);
-                $negDist[] = $d;
+            if (array_is_list($dist)) {
+                // 角色收益行列表（v2 / 对外合作线）：逐行金额取反
+                foreach ($dist as $d) {
+                    if (!is_array($d)) continue;
+                    $d['amount'] = round(-1 * (float)($d['amount'] ?? 0), 2);
+                    $negDist[] = $d;
+                }
+            } else {
+                // v4 汇总结构（品牌联盟线）：保留结构并取反各段金额
+                $negDist = $dist;
+                foreach (['platform', 'distributor', 'merchant'] as $seg) {
+                    if (isset($negDist[$seg]) && is_array($negDist[$seg]) && array_key_exists('fee', $negDist[$seg])) {
+                        $negDist[$seg]['fee'] = round(-1 * (float)$negDist[$seg]['fee'], 2);
+                    }
+                    if (isset($negDist[$seg]) && is_array($negDist[$seg]) && array_key_exists('gross', $negDist[$seg])) {
+                        $negDist[$seg]['gross'] = round(-1 * (float)$negDist[$seg]['gross'], 2);
+                    }
+                }
+                foreach (['distributor_fee', 'merchant_gross'] as $k) {
+                    // 兼容旧字段名（若结构化汇总里存在同名金额键）
+                    if (isset($negDist[$k]) && is_numeric($negDist[$k])) {
+                        $negDist[$k] = round(-1 * (float)$negDist[$k], 2);
+                    }
+                }
             }
-            Db::name(self::TABLE)->insert([
+            $negRow = [
                 'order_id' => $orderId,
                 'group_order_id' => (int)$row['group_order_id'],
                 'mer_id' => (int)$row['mer_id'],
@@ -538,7 +559,28 @@ class ProfitCalcRepository
                 'biz_key' => 'r:' . $orderId,
                 'create_time' => $now,
                 'update_time' => $now,
-            ]);
+            ];
+            // 对冲三段金额 + 线别/比例/归因/测试标记（对外合作线退款后对账单/总览净额归零；旧行缺失列时仅写存在的列）
+            foreach (['platform_fee', 'distributor_fee', 'merchant_gross'] as $k) {
+                if ($this->hasProfitColumn($k)) {
+                    $negRow[$k] = round(-1 * (float)($row[$k] ?? 0), 2);
+                }
+            }
+            foreach (['is_test', 'rule_mode', 'line_id', 'line_status', 'distributor_uid', 'distributor_name',
+                         'platform_rate', 'distributor_rate', 'merchant_rate', 'rate_version', 'rate_effective_at',
+                         'distributor_attr_source'] as $k) {
+                if (array_key_exists($k, $row) && $this->hasProfitColumn($k)) {
+                    $negRow[$k] = $row[$k];
+                }
+            }
+            if ($this->hasProfitColumn('calc_version')) {
+                $negRow['calc_version'] = (string)($row['calc_version'] ?? '');
+            }
+            if ($this->hasProfitColumn('line_type')) {
+                $negRow['line_type'] = (int)($row['line_type'] ?? 1) === 2 ? 2 : 1;
+                $negRow['external_bind_id'] = $row['external_bind_id'] ?? null;
+            }
+            Db::name(self::TABLE)->insert($negRow);
             $incomeRepo->reverseOrder($orderId);
             $settled++;
         }
@@ -549,6 +591,29 @@ class ProfitCalcRepository
             'settled' => $settled,
             'adjustments' => $settled,
         ];
+    }
+
+    /** 任意 order_profit 列是否存在（结果缓存；缺列时旧行为不变） */
+    private static $colCache = [];
+
+    private function hasProfitColumn(string $column): bool
+    {
+        if (array_key_exists($column, self::$colCache)) {
+            return (bool)self::$colCache[$column];
+        }
+        $ok = false;
+        try {
+            $table = Db::name(self::TABLE)->getTable();
+            $cols = Db::query(
+                'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?',
+                [$table, $column]
+            );
+            $ok = !empty($cols);
+        } catch (\Throwable $e) {
+            $ok = false;
+        }
+        self::$colCache[$column] = $ok;
+        return $ok;
     }
 
     /** order_profit 是否已有 T1 扩列 calc_version（v2 快照标识列）；无列时代码路径与旧版逐字节一致 */

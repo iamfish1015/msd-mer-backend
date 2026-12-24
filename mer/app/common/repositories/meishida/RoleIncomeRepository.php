@@ -180,11 +180,18 @@ class RoleIncomeRepository
             // 同一 uid 命中多角色时按优先级取一；入账前统一过 IdentityConflictGuard 判重。
             $candidates = [];
             foreach ($dist as $item) {
+                if (!is_array($item)) continue;
                 $roleKey = (string)($item['role_key'] ?? '');
                 if ($roleKey === '' || $roleKey === self::PLATFORM) continue;
                 $amount = round((float)($item['amount'] ?? 0), 2);
                 if ($amount <= 0) continue;
-                $resolved = $this->resolveUidDetail($roleKey, $order, $merCity);
+                // 对外合作线：快照里直接带收益人 uid（外部职人不在角色绑定表里），优先按快照指定 uid 入账
+                $explicitUid = (int)($item['uid'] ?? 0);
+                if ($explicitUid > 0) {
+                    $resolved = ['uid' => $explicitUid, 'source' => 'snapshot', 'reason' => '快照指定收益人'];
+                } else {
+                    $resolved = $this->resolveUidDetail($roleKey, $order, $merCity);
+                }
                 $candidates[] = [
                     'role_key' => $roleKey,
                     'role_name' => (string)($item['role_name'] ?? (ProfitRuleRepository::ROLE_NAMES[$roleKey] ?? $roleKey)),

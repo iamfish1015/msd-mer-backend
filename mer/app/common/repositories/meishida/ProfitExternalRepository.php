@@ -41,15 +41,25 @@ class ProfitExternalRepository
         self::$tableReady = null;
     }
 
-    /** 表是否已部署（DDL 没跑时不抛 500，返回 false 让上层降级） */
+    /**
+     * 表是否已部署（DDL 没跑时不抛 500，返回 false 让上层降级）
+     *
+     * 2026-12-24 修复：原先用 Db::name(TABLE)->limit(1)->find() 探测，缺表时 find() 返回 NULL
+     * 而不抛异常 → 被误判为「已部署」，后续 count()/select() 直接抛 42S02，接口变成 400「数据库操作失败」。
+     * 改为与 ProfitStatementService::schema() 同口径：查 information_schema（只读），失败按未部署处理。
+     */
     public function tableReady(): bool
     {
         if (self::$tableReady !== null) {
             return self::$tableReady;
         }
         try {
-            Db::name(self::TABLE)->limit(1)->find();
-            self::$tableReady = true;
+            $fullTable = Db::name(self::TABLE)->getTable();
+            $rows = Db::query(
+                'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+                [$fullTable]
+            );
+            self::$tableReady = !empty($rows);
         } catch (\Throwable $e) {
             self::$tableReady = false;
         }
@@ -121,14 +131,16 @@ class ProfitExternalRepository
         $zero = ['total' => 0, 'pending' => 0, 'active' => 0, 'rejected' => 0, 'merchant_count' => 0, 'staff_count' => 0];
         if (!$this->tableReady()) return $zero;
         try {
-            $row = Db::name(self::TABLE)
+            // 注意：ThinkPHP 无 where 条件时 find() 对纯聚合列返回 null（实测），这里用 select() 取首行
+            $rows = Db::name(self::TABLE)
                 ->field('COUNT(*) AS total,
                     SUM(CASE WHEN audit_status=0 THEN 1 ELSE 0 END) AS pending,
                     SUM(CASE WHEN status=1 AND audit_status=1 THEN 1 ELSE 0 END) AS active,
                     SUM(CASE WHEN audit_status=2 THEN 1 ELSE 0 END) AS rejected,
                     COUNT(DISTINCT mer_id) AS merchant_count,
                     COUNT(DISTINCT staff_uid) AS staff_count')
-                ->find();
+                ->select()->toArray();
+            $row = $rows[0] ?? [];
             return [
                 'total'          => (int)($row['total'] ?? 0),
                 'pending'        => (int)($row['pending'] ?? 0),

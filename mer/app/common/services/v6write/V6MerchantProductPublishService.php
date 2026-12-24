@@ -412,9 +412,6 @@ class V6MerchantProductPublishService
         $skuRows = Db::name('store_product_attr_value')->where('product_id', $pid)
             ->field('value_id,unique,sku,detail,price,cost,stock,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
             ->select()->toArray();
-        // 商品级回退值（SKU 未填单位/包装规格时用它，不报错）
-        $productUnitName = (string)($before['product']['unit_name'] ?? '');
-        $productBoxSpec = (string)($before['ext']['box_spec'] ?? '');
         $visible = array_values(array_filter($skuRows, static fn($r) => (int)$r['is_show'] === 1));
         $specType = (int)$before['product']['spec_type'];
         $patch = [];        // 即时生效：售价 / 库存（商品级）
@@ -459,8 +456,10 @@ class V6MerchantProductPublishService
             $finalSkuName = [];
             foreach ($skuRows as $r) $finalSkuName[(int)$r['value_id']] = (string)($r['sku'] ?? '');
             $skuNameTouched = false;
-            foreach ($payload['skus'] as $item) {
+            // 行号 = 本次请求 skus[] 的顺序（1 起），与运营在规格表里看到的行号一致
+            foreach (array_values($payload['skus']) as $idx => $item) {
                 if (!is_array($item)) continue;
+                $lineLabel = SkuNameService::rowLabel((int)$idx);
                 $vid = (int)($item['value_id'] ?? 0);
                 $uniq = (string)($item['unique'] ?? '');
                 $row = $vid > 0 ? ($byId[$vid] ?? null) : ($uniq !== '' ? ($byUnique[$uniq] ?? null) : null);
@@ -512,24 +511,33 @@ class V6MerchantProductPublishService
                     }
                 }
                 if (array_key_exists('unit', $item)) {
+                    // 局部保存：提交了这个键就必须有值；空/纯空白 → 400 并指明第几行（没提交该键 = 本次不改，不查库中存量）
+                    $unitIn = SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX);
+                    if ($unitIn === '') {
+                        throw new V6WriteException(400, 'PARAM_INVALID', $lineLabel . '售卖单位不能为空',
+                            ['field' => 'skus[' . $idx . '].unit', 'value_id' => $rowVid]);
+                    }
                     if (SkuUnitService::tooLong($item['unit'], SkuUnitService::UNIT_MAX)) {
                         throw new V6WriteException(400, 'PARAM_INVALID', '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX
                             . ' 个字符（' . $rowLabel . '）', ['field' => 'skus.unit', 'value_id' => $rowVid]);
                     }
                     if ($unitColsReady) {
-                        $unit = SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX);
-                        // 必填兜底：空则回退商品级 unit_name（老端没有此字段也不报错）
-                        $p['unit'] = $unit !== '' ? $unit : SkuUnitService::clean($productUnitName, SkuUnitService::UNIT_MAX);
+                        $p['unit'] = $unitIn;
                     }
                 }
                 if (array_key_exists('box_spec', $item)) {
+                    // 包装规格必填：提交了空串/纯空白 → 拒绝本次保存，不允许借空值把库里的值回退或清空
+                    $boxIn = SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX);
+                    if ($boxIn === '') {
+                        throw new V6WriteException(400, 'PARAM_INVALID', $lineLabel . '包装规格不能为空',
+                            ['field' => 'skus[' . $idx . '].box_spec', 'value_id' => $rowVid]);
+                    }
                     if (SkuUnitService::tooLong($item['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
                         throw new V6WriteException(400, 'PARAM_INVALID', '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX
                             . ' 个字符（' . $rowLabel . '）', ['field' => 'skus.box_spec', 'value_id' => $rowVid]);
                     }
                     if ($unitColsReady) {
-                        $boxSpec = SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX);
-                        $p['box_spec'] = $boxSpec !== '' ? $boxSpec : SkuUnitService::clean($productBoxSpec, SkuUnitService::BOX_SPEC_MAX);
+                        $p['box_spec'] = $boxIn;
                     }
                 }
                 if ($p) $skuPatch[$rowVid] = $p;
@@ -1505,19 +1513,11 @@ class V6MerchantProductPublishService
         $priceList = [];
         $stockSum = 0;
         $costList = [];
-        // ---- 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格 ----
-        // 商品级兜底值：老端不传 unit/box_spec 时 SKU 行回退到这两个值（不报错）；
-        // 老端只传 unit_name 时也认（payload.unit 优先，其次 unit_name）。
+        // ---- 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格；2026-12-24 起两列每行必填 ----
+        // 商品级售卖单位（eb_store_product.unit_name）：取首行/顶层，缺省仍默认「件」。
+        // 它只作商品级镜像，不再用来给空的 skus[].unit 兜底（空值在下面按行报 400）。
         $unitNameTop = trim((string)($payload['unit'] ?? $payload['unit_name'] ?? ''));
         if ($unitNameTop === '') $unitNameTop = '件';
-        $compRaw = is_array($payload['compliance'] ?? null) ? $payload['compliance'] : [];
-        $boxSpecTop = trim((string)($payload['box_spec'] ?? ($compRaw['box_spec'] ?? '')));
-        if ($boxSpecTop === '' && is_array($payload['frozen_attrs'] ?? null)) {
-            $boxSpecTop = trim((string)($payload['frozen_attrs']['box_spec'] ?? ''));
-        }
-        if ($boxSpecTop === '' && $productId > 0) {
-            $boxSpecTop = SkuUnitService::productBoxSpec($productId); // 编辑时未提交 → 沿用库里已有值
-        }
         // 规格级 unit / box_spec 两列只有 DDL 上过才写（未上时读侧回退商品级，接口不会 500）
         $unitColsReady = SkuUnitService::available();
         // 2026-12-23 B1：规格名放开自由命名 —— 各行的规格名（显示名）收在这里，逐行校验空/控制字符/超长/重名。
@@ -1579,12 +1579,21 @@ class V6MerchantProductPublishService
                 if ($price !== null) $priceList[] = $price;
                 if ($cost !== null) $costList[] = $cost;
                 if ($stock !== null) $stockSum += $stock;
-                // 售卖单位 / 包装规格：空则回退商品级（老端无此字段不报错）
-                if (array_key_exists('unit', $s) && SkuUnitService::tooLong($s['unit'], SkuUnitService::UNIT_MAX)) {
+                // 售卖单位 / 包装规格：本次提交的每一行必填（只校验本次 payload，不再用商品级/库中旧值掩盖空值）。
+                // 清洗后为空（含未传、纯空白、非标量）→ 指明第几行；超长仍沿用原有长度校验。
+                $unitIn = SkuUnitService::clean($s['unit'] ?? '', SkuUnitService::UNIT_MAX);
+                $boxIn = SkuUnitService::clean($s['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
+                if ($unitIn === '') {
+                    $errors[] = ['field' => 'skus[' . $i . '].unit',
+                        'name' => SkuNameService::rowLabel($i) . '售卖单位不能为空'];
+                } elseif (SkuUnitService::tooLong($s['unit'], SkuUnitService::UNIT_MAX)) {
                     $errors[] = ['field' => 'skus[' . $i . '].unit',
                         'name' => '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字符（' . SkuNameService::rowLabel($i) . '）'];
                 }
-                if (array_key_exists('box_spec', $s) && SkuUnitService::tooLong($s['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                if ($boxIn === '') {
+                    $errors[] = ['field' => 'skus[' . $i . '].box_spec',
+                        'name' => SkuNameService::rowLabel($i) . '包装规格不能为空'];
+                } elseif (SkuUnitService::tooLong($s['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
                     $errors[] = ['field' => 'skus[' . $i . '].box_spec',
                         'name' => '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符（' . SkuNameService::rowLabel($i) . '）'];
                 }
@@ -1604,10 +1613,9 @@ class V6MerchantProductPublishService
                     'value_id' => (int)($s['value_id'] ?? 0),
                 ];
                 if ($unitColsReady) {
-                    $unitIn = SkuUnitService::clean($s['unit'] ?? '', SkuUnitService::UNIT_MAX);
-                    $boxIn = SkuUnitService::clean($s['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
-                    $skuRow['unit'] = $unitIn !== '' ? $unitIn : SkuUnitService::clean($unitNameTop, SkuUnitService::UNIT_MAX);
-                    $skuRow['box_spec'] = $boxIn !== '' ? $boxIn : SkuUnitService::clean($boxSpecTop, SkuUnitService::BOX_SPEC_MAX);
+                    // 上面已校验非空；空值会在函数末尾随 $errors 一起抛 400，不会走到落库
+                    $skuRow['unit'] = $unitIn;
+                    $skuRow['box_spec'] = $boxIn;
                 }
                 $attrValue[] = $skuRow;
             }
@@ -1676,10 +1684,17 @@ class V6MerchantProductPublishService
                     $singleName = SkuNameService::clean($singleRaw);
                 }
             }
-            if (array_key_exists('unit', $singleIn) && SkuUnitService::tooLong($singleIn['unit'], SkuUnitService::UNIT_MAX)) {
+            // 售卖单位 / 包装规格：单规格同样只校验本次提交的 skus[0]，缺项/空串 → 第 1 行。
+            $singleUnitIn = SkuUnitService::clean($singleIn['unit'] ?? '', SkuUnitService::UNIT_MAX);
+            $singleBoxIn = SkuUnitService::clean($singleIn['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
+            if ($singleUnitIn === '') {
+                $errors[] = ['field' => 'skus[0].unit', 'name' => '第 1 行售卖单位不能为空'];
+            } elseif (SkuUnitService::tooLong($singleIn['unit'], SkuUnitService::UNIT_MAX)) {
                 $errors[] = ['field' => 'skus[0].unit', 'name' => '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字符'];
             }
-            if (array_key_exists('box_spec', $singleIn) && SkuUnitService::tooLong($singleIn['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+            if ($singleBoxIn === '') {
+                $errors[] = ['field' => 'skus[0].box_spec', 'name' => '第 1 行包装规格不能为空'];
+            } elseif (SkuUnitService::tooLong($singleIn['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
                 $errors[] = ['field' => 'skus[0].box_spec', 'name' => '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符'];
             }
             $skuRow = [
@@ -1696,10 +1711,9 @@ class V6MerchantProductPublishService
             ];
             if ($singleName !== '') $skuRow['sku'] = $singleName;
             if ($unitColsReady) {
-                $unitIn = SkuUnitService::clean($singleIn['unit'] ?? '', SkuUnitService::UNIT_MAX);
-                $boxIn = SkuUnitService::clean($singleIn['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
-                $skuRow['unit'] = $unitIn !== '' ? $unitIn : SkuUnitService::clean($unitNameTop, SkuUnitService::UNIT_MAX);
-                $skuRow['box_spec'] = $boxIn !== '' ? $boxIn : SkuUnitService::clean($boxSpecTop, SkuUnitService::BOX_SPEC_MAX);
+                // 上面已校验非空；空值会在函数末尾随 $errors 一起抛 400，不会走到落库
+                $skuRow['unit'] = $singleUnitIn;
+                $skuRow['box_spec'] = $singleBoxIn;
             }
             $attrValue[] = $skuRow;
             $stockSum = (int)$stock;

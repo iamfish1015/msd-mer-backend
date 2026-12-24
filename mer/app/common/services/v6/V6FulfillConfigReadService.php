@@ -116,11 +116,19 @@ class V6FulfillConfigReadService
             V6FulfillHelper::degrade($degraded, $detail, 'fulfill.config.read_failed', '配置读取异常：' . mb_substr($e->getMessage(), 0, 160));
         }
 
-        // 配置最近修改时间（只读；取 group_key=logistics 的 MAX(update_time)）
+        // 配置最近修改时间（只读；取 group_key=logistics 的最近一条 update_time）
         $data['config_updated_at'] = null;
         try {
-            $data['config_updated_at'] = V6FulfillHelper::str(Db::name('meishida_commission_config')
-                ->where('group_key', 'logistics')->max('update_time'));
+            // 2026-12-24 修复：TP 聚合 max('update_time') 在 datetime 字段上会退化成「年」字符串（实测返回 "2026"），
+            // 改为按 update_time 倒序取第一条并校验标准 datetime，非法值置 null 由调用方按缺失处理。
+            $row = Db::name('meishida_commission_config')
+                ->where('group_key', 'logistics')
+                ->whereNotNull('update_time')
+                ->order('update_time', 'desc')
+                ->field('update_time')
+                ->find();
+            $latest = $row ? trim((string)($row['update_time'] ?? '')) : '';
+            $data['config_updated_at'] = preg_match('/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/', $latest) === 1 ? $latest : null;
         } catch (\Throwable $e) {
             V6FulfillHelper::degrade($degraded, $detail, 'fulfill.config.updated_at_unavailable', '配置更新时间读取失败');
         }

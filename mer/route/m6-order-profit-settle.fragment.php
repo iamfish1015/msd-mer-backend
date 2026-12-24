@@ -13,9 +13,9 @@ use think\facade\Route;
 Route::group('m6/api', function () {
     // ---------------- 本单分润明细（订单列表抽屉） ----------------
     Route::get('order/profit-detail', [app\controller\m6\OrderProfitDetail::class, 'detail'])
-        ->option(['_auth' => true, '_perm' => 'order.view', '_alias' => '订单分润明细（商户）']);
+        ->option(['_auth' => true, '_perm' => 'profit.bill.view', '_alias' => '订单分润明细（商户）']);
     Route::get('order/profit-detail/badge', [app\controller\m6\OrderProfitDetail::class, 'badge'])
-        ->option(['_auth' => true, '_perm' => 'order.view', '_alias' => '订单是否有本店分润']);
+        ->option(['_auth' => true, '_perm' => 'profit.bill.view', '_alias' => '订单是否有本店分润']);
 
     // ---------------- 我的结算单（两个 Tab：品牌联盟线 / 对外合作线） ----------------
     Route::get('profit/settle-bill/list', [app\controller\m6\SettleBill::class, 'lst'])

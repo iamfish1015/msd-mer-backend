@@ -18,9 +18,15 @@ use app\common\model\BaseModel;
 use app\common\model\store\product\Product;
 use app\common\model\store\product\Spu;
 use app\common\model\user\User;
+use app\common\services\meishida\OrderSkuSnapshotService;
 
 class StoreOrderProduct extends BaseModel
 {
+    /** 买家/商户订单详情每个商品行追加：规格级售卖单位 / 包装规格 */
+    protected $append = ['unit', 'box_spec'];
+
+    /** @var array|null 本模型实例的 unit/box_spec 解析缓存 */
+    private $skuUnitResolved = null;
 
     public static function tablePk(): ?string
     {
@@ -32,15 +38,52 @@ class StoreOrderProduct extends BaseModel
         return 'store_order_product';
     }
 
-    public function getCartInfoAttr($value)
+    public function getCartInfoAttr($value, $data = [])
     {
-        $cartInfo = json_decode($value, true) ?: [];
+        $cartInfo = is_array($value) ? $value : (json_decode((string)$value, true) ?: []);
 
         //水印缩略图（历史订单 cart_info 可能缺 productAttr，缺省时跳过，避免整列订单列表 500/空响应）
-        if (!empty($cartInfo['productAttr'])) {
+        if (!empty($cartInfo['productAttr']) && is_array($cartInfo['productAttr'])) {
+            // 历史订单快照没有 unit / box_spec：读取时补回退值（仅响应内，不写库）
+            $needUnit = !isset($cartInfo['productAttr']['unit']) || trim((string)$cartInfo['productAttr']['unit']) === '';
+            $needBox = !isset($cartInfo['productAttr']['box_spec']) || trim((string)$cartInfo['productAttr']['box_spec']) === '';
+            if ($needUnit || $needBox) {
+                $resolved = $this->resolveSkuUnit($cartInfo, $data);
+                if ($needUnit) $cartInfo['productAttr']['unit'] = $resolved['unit'];
+                if ($needBox) $cartInfo['productAttr']['box_spec'] = $resolved['box_spec'];
+            }
             $cartInfo['productAttr'] = getThumbWaterImage([$cartInfo['productAttr']], ['image'], 'small')[0];
         }
         return $cartInfo;
+    }
+
+    /** 追加属性：该订单行 SKU 级售卖单位（快照 → 当前 SKU → 商品级） */
+    public function getUnitAttr($value, $data = [])
+    {
+        if ($value !== null && trim((string)$value) !== '') return (string)$value;
+        return $this->resolveSkuUnit(null, $data)['unit'];
+    }
+
+    /** 追加属性：该订单行 SKU 级包装规格（快照 → 当前 SKU → 商品级） */
+    public function getBoxSpecAttr($value, $data = [])
+    {
+        if ($value !== null && trim((string)$value) !== '') return (string)$value;
+        return $this->resolveSkuUnit(null, $data)['box_spec'];
+    }
+
+    private function resolveSkuUnit(?array $cartInfo = null, array $data = []): array
+    {
+        if ($this->skuUnitResolved !== null) return $this->skuUnitResolved;
+        if (!$data) $data = $this->getData();
+        if ($cartInfo === null) {
+            $raw = $data['cart_info'] ?? '';
+            $cartInfo = is_array($raw) ? $raw : (json_decode((string)$raw, true) ?: []);
+        }
+        return $this->skuUnitResolved = OrderSkuSnapshotService::resolve(
+            is_array($cartInfo) ? $cartInfo : [],
+            (int)($data['product_id'] ?? 0),
+            (string)($data['product_sku'] ?? '')
+        );
     }
 
     public function orderInfo()

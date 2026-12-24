@@ -180,6 +180,7 @@ class MerchantProductRepository
         //  payload 不带 mer_id 且该 uid 绑定多家 → 400 明确歧义，绝不静默选一家（原 staff($uid,0) 会按 role/id 取第一条）。
         $merId = $this->resolveWriteMerId($uid, (int)($payload['mer_id'] ?? 0), 'product_write');
         $this->assertMerchantOpen($merId);
+        $this->assertSubmittedSkuRequired($payload);
         $productRepo = app()->make(ProductRepository::class);
         $params = $this->normalizeProductParams($payload, $merId);
         $data = $productRepo->checkParams($params, $merId);
@@ -212,6 +213,7 @@ class MerchantProductRepository
         // F-1（2026-12-20）：同 createProduct —— 有 mer_id 只认它，无 mer_id 且多店绑定 → 400 歧义（不猜）。
         $merId = $this->resolveWriteMerId($uid, (int)($payload['mer_id'] ?? 0), 'product_write');
         $this->assertMerchantOpen($merId);
+        $this->assertSubmittedSkuRequired($payload);
         $product = $this->owned($merId, $id);
         // 复审判定所需的前后快照：ext 审核状态 + 规格结构（在 edit 重写 SKU 前取）
         $extBefore = Db::name(self::EXT_TABLE)->where('product_id', $id)->find() ?: [];
@@ -929,6 +931,35 @@ class MerchantProductRepository
             throw new ValidateException('商品不存在或无权操作');
         }
         return $product;
+    }
+
+    /**
+     * 商户保存入口（小程序 /api/meishida/merchant/product/{create,update}，以及 m6 发布服务复用本仓储）：
+     * 本次提交的 attrValue[] 每行「售卖单位 / 包装规格」必填。只看本次 payload，不查库、不扫存量。
+     */
+    private function assertSubmittedSkuRequired(array $payload): void
+    {
+        if (!isset($payload['attrValue']) || !is_array($payload['attrValue'])) {
+            return;
+        }
+        // 规格级两列是否已上（未上时写侧不落这两列，沿用旧行为，不因无法落库的字段拒绝整单）
+        if (!SkuUnitService::available()) {
+            return;
+        }
+        $errors = [];
+        foreach (array_values($payload['attrValue']) as $i => $row) {
+            $row = is_array($row) ? $row : [];
+            $label = SkuNameService::rowLabel((int)$i);
+            if (SkuUnitService::clean($row['unit'] ?? '', SkuUnitService::UNIT_MAX) === '') {
+                $errors[] = $label . '售卖单位不能为空';
+            }
+            if (SkuUnitService::clean($row['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX) === '') {
+                $errors[] = $label . '包装规格不能为空';
+            }
+        }
+        if ($errors) {
+            throw new ValidateException('参数校验未通过：' . implode('；', $errors));
+        }
     }
 
     private function normalizeProductParams(array $payload, int $merId, int $id = 0): array
@@ -2553,7 +2584,8 @@ class MerchantProductRepository
             $volume = round((float)($row['volume'] ?? 0), 2);
             $isDefault = (int)($row['is_default_select'] ?? 0) === 1 ? 1 : 0;
             $isShow = array_key_exists('is_show', $row) ? ((int)$row['is_show'] === 1 ? 1 : 0) : 1;
-            // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（空 → 商品级兜底，不报错）
+            // 2026-12-23 B1：每个规格自己的售卖单位 / 包装规格（2026-12-24：本次提交的 attrValue 行必填；
+            // 未提交 attrValue、继承库中旧 SKU 的局部更新仍走下面的兜底，不扫存量、不报错）
             $skuUnit = SkuUnitService::clean($row['unit'] ?? '', SkuUnitService::UNIT_MAX);
             $skuBoxSpec = SkuUnitService::clean($row['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX);
             if (array_key_exists('unit', $row) && SkuUnitService::tooLong($row['unit'], SkuUnitService::UNIT_MAX)) {
@@ -2561,6 +2593,17 @@ class MerchantProductRepository
             }
             if (array_key_exists('box_spec', $row) && SkuUnitService::tooLong($row['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
                 $skuErr[] = 'SKU ' . ($si + 1) . ' 包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字';
+            }
+            // 2026-12-24 老板口径：本次提交了 attrValue[] 时，每行售卖单位 / 包装规格必填，空 → 指明第几行。
+            // 只校验「本次提交」：未提交 attrValue（继承库中旧 SKU）不在此列，不扫描存量。
+            if (is_array($parts['attrValue'])) {
+                $lineLabel = SkuNameService::rowLabel($si);
+                if ($skuUnit === '') {
+                    $skuErr[] = $lineLabel . '售卖单位不能为空';
+                }
+                if ($skuBoxSpec === '') {
+                    $skuErr[] = $lineLabel . '包装规格不能为空';
+                }
             }
             if ($skuUnit === '') $skuUnit = SkuUnitService::clean($unitName, SkuUnitService::UNIT_MAX);
             if ($skuBoxSpec === '') $skuBoxSpec = SkuUnitService::clean($boxSpecFallback, SkuUnitService::BOX_SPEC_MAX);

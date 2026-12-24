@@ -79,8 +79,13 @@ class BrokerageController extends BaseController
                 'value' => $item['value'],
                 'value_text' => $valueText,
             ];
+            // 2026-12-25 敏感信息收口：本接口只服务小程序分销中心（分销员视角），
+            // 仅下发 salesman（分销员本人分成）一项，不再向分销员下发平台/区域等其它角色分成项。
+            if ($row['role_key'] !== 'salesman') {
+                continue;
+            }
             $items[] = $row;
-            if ($salesman === null && $row['role_key'] === 'salesman') {
+            if ($salesman === null) {
                 $salesman = $row;
             }
         }
@@ -97,7 +102,8 @@ class BrokerageController extends BaseController
         return app('json')->success([
             'mode' => 'profit_share',
             'mode_text' => '按可分利润分成',
-            'basis_text' => '结算价=实付−运费，毛利=结算价−成本，可分利润=毛利−成本模块；角色按规则比例/定额分配，商户所得=可分利润−角色分配',
+            // 2026-12-25 敏感信息收口：不向分销员下发平台内部结算公式
+            'basis_text' => '佣金按订单可分利润 × 分销员分成比例计算，实际以订单成交时命中的规则为准',
             'role_relation' => [
                 'independent' => true,
                 'promoter_to_distributor_auto_upgrade' => false,
@@ -106,9 +112,10 @@ class BrokerageController extends BaseController
             'identity' => $identity,
             'rule' => [
                 'rule_id' => (int)$rule['rule_id'],
-                'rule_name' => (string)$rule['rule_name'],
+                // 2026-12-25 敏感信息收口：规则名/来源不再带平台分成比例字样
+                'rule_name' => '当期分销员佣金规则',
                 'source' => (string)$rule['source'],
-                'source_text' => $sourceTexts[$rule['source']] ?? '平台规则',
+                'source_text' => '',
                 'mer_id' => $merId,
                 'product_id' => $productId,
                 'items' => $items,

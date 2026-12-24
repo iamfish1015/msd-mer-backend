@@ -15,6 +15,7 @@
 
 namespace app\common\services\v6;
 
+use app\common\services\meishida\OrderSkuSnapshotService;
 use app\common\services\meishida\logistics\LogisticsSupport;
 use app\common\services\meishida\TestDataIsolationService;
 use think\facade\Db;
@@ -146,6 +147,8 @@ class V6OrderService
         $rows = $q->field($this->fields())->order('o.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
 
         $list = $this->formatRows($rows, [], $degraded);
+        // 商户端原先只有订单级汇总：补行级 items（规格名/售卖单位/包装规格，快照优先，历史订单回退）
+        $list = $this->attachItems($list, $degraded);
 
         $extra = [
             'caliber' => $this->caliber(false),
@@ -288,6 +291,60 @@ class V6OrderService
     private function fields(): string
     {
         return 'o.order_id,o.order_sn,o.mer_id,o.uid,o.real_name,o.user_phone,o.total_num,o.total_price,o.total_postage,o.pay_price,o.pay_postage,o.paid,o.pay_time,o.pay_type,o.create_time,o.status,o.delivery_type,o.delivery_name,o.delivery_id,o.mark,o.admin_mark,o.remark,o.logistics_status,o.logistics_no,o.logistics_batch_no,o.msd_trade_stage,o.msd_quoted,o.refund_switch,o.is_del';
+    }
+
+    /**
+     * 商户订单列表行级明细：每单追加 items[]（一次批量查完本页订单的商品行，空行不下发假数据）。
+     * unit / box_spec 与买家/平台同一口径：订单快照 → 当前 SKU → 商品级。
+     */
+    private function attachItems(array $list, array &$degraded): array
+    {
+        if (!$list) return $list;
+        $orderIds = [];
+        $pos = [];
+        foreach ($list as $i => $row) {
+            $oid = (int)($row['order_id'] ?? 0);
+            if ($oid > 0) {
+                $orderIds[$oid] = true;
+                $pos[$oid] = $i;
+            }
+        }
+        foreach ($list as $i => $row) {
+            $list[$i]['items'] = [];
+        }
+        if (!$orderIds) return $list;
+        try {
+            $rows = Db::name('store_order_product')->whereIn('order_id', array_keys($orderIds))
+                ->field('order_product_id,order_id,product_id,product_num,product_sku,cart_info')
+                ->order('order_product_id', 'asc')->select()->toArray();
+        } catch (\Throwable $e) {
+            $degraded[] = 'order.items';
+            return $list;
+        }
+        if (!$rows) return $list;
+        $resolved = OrderSkuSnapshotService::resolveRows($rows);
+        foreach ($rows as $k => $r) {
+            $oid = (int)($r['order_id'] ?? 0);
+            if (!isset($pos[$oid])) continue;
+            $ci = json_decode((string)($r['cart_info'] ?? ''), true);
+            $ci = is_array($ci) ? $ci : [];
+            $prod = isset($ci['product']) && is_array($ci['product']) ? $ci['product'] : [];
+            $attr = isset($ci['productAttr']) && is_array($ci['productAttr']) ? $ci['productAttr'] : [];
+            $name = trim((string)($prod['store_name'] ?? ''));
+            $image = trim((string)($prod['image'] ?? ($attr['image'] ?? '')));
+            $sku = trim((string)($attr['sku'] ?? ''));
+            $list[$pos[$oid]]['items'][] = [
+                'order_product_id' => (int)($r['order_product_id'] ?? 0),
+                'product_id' => (int)($r['product_id'] ?? 0),
+                'store_name' => $name !== '' ? $name : null,
+                'image' => $image !== '' ? $image : null,
+                'sku' => $sku !== '' ? $sku : null,
+                'unit' => (string)($resolved[$k]['unit'] ?? ''),
+                'box_spec' => (string)($resolved[$k]['box_spec'] ?? ''),
+                'product_num' => (int)($r['product_num'] ?? 0),
+            ];
+        }
+        return $list;
     }
 
     // ==================================================================

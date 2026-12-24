@@ -569,6 +569,96 @@ class V6CategoryFilter
         ];
     }
 
+    /**
+     * 平台商品列表 · 分类筛选 v3 树（msd_cate_def，2026-12-24 新增）
+     * ------------------------------------------------------------------
+     * 与审核台 codeTree() 的差异（两处，别混用）：
+     *   ① 只取 tier=1/2（15 个一级，含兜底 99 其他/待归类 + 各自二级），不下发三级；
+     *   ② 件数口径 = eb_store_product 未删（is_del=0）全量，**不 INNER JOIN ext**
+     *      （现网有 1 件未删商品没有 ext 行，审核台内连接口径会漏成 606）；
+     *      不按审核 scope 裁剪。product_count = 自身 + 全部后代，self_count = 仅本级。
+     *
+     * @param array $opt 预留（当前无参数）
+     * @return array{list:array,tree:array,tier1_count:int,tier2_count:int,total_products:int,counted_products:int,uncoded_products:int,source:string,as_of:string}
+     */
+    public static function platformCodeTree(array $opt = []): array
+    {
+        $rows = Db::table(self::TABLE_CODE)
+            ->field('code,parent_code,name,icon,tier,group_key,sort,status,is_nav')
+            ->whereIn('tier', [1, 2])
+            ->order('tier', 'asc')->order('sort', 'asc')->order('code', 'asc')
+            ->limit(self::MAX_NODES)
+            ->select()->toArray();
+
+        $agg = Db::name('store_product')
+            ->where('is_del', 0)
+            ->field('cate_code AS k, COUNT(*) AS c')
+            ->group('cate_code')
+            ->select()->toArray();
+        $selfCounts = [];
+        $totalProducts = 0;
+        foreach ($agg as $a) {
+            $n = (int)$a['c'];
+            $selfCounts[(string)$a['k']] = $n;
+            $totalProducts += $n;
+        }
+        $nodeCodes = [];
+        $selfMap = [];
+        foreach ($rows as $r) {
+            $nodeCodes[(string)$r['code']] = true;
+        }
+        foreach ($selfCounts as $k => $n) {
+            if (isset($nodeCodes[$k])) {
+                $selfMap[$k] = ['c_all' => $n];
+            }
+        }
+        $subtree = self::subtreeSums($rows, 'code', 'parent_code', $selfMap);
+
+        $list = [];
+        $tier1 = [];
+        $byParent = [];
+        $counted = 0;
+        foreach ($rows as $r) {
+            $code = (string)$r['code'];
+            $selfCount = (int)($selfCounts[$code] ?? 0);
+            $counted += $selfCount;
+            $node = [
+                'code' => $code,
+                'name' => (string)$r['name'],
+                'parent_code' => (string)$r['parent_code'],
+                'tier' => (int)$r['tier'],
+                'sort' => (int)$r['sort'],
+                'status' => (int)$r['status'],
+                'is_nav' => (int)$r['is_nav'],
+                'group_key' => (string)$r['group_key'],
+                'self_count' => $selfCount,
+                'product_count' => (int)($subtree[$code]['c_all'] ?? $selfCount),
+            ];
+            $list[] = $node;
+            if ($node['tier'] === 1) {
+                $tier1[] = $node;
+            } else {
+                $byParent[$node['parent_code']][] = $node;
+            }
+        }
+        $tree = [];
+        foreach ($tier1 as $n) {
+            $n['children'] = $byParent[$n['code']] ?? [];
+            $tree[] = $n;
+        }
+        return [
+            'list' => $list,
+            'tree' => $tree,
+            'tier1_count' => count($tier1),
+            'tier2_count' => count($rows) - count($tier1),
+            'total_products' => $totalProducts,
+            'counted_products' => $counted,
+            'uncoded_products' => $totalProducts - $counted,
+            'source' => 'msd_cate_def（v3 分类码树 tier1+tier2）+ eb_store_product.cate_code（is_del=0）',
+            'as_of' => V6Support::nowString(),
+        ];
+    }
+
     // ==================================================================
     // 内部：聚合 / 汇总 / 建树
     // ==================================================================

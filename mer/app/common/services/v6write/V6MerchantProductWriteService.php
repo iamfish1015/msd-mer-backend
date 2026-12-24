@@ -22,6 +22,8 @@ use app\common\service\meishida\SpuSyncService;
 use app\common\services\meishida\ProductAuditConfig;
 use app\common\services\meishida\ProductAuditOperatorService;
 use app\common\services\meishida\ProductMaterialPendingService;
+use app\common\services\meishida\SkuNameService;
+use app\common\services\meishida\SkuUnitService;
 use think\facade\Db;
 use think\facade\Log;
 use think\exception\ValidateException;
@@ -164,6 +166,11 @@ class V6MerchantProductWriteService
                 continue;
             }
             $val = $this->strOrEmpty($params[$field], $max);
+            // 2026-12-24 老板口径：包装规格必填。本次显式提交该键时不允许空/纯空白（未提交 = 不改，不查存量）。
+            if ($field === 'box_spec' && $val === '') {
+                $errors['box_spec'] = '包装规格不能为空';
+                continue;
+            }
             $extUpdate[$field] = $val;
             $before[$field] = (string)($ext[$field] ?? '');
             if ((string)$before[$field] !== (string)$val) {
@@ -235,12 +242,20 @@ class V6MerchantProductWriteService
             foreach ($skuRows as $s) {
                 $skuMap[(int)$s['value_id']] = $s;
             }
-            foreach ($params['skus'] as $item) {
+            foreach (array_values($params['skus']) as $idx => $item) {
                 if (!is_array($item)) continue;
                 $vid = (int)($item['value_id'] ?? 0);
                 if ($vid <= 0 || !isset($skuMap[$vid])) {
                     $errors['skus'] = '规格不存在或不属于该商品';
                     continue;
+                }
+                // 本通道只落 SKU 的价/成本/库存；若本次显式带了单位/包装规格，按同一必填口径先校验（空值不许提交）
+                $lineLabel = SkuNameService::rowLabel((int)$idx);
+                if (array_key_exists('unit', $item) && SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX) === '') {
+                    $errors['skus.' . $vid . '.unit'] = $lineLabel . '售卖单位不能为空';
+                }
+                if (array_key_exists('box_spec', $item) && SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX) === '') {
+                    $errors['skus.' . $vid . '.box_spec'] = $lineLabel . '包装规格不能为空';
                 }
                 $patch = [];
                 foreach (['price' => 'price', 'cost' => 'cost', 'stock' => 'stock'] as $k => $rule) {
@@ -725,6 +740,10 @@ class V6MerchantProductWriteService
                 $max = (int)($rule['max'] ?? 255);
                 if ($field === 'store_name' && $val === '') {
                     throw new ValidateException('商品名称不能为空');
+                }
+                // 2026-12-24 老板口径：售卖单位必填（本次显式提交空串/纯空白 → 拒绝，不再静默写空）
+                if ($field === 'unit_name' && $val === '') {
+                    throw new ValidateException('售卖单位不能为空');
                 }
                 if (V6WriteSupport::cut($val, $max) !== $val) {
                     throw new ValidateException('长度不能超过 ' . $max . ' 个字符');

@@ -14,6 +14,7 @@ use app\common\repositories\system\merchant\MerchantRepository;
 use app\common\repositories\user\UserAddressRepository;
 use app\common\repositories\user\UserBillRepository;
 use app\common\repositories\user\UserMerchantRepository;
+use app\common\services\meishida\OrderSkuSnapshotService;
 use think\exception\ValidateException;
 use think\facade\Db;
 
@@ -378,6 +379,8 @@ class PointsOrderCreateRepository
                 $_order = $storeOrderRepository->create($order);
                 foreach ($cartInfo['list'] as $cart) {
                     $productPrice = $cart['true_price'];
+                    // 规格级售卖单位/包装规格随 cart_info 冻结（SKU 级优先，缺失回退商品级）
+                    $cart = OrderSkuSnapshotService::freeze($cart);
                     $order_cart = [
                         'product' => $cart['product'],
                         'productAttr' => $cart['productAttr'],

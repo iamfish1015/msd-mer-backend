@@ -85,7 +85,7 @@ Route::get('bill/summary', 'm6.Bill/summary')->option([
     
 Route::get('finance/capital/list', 'm6.Finance/capitalList')->option([
     '_auth' => true,
-    '_perm' => 'finance.recon.view|profit.bill.view',
+    '_perm' => 'finance.recon.view',
 ]);
 Route::get('withdraw/list', 'm6.Finance/withdrawList')->option([
     '_auth' => true,
@@ -158,7 +158,7 @@ Route::post('profit/line/delete', 'm6.ProfitLine/lineDelete')->option([
     
 Route::get('finance/account', 'm6.Finance/accountGet')->option([
     '_auth' => true,
-    '_perm' => 'withdraw.view',
+    '_perm' => 'finance.recon.view',
 ]);
 
 Route::post('finance/account/save', 'm6.Finance/accountSave')->option([

@@ -647,6 +647,10 @@ class ProfitLineRules
         $ls = (string)($row['line_status'] ?? '');
         $name = (string)($row['distributor_name'] ?? '');
         $rate = self::rateText($row['distributor_rate'] ?? 0);
+        // 对外合作线（line_type=2）：来源文案单独标识，避免与品牌联盟线内部合作线混淆
+        if ((int)($row['line_type'] ?? 0) === ProfitExternalRules::LINE_EXTERNAL) {
+            return ['type' => 'external', 'text' => '对外合作线·' . ($name !== '' ? $name : '外部职人') . ' ' . $rate . '%'];
+        }
         if ($mode === 'new') {
             switch ($ls) {
                 case self::LINE_STATUS_MATCHED:

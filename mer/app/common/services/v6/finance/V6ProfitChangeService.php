@@ -1259,6 +1259,7 @@ class V6ProfitChangeService
             'change_id' => (int)($row['change_id'] ?? 0),
             'change_no' => (string)($row['change_no'] ?? ''),
             'mer_id' => (int)($row['mer_id'] ?? 0),
+            'mer_name' => $this->merNameOf((int)($row['mer_id'] ?? 0)),
             'type' => (string)($row['type'] ?? ''),
             'type_text' => self::TYPE_TEXT[(string)($row['type'] ?? '')] ?? (string)($row['type'] ?? ''),
             'target_line_id' => (int)($row['target_line_id'] ?? 0),
@@ -1286,6 +1287,20 @@ class V6ProfitChangeService
             'updated_at' => V6FinanceSupport::ts($row['updated_at'] ?? null),
             'version' => (int)($row['version'] ?? 0),
         ];
+    }
+
+    /** 商户名（变更单详情补 mer_name；查不到返回 null，不编造） */
+    private function merNameOf(int $merId): ?string
+    {
+        if ($merId <= 0) {
+            return null;
+        }
+        try {
+            $name = Db::name(V6FinanceSupport::T_MERCHANT)->where('mer_id', $merId)->value('mer_name');
+            return V6FinanceSupport::strOrNull($name);
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     /** 当前生效态（审批页对照）：自然单比例 + 目标线 + 目标职人现有线 */
