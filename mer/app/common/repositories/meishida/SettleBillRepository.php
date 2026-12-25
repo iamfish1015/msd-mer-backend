@@ -24,6 +24,7 @@ namespace app\common\repositories\meishida;
 
 use app\common\services\v6\finance\V6FinanceSupport;
 use app\common\services\v6\finance\V6MerchantFinanceService;
+use app\common\services\v6write\V6WriteException;
 use think\facade\Db;
 
 class SettleBillRepository
@@ -35,6 +36,11 @@ class SettleBillRepository
     public const T_ORDER = 'store_order';
     public const T_MERCHANT = 'merchant';
     public const T_FINANCIAL = 'financial';
+    /** 结算单资金批次（本功能新增：确认 → 自动入批 → 走打款流程 → 回写结算单） */
+    public const T_BATCH = 'meishida_settle_bill_batch';
+    /** 打款凭证台账（沿用 settle-weekly-pay 同一张表；target_type='settle_bill' 与批次/提现区分） */
+    public const T_VOUCHER = 'meishida_settle_pay_voucher';
+    public const V_TARGET_BILL = 'settle_bill';
 
     /** 结算单状态 */
     public const ST_PENDING = 0;   // 已出账，待确认
@@ -46,6 +52,16 @@ class SettleBillRepository
         self::ST_CONFIRMED => '已确认',
         self::ST_PAID => '已打款',
         self::ST_CLOSED => '已关闭',
+    ];
+
+    /** 资金批次状态（0 待打款 → 1 已打款；关闭结算单 → 2 已作废） */
+    public const BST_PENDING = 0;
+    public const BST_PAID = 1;
+    public const BST_VOID = 2;
+    public const BATCH_STATUS_TEXT = [
+        self::BST_PENDING => '待打款',
+        self::BST_PAID => '已打款',
+        self::BST_VOID => '已作废',
     ];
 
     /** 生成单行上限（防一次生成过大） */
@@ -318,8 +334,9 @@ class SettleBillRepository
             ];
         }
         $list = [];
+        $batchMap = $this->batchMap(array_map(static fn($r) => (int)$r['bill_id'], $rows));
         foreach ($rows as $r) {
-            $list[] = $this->billView($r);
+            $list[] = $this->billView($r, $batchMap[(int)$r['bill_id']] ?? null, true);
         }
         $summary = $this->summaryOf($scope, $filters);
         return [
@@ -330,7 +347,7 @@ class SettleBillRepository
                 'page' => $page,
                 'pageSize' => $pageSize,
                 'summary' => $summary,
-                'note' => '金额口径：本品牌作为分润主体（绑定方/成交方）应得；已出账=待平台确认，已确认才可申请提现',
+                'note' => '金额口径：本店作为分润主体（绑定方/成交方）应得；已出账=待平台确认，已确认才可申请提现',
             ],
             'degraded' => $degraded,
             'degraded_detail' => $detail,
@@ -396,7 +413,8 @@ class SettleBillRepository
         } catch (\Throwable $e) {
             return $this->fail(503, 'DEPENDENCY_UNAVAILABLE', '结算单明细表不可用，请先执行 DDL');
         }
-        $view = $this->billView($bill);
+        $batch = $this->batchOf($billId);
+        $view = $this->billView($bill, $batch, true);
         $view['items'] = [
             'list' => $items,
             'total' => $total,
@@ -465,11 +483,13 @@ class SettleBillRepository
         }
         // 已生成的结算单
         $bills = [];
+        $batchByBill = [];
         try {
             $bs = Db::name(self::T_BILL)->where('period', $month)->select()->toArray();
             foreach ($bs as $b) {
                 $bills[(int)$b['mer_id'] . '|' . (int)$b['line_type']] = $b;
             }
+            $batchByBill = $this->batchMap(array_map(static fn($b) => (int)$b['bill_id'], $bs));
         } catch (\Throwable $e) {
             $degraded[] = 'settle.bill.table_unavailable';
             $detail['settle.bill.table_unavailable'] = '结算单表不可用，请先执行 DDL';
@@ -483,12 +503,25 @@ class SettleBillRepository
         $sumBill = 0;
         $sumLive = 0;
         $diffCount = 0;
+        $sumBatch = 0;
+        $batchDiffCount = 0;
+        $batchMissingCount = 0;
         foreach ($keys as $k) {
             [$merId, $lineType] = array_map('intval', explode('|', $k));
             $lv = $live[$k] ?? ['order_count' => 0, 'amount_cents' => 0];
             $rv = $liveRev[$k] ?? ['count' => 0, 'amount_cents' => 0];
             $b = $bills[$k] ?? null;
+            $bt = $b ? ($batchByBill[(int)$b['bill_id']] ?? null) : null;
+            $batchAmt = $bt ? (int)$bt['amount_cents'] : 0;
             $billNet = $b ? (int)$b['net_amount_cents'] : 0;
+            $batchDiff = $b ? ($batchAmt - $billNet) : 0;
+            if ($b && !$bt && (int)$b['status'] !== self::ST_PENDING) {
+                $batchMissingCount++;
+            }
+            if ($b && $bt && $batchDiff !== 0) {
+                $batchDiffCount++;
+            }
+            $sumBatch += $batchAmt;
             // 实时口径与生成口径一致：正项 − 冲正 = 应结净额
             $liveNet = (int)$lv['amount_cents'] - (int)$rv['amount_cents'];
             $diff = $billNet - $liveNet;
@@ -522,6 +555,17 @@ class SettleBillRepository
                 'order_count_bill' => $b ? (int)$b['order_count'] : 0,
                 'reversal_count_live' => (int)$rv['count'],
                 'reversal_count_bill' => $b ? (int)$b['reversal_count'] : 0,
+                // 结算单 → 资金批次对账（金额不一致 → 标红）
+                'batch_id' => $bt ? (int)$bt['batch_id'] : 0,
+                'batch_no' => $bt ? (string)$bt['batch_no'] : null,
+                'batch_status' => $bt ? (int)$bt['status'] : null,
+                'batch_status_text' => $bt ? (self::BATCH_STATUS_TEXT[(int)$bt['status']] ?? '') : '未入批',
+                'batch_amount_cents' => $batchAmt,
+                'batch_amount' => V6FinanceSupport::centsToYuan($batchAmt),
+                'batch_diff_cents' => $batchDiff,
+                'batch_diff' => V6FinanceSupport::centsToYuan($batchDiff),
+                'batch_match' => $b ? ($bt && $batchDiff === 0) : true,
+                'batch_flag' => ($b && $bt && $batchDiff !== 0) ? 'red' : '',
             ];
         }
         usort($out, static function ($a, $b) {
@@ -547,9 +591,19 @@ class SettleBillRepository
                     'diff_row_count' => $diffCount,
                     'row_count' => count($out),
                     'consistent' => $diffCount === 0,
+                    // 资金批次口径：结算单净额合计 vs 资金批次金额合计
+                    'batch_total_cents' => $sumBatch,
+                    'batch_total' => V6FinanceSupport::centsToYuan($sumBatch),
+                    'batch_diff_cents' => $sumBatch - $sumBill,
+                    'batch_diff' => V6FinanceSupport::centsToYuan($sumBatch - $sumBill),
+                    'batch_diff_row_count' => $batchDiffCount,
+                    'batch_missing_count' => $batchMissingCount,
                     'note' => $diffCount === 0
                         ? '该月结算单金额与分润快照重算完全一致（0 差异）'
                         : '有 ' . $diffCount . ' 行存在差异（常见原因：结算单生成后又发生退款冲正/手工重算）→ 需人工核对',
+                    'batch_note' => ($batchDiffCount === 0 && $batchMissingCount === 0)
+                        ? '结算单金额 = 资金批次金额（0 差异）'
+                        : ('有 ' . $batchDiffCount . ' 行金额不一致、' . $batchMissingCount . ' 张已确认单未入批 → 需人工核对'),
                 ],
             ],
             'degraded' => $degraded,
@@ -568,37 +622,57 @@ class SettleBillRepository
         }
         $now = V6FinanceSupport::now();
         try {
-            $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
+            return Db::transaction(function () use ($billId, $ctx, $remark, $now) {
+                // 行锁：并发确认只有一个能进入状态变更分支
+                $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->lock(true)->find();
+                if (!$bill) {
+                    throw new V6WriteException(404, 'BILL_NOT_FOUND', '结算单不存在');
+                }
+                $st = (int)$bill['status'];
+                if ($st === self::ST_CONFIRMED) {
+                    // 幂等：重复确认不重复生成批次；顺带给「本功能上线前就已确认」的老单补入批
+                    $batch = $this->enqueueBatchLocked($bill, $ctx, 'backfill', $now);
+                    return ['ok' => true, 'data' => [
+                        'bill' => $this->billView($bill, $batch),
+                        'batch' => $this->batchView($batch),
+                        'confirmed' => true,
+                        'idempotent' => true,
+                    ], 'degraded' => [], 'degraded_detail' => []];
+                }
+                if ($st !== self::ST_PENDING) {
+                    throw new V6WriteException(409, 'BILL_STATE_CONFLICT', '仅「待确认」结算单可确认（当前：' . (self::STATUS_TEXT[$st] ?? $st) . '）', ['bill_id' => $billId, 'status' => $st]);
+                }
+                $affected = Db::name(self::T_BILL)->where('bill_id', $billId)->where('status', self::ST_PENDING)->update([
+                    'status' => self::ST_CONFIRMED,
+                    'confirm_operator_id' => (int)($ctx['operator_id'] ?? 0),
+                    'confirm_operator_name' => V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? '',
+                    'confirmed_at' => $now,
+                    'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . $remark)) ?? '',
+                    'updated_at' => $now,
+                ]);
+                if ($affected !== 1) {
+                    throw new V6WriteException(409, 'BILL_STATE_CONFLICT', '结算单状态已被并发修改，请刷新后重试', ['bill_id' => $billId]);
+                }
+                Db::name(self::T_ITEM)->where('bill_id', $billId)->where('status', self::ST_PENDING)->update([
+                    'status' => self::ST_CONFIRMED,
+                    'updated_at' => $now,
+                ]);
+                // ★ 结算单 → 资金批次（金额 = 结算单 net，状态待打款）；同一事务，失败整体回滚
+                $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find() ?: $bill;
+                $batch = $this->enqueueBatchLocked($row, $ctx, 'confirm', $now);
+                return ['ok' => true, 'data' => [
+                    'bill' => $this->billView($row, $batch),
+                    'batch' => $this->batchView($batch),
+                    'confirmed' => true,
+                    'idempotent' => false,
+                ], 'degraded' => [], 'degraded_detail' => []];
+            });
+        } catch (V6WriteException $e) {
+            return $this->fail($e->getHttp(), $e->getErrorCode(), $e->getMessage(), (array)($e->getData() ?: []));
         } catch (\Throwable $e) {
-            return $this->fail(503, 'DEPENDENCY_UNAVAILABLE', '结算单表不可用');
+            // 事务已回滚：不会出现「已确认但没进资金批次」的中间态
+            return $this->fail(409, 'BILL_CONFIRM_ROLLBACK', '确认失败，已整体回滚（结算单仍为待确认、未生成资金批次）：' . $e->getMessage(), ['bill_id' => $billId]);
         }
-        if (!$bill) {
-            return $this->fail(404, 'BILL_NOT_FOUND', '结算单不存在');
-        }
-        $st = (int)$bill['status'];
-        if ($st === self::ST_CONFIRMED) {
-            return ['ok' => true, 'data' => ['bill' => $this->billView($bill), 'confirmed' => true, 'idempotent' => true], 'degraded' => [], 'degraded_detail' => []];
-        }
-        if ($st !== self::ST_PENDING) {
-            return $this->fail(409, 'BILL_STATE_CONFLICT', '仅「待确认」结算单可确认（当前：' . (self::STATUS_TEXT[$st] ?? $st) . '）');
-        }
-        $affected = Db::name(self::T_BILL)->where('bill_id', $billId)->where('status', self::ST_PENDING)->update([
-            'status' => self::ST_CONFIRMED,
-            'confirm_operator_id' => (int)($ctx['operator_id'] ?? 0),
-            'confirm_operator_name' => V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? '',
-            'confirmed_at' => $now,
-            'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . $remark)) ?? '',
-            'updated_at' => $now,
-        ]);
-        if ($affected !== 1) {
-            return $this->fail(409, 'BILL_STATE_CONFLICT', '结算单状态已被并发修改，请刷新后重试');
-        }
-        Db::name(self::T_ITEM)->where('bill_id', $billId)->where('status', self::ST_PENDING)->update([
-            'status' => self::ST_CONFIRMED,
-            'updated_at' => $now,
-        ]);
-        $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
-        return ['ok' => true, 'data' => ['bill' => $this->billView($row), 'confirmed' => true, 'idempotent' => false], 'degraded' => [], 'degraded_detail' => []];
     }
 
     public function close(int $billId, array $ctx, string $reason = ''): array
@@ -623,6 +697,17 @@ class SettleBillRepository
             'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . '关闭：' . $reason)) ?? '',
             'updated_at' => $now,
         ]);
+        // 资金批次同步作废（未打款批次不得再被打款；已打款在上面已拒绝关闭）
+        try {
+            Db::name(self::T_BATCH)->where('bill_id', $billId)->where('status', self::BST_PENDING)->update([
+                'status' => self::BST_VOID,
+                'remark' => mb_substr('结算单关闭作废：' . $reason, 0, 255),
+                'source' => 'void',
+                'updated_at' => $now,
+            ]);
+        } catch (\Throwable $e) {
+            // 批次表未建（未跑 04 DDL）时不阻断关闭
+        }
         $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
         return ['ok' => true, 'data' => ['bill' => $this->billView($row), 'closed' => true], 'degraded' => [], 'degraded_detail' => []];
     }
@@ -633,25 +718,452 @@ class SettleBillRepository
         if ($billId <= 0) {
             return $this->fail(400, 'PARAM_INVALID', '缺少 bill_id', ['field' => 'bill_id']);
         }
-        $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
-        if (!$bill) {
-            return $this->fail(404, 'BILL_NOT_FOUND', '结算单不存在');
+        $now = V6FinanceSupport::now();
+        try {
+            return Db::transaction(function () use ($billId, $ctx, $remark, $now) {
+                $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->lock(true)->find();
+                if (!$bill) {
+                    throw new V6WriteException(404, 'BILL_NOT_FOUND', '结算单不存在');
+                }
+                if ((int)$bill['status'] !== self::ST_CONFIRMED) {
+                    throw new V6WriteException(409, 'BILL_STATE_CONFLICT', '仅「已确认」结算单可标记打款', ['bill_id' => $billId, 'status' => (int)$bill['status']]);
+                }
+                Db::name(self::T_BILL)->where('bill_id', $billId)->where('status', self::ST_CONFIRMED)->update([
+                    'status' => self::ST_PAID,
+                    'pay_operator_id' => (int)($ctx['operator_id'] ?? 0),
+                    'pay_operator_name' => V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? '',
+                    'paid_at' => $now,
+                    'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . $remark)) ?? '',
+                    'updated_at' => $now,
+                ]);
+                Db::name(self::T_ITEM)->where('bill_id', $billId)->update(['status' => self::ST_PAID, 'updated_at' => $now]);
+                // 资金批次同步回写（线下打款登记不写凭证号，与既有「仅备注打款」口径一致）
+                try {
+                    Db::name(self::T_BATCH)->where('bill_id', $billId)->where('status', self::BST_PENDING)->update([
+                        'status' => self::BST_PAID,
+                        'pay_operator_id' => (int)($ctx['operator_id'] ?? 0),
+                        'pay_operator_name' => V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? '',
+                        'paid_at' => $now,
+                        'pay_time' => $now,
+                        'remark' => mb_substr(trim('线下打款登记：' . $remark), 0, 255),
+                        'updated_at' => $now,
+                    ]);
+                } catch (\Throwable $e) {
+                    // 批次表未建（未跑 04 DDL）时不阻断既有打款登记
+                }
+                $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
+                $batch = $this->batchOf($billId);
+                return ['ok' => true, 'data' => [
+                    'bill' => $this->billView($row ?: $bill, $batch),
+                    'batch' => $batch ? $this->batchView($batch) : null,
+                    'paid' => true,
+                ], 'degraded' => [], 'degraded_detail' => []];
+            });
+        } catch (V6WriteException $e) {
+            return $this->fail($e->getHttp(), $e->getErrorCode(), $e->getMessage(), (array)($e->getData() ?: []));
+        } catch (\Throwable $e) {
+            return $this->fail(409, 'BILL_PAY_ROLLBACK', '打款登记失败，已回滚：' . $e->getMessage(), ['bill_id' => $billId]);
         }
-        if ((int)$bill['status'] !== self::ST_CONFIRMED) {
-            return $this->fail(409, 'BILL_STATE_CONFLICT', '仅「已确认」结算单可标记打款');
+    }
+
+    // ==================================================================
+    // 三·二、结算单 → 资金批次（确认自动入批 / 幂等 / 打款回写 / 对账）
+    // ==================================================================
+    // 为什么不直接复用 eb_meishida_settlement_batch：
+    //   既有资金批次是「一个周期一张单（平台 + 职人 + 商户三段）」，UNIQUE(period_start,period_end)
+    //   决定了它装不下「商户 × 月 × 线」的结算单（同月多商户/多线会撞唯一键）。
+    //   所以结算单用独立台账（1 张结算单 = 1 笔批次，uk_bill 兜底幂等），
+    //   但**打款口径与既有完全一致**：超管红线 + 打款凭证号 + 凭证台账 uk_target 防重复打款，
+    //   既有 V6SettlementService::pay() 与 settlement_batch 表 **零改动**。
+    // 事务边界：确认 / 入批 / 回写 都在同一事务；任一步失败整体回滚（不会出现两套账）。
+
+    /** 补入资金批次（给「本功能上线前就已确认」的老单；幂等，已存在直接返回） */
+    public function ensureBatch(int $billId, array $ctx = []): array
+    {
+        if ($billId <= 0) {
+            return $this->fail(400, 'PARAM_INVALID', '缺少 bill_id', ['field' => 'bill_id']);
         }
         $now = V6FinanceSupport::now();
-        Db::name(self::T_BILL)->where('bill_id', $billId)->update([
-            'status' => self::ST_PAID,
-            'pay_operator_id' => (int)($ctx['operator_id'] ?? 0),
-            'pay_operator_name' => V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? '',
-            'paid_at' => $now,
-            'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . $remark)) ?? '',
+        try {
+            return Db::transaction(function () use ($billId, $ctx, $now) {
+                $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->lock(true)->find();
+                if (!$bill) {
+                    throw new V6WriteException(404, 'BILL_NOT_FOUND', '结算单不存在');
+                }
+                $st = (int)$bill['status'];
+                if ($st === self::ST_PENDING) {
+                    throw new V6WriteException(409, 'BILL_NOT_CONFIRMED', '「待确认」结算单不能进资金批次，请先确认结算单');
+                }
+                if ($st === self::ST_CLOSED) {
+                    throw new V6WriteException(409, 'BILL_CLOSED', '已关闭结算单不能进资金批次');
+                }
+                $before = $this->batchOf($billId);
+                $batch = $this->enqueueBatchLocked($bill, $ctx, 'backfill', $now);
+                $created = $before === null;
+                return ['ok' => true, 'data' => [
+                    'bill' => $this->billView($bill, $batch),
+                    'batch' => $this->batchView($batch),
+                    'created' => $created,
+                    'idempotent' => !$created,
+                ], 'degraded' => [], 'degraded_detail' => []];
+            });
+        } catch (V6WriteException $e) {
+            return $this->fail($e->getHttp(), $e->getErrorCode(), $e->getMessage(), (array)($e->getData() ?: []));
+        } catch (\Throwable $e) {
+            return $this->fail(409, 'BILL_BATCH_ROLLBACK', '补入资金批次失败，已回滚：' . $e->getMessage(), ['bill_id' => $billId]);
+        }
+    }
+
+    /**
+     * 打款登记（待打款 → 已打款）：与既有 settlement_batch 打款同一口径
+     * （超管红线 + 凭证号 + 凭证台账唯一键防重复打款），成功即回写结算单为「已打款」。
+     * @param array $input ['voucher_no'=>必填, 'voucher_url'=>'', 'pay_time'=>'', 'remark'=>'', 'request_id'=>'']
+     */
+    public function payBatch(int $billId, array $ctx, array $input = []): array
+    {
+        if ($billId <= 0) {
+            return $this->fail(400, 'PARAM_INVALID', '缺少 bill_id', ['field' => 'bill_id']);
+        }
+        if (empty($ctx['is_super'])) {
+            return $this->fail(403, 'PERM_DENIED', '结算单打款登记为红线操作，仅超级管理员可执行', ['missing' => 'profit.settle.audit']);
+        }
+        $voucherNo = trim((string)($input['voucher_no'] ?? ''));
+        if ($voucherNo === '' || mb_strlen($voucherNo) < 4 || mb_strlen($voucherNo) > 64) {
+            return $this->fail(400, 'PARAM_INVALID', '打款凭证号必填（4–64 位，银行流水号/凭证号）', ['field' => 'voucher_no']);
+        }
+        $voucherUrl = trim((string)($input['voucher_url'] ?? ''));
+        if ($voucherUrl !== '' && mb_strlen($voucherUrl) > 500) {
+            return $this->fail(400, 'PARAM_INVALID', '凭证截图地址过长（≤500 字符）', ['field' => 'voucher_url']);
+        }
+        $payTime = V6FinanceSupport::now();
+        $payTimeInput = trim((string)($input['pay_time'] ?? ''));
+        if ($payTimeInput !== '') {
+            $ts = strtotime($payTimeInput);
+            if ($ts === false) {
+                return $this->fail(400, 'PARAM_INVALID', '打款时间格式不正确（例：2026-12-22 10:30:00）', ['field' => 'pay_time']);
+            }
+            if ($ts > time() + 300) {
+                return $this->fail(400, 'PARAM_INVALID', '打款时间不能晚于当前时间', ['field' => 'pay_time']);
+            }
+            $payTime = date('Y-m-d H:i:s', $ts);
+        }
+        $remark = trim((string)($input['remark'] ?? ''));
+        $requestId = trim((string)($input['request_id'] ?? ''));
+        $now = V6FinanceSupport::now();
+        $degraded = [];
+        $detail = [];
+        try {
+            return Db::transaction(function () use ($billId, $ctx, $voucherNo, $voucherUrl, $payTime, $remark, $requestId, $now, &$degraded, &$detail) {
+                $bill = Db::name(self::T_BILL)->where('bill_id', $billId)->lock(true)->find();
+                if (!$bill) {
+                    throw new V6WriteException(404, 'BILL_NOT_FOUND', '结算单不存在');
+                }
+                $batch = Db::name(self::T_BATCH)->where('bill_id', $billId)->lock(true)->find();
+                if (!$batch) {
+                    // 老单/漏建：按需补建（幂等）后再打款
+                    $batch = $this->enqueueBatchLocked($bill, $ctx, 'pay_backfill', $now);
+                    $batch = Db::name(self::T_BATCH)->where('batch_id', (int)$batch['batch_id'])->lock(true)->find() ?: $batch;
+                }
+                $bId = (int)$batch['batch_id'];
+                $bSt = (int)$batch['status'];
+                if ($bSt === self::BST_PAID) {
+                    // 幂等：同凭证号重放 → 回放成功；不同凭证号 → 409（防重复打款）
+                    $v = null;
+                    try {
+                        $v = Db::name(self::T_VOUCHER)->where('target_type', self::V_TARGET_BILL)->where('target_id', $bId)->find();
+                    } catch (\Throwable $e) {
+                        $v = null;
+                    }
+                    $existingNo = $v ? (string)$v['voucher_no'] : (string)($batch['voucher_no'] ?? '');
+                    if ($existingNo !== '' && $existingNo === $voucherNo) {
+                        return ['ok' => true, 'data' => [
+                            'bill' => $this->billView($bill, $batch),
+                            'batch' => $this->batchView($batch),
+                            'paid' => true,
+                            'idempotent' => true,
+                        ], 'degraded' => $degraded, 'degraded_detail' => $detail];
+                    }
+                    throw new V6WriteException(409, 'BILL_BATCH_ALREADY_PAID', '该结算单资金批次已登记打款（凭证号不同），不能重复打款', [
+                        'bill_id' => $billId,
+                        'batch_no' => (string)$batch['batch_no'],
+                        'existing_voucher_no' => $existingNo,
+                    ]);
+                }
+                if ($bSt !== self::BST_PENDING) {
+                    throw new V6WriteException(409, 'BILL_BATCH_STATE_CONFLICT', '仅「待打款」资金批次可登记打款（当前：' . (self::BATCH_STATUS_TEXT[$bSt] ?? $bSt) . '）', [
+                        'bill_id' => $billId, 'batch_status' => $bSt,
+                    ]);
+                }
+                if ((int)$bill['status'] !== self::ST_CONFIRMED) {
+                    throw new V6WriteException(409, 'BILL_STATE_CONFLICT', '仅「已确认」结算单可登记打款（当前：' . (self::STATUS_TEXT[(int)$bill['status']] ?? '') . '）', [
+                        'bill_id' => $billId, 'status' => (int)$bill['status'],
+                    ]);
+                }
+                $op = $this->operatorOf($ctx);
+                $affected = Db::name(self::T_BATCH)->where('batch_id', $bId)->where('status', self::BST_PENDING)->update([
+                    'status' => self::BST_PAID,
+                    'pay_operator_id' => $op['id'],
+                    'pay_operator_name' => $op['name'],
+                    'paid_at' => $now,
+                    'pay_time' => $payTime,
+                    'voucher_no' => mb_substr($voucherNo, 0, 64),
+                    'voucher_url' => mb_substr($voucherUrl, 0, 500),
+                    'request_id' => mb_substr($requestId, 0, 64),
+                    'remark' => mb_substr(trim(((string)($batch['remark'] ?? '') !== '' ? (string)$batch['remark'] . ' ｜ ' : '') . $remark), 0, 255),
+                    'updated_at' => $now,
+                ]);
+                if ($affected !== 1) {
+                    throw new V6WriteException(409, 'BILL_BATCH_STATE_CONFLICT', '资金批次状态已被并发修改，请刷新后重试', ['bill_id' => $billId]);
+                }
+                // 回写结算单：已确认 → 已打款（条件更新，冲突即整体回滚）
+                $billAffected = Db::name(self::T_BILL)->where('bill_id', $billId)->where('status', self::ST_CONFIRMED)->update([
+                    'status' => self::ST_PAID,
+                    'pay_operator_id' => $op['id'],
+                    'pay_operator_name' => $op['name'],
+                    'paid_at' => $payTime,
+                    'remark' => V6FinanceSupport::strOrNull(trim(((string)$bill['remark'] !== '' ? (string)$bill['remark'] . ' ｜ ' : '') . '资金批次打款（' . $voucherNo . '）' . ($remark !== '' ? '：' . $remark : ''))) ?? '',
+                    'updated_at' => $now,
+                ]);
+                if ($billAffected !== 1) {
+                    throw new V6WriteException(409, 'BILL_STATE_CONFLICT', '结算单状态已被并发修改，本次打款已回滚', ['bill_id' => $billId]);
+                }
+                Db::name(self::T_ITEM)->where('bill_id', $billId)->where('status', self::ST_CONFIRMED)->update([
+                    'status' => self::ST_PAID,
+                    'updated_at' => $now,
+                ]);
+                // 打款凭证台账（与既有 settlement_batch 打款共用同一张表；target_type='settle_bill' 区分）
+                try {
+                    $dup = Db::name(self::T_VOUCHER)->where('target_type', self::V_TARGET_BILL)->where('target_id', $bId)->find();
+                    if ($dup) {
+                        throw new V6WriteException(409, 'BILL_BATCH_ALREADY_PAID', '该笔批次已存在打款凭证（并发重复登记），本次已回滚', ['bill_id' => $billId]);
+                    }
+                    Db::name(self::T_VOUCHER)->insert([
+                        'target_type' => self::V_TARGET_BILL,
+                        'target_id' => $bId,
+                        'target_sn' => mb_substr((string)$batch['batch_no'], 0, 64),
+                        'mer_id' => (int)$batch['mer_id'],
+                        'amount_cents' => (int)$batch['amount_cents'],
+                        'voucher_no' => mb_substr($voucherNo, 0, 64),
+                        'voucher_url' => mb_substr($voucherUrl, 0, 500),
+                        'pay_time' => $payTime,
+                        'account_type' => 0,
+                        'account_masked' => '',
+                        'operator_id' => $op['id'],
+                        'operator_name' => $op['name'],
+                        'source' => 'platform',
+                        'remark' => mb_substr($remark, 0, 255),
+                        'request_id' => mb_substr($requestId, 0, 64),
+                        'created_at' => $now,
+                    ]);
+                } catch (V6WriteException $e) {
+                    throw $e;
+                } catch (\Throwable $e) {
+                    // 凭证台账表未建/无权限：不阻断打款（批次与结算单已留痕），但如实降级声明
+                    $degraded[] = 'settle.batch.voucher_ledger_unavailable';
+                    $detail['settle.batch.voucher_ledger_unavailable'] = '打款凭证台账不可用（未跑 settle-weekly-pay DDL 或无权限），本次打款已在资金批次与结算单上留痕：' . $e->getMessage();
+                }
+                $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find() ?: $bill;
+                $bRow = Db::name(self::T_BATCH)->where('batch_id', $bId)->find() ?: $batch;
+                return ['ok' => true, 'data' => [
+                    'bill' => $this->billView($row, $bRow),
+                    'batch' => $this->batchView($bRow),
+                    'paid' => true,
+                    'idempotent' => false,
+                    'voucher' => [
+                        'voucher_no' => $voucherNo,
+                        'voucher_url' => $voucherUrl !== '' ? $voucherUrl : null,
+                        'pay_time' => $payTime,
+                    ],
+                ], 'degraded' => $degraded, 'degraded_detail' => $detail];
+            });
+        } catch (V6WriteException $e) {
+            return $this->fail($e->getHttp(), $e->getErrorCode(), $e->getMessage(), (array)($e->getData() ?: []));
+        } catch (\Throwable $e) {
+            return $this->fail(409, 'BILL_PAY_ROLLBACK', '打款登记失败，已回滚：' . $e->getMessage(), ['bill_id' => $billId]);
+        }
+    }
+
+    /** 结算单的资金批次（不存在 = null） */
+    public function batchOf(int $billId): ?array
+    {
+        if ($billId <= 0) {
+            return null;
+        }
+        try {
+            $r = Db::name(self::T_BATCH)->where('bill_id', $billId)->find();
+            return $r ?: null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /** 批量取资金批次（列表页 N+1 → 1 次查询） */
+    private function batchMap(array $billIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $billIds))));
+        if (!$ids) {
+            return [];
+        }
+        try {
+            $rows = Db::name(self::T_BATCH)->whereIn('bill_id', $ids)->select()->toArray();
+        } catch (\Throwable $e) {
+            return [];
+        }
+        $out = [];
+        foreach ($rows as $r) {
+            $out[(int)$r['bill_id']] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * 入批（调用方必须已在事务内并对结算单行加锁）
+     * 幂等：先按 bill_id 查（行锁），再以 uk_bill 唯一键兜底并发；金额 = 结算单 net。
+     */
+    private function enqueueBatchLocked(array $bill, array $ctx, string $source, string $now): array
+    {
+        $billId = (int)($bill['bill_id'] ?? 0);
+        if ($billId <= 0) {
+            throw new V6WriteException(400, 'PARAM_INVALID', '结算单ID缺失，无法入资金批次');
+        }
+        $exist = Db::name(self::T_BATCH)->where('bill_id', $billId)->lock(true)->find();
+        if ($exist) {
+            return $exist;
+        }
+        $net = (int)($bill['net_amount_cents'] ?? 0);
+        if ($net < 0) {
+            $net = 0;
+        }
+        $op = $this->operatorOf($ctx);
+        $row = [
+            'batch_no' => $this->genBatchNo(),
+            'bill_id' => $billId,
+            'bill_no' => mb_substr((string)($bill['bill_no'] ?? ''), 0, 32),
+            'mer_id' => (int)($bill['mer_id'] ?? 0),
+            'mer_name' => mb_substr((string)($bill['mer_name'] ?? ''), 0, 128),
+            'period' => (string)($bill['period'] ?? ''),
+            'period_start' => V6FinanceSupport::strOrNull($bill['period_start'] ?? null),
+            'period_end' => V6FinanceSupport::strOrNull($bill['period_end'] ?? null),
+            'line_type' => (int)($bill['line_type'] ?? 1),
+            'amount_cents' => $net,
+            'bill_net_cents' => $net,
+            'recon_diff_cents' => 0,
+            'status' => self::BST_PENDING,
+            'source' => mb_substr($source, 0, 16),
+            'operator_id' => $op['id'],
+            'operator_name' => $op['name'],
+            'created_at' => $now,
             'updated_at' => $now,
-        ]);
-        Db::name(self::T_ITEM)->where('bill_id', $billId)->update(['status' => self::ST_PAID, 'updated_at' => $now]);
-        $row = Db::name(self::T_BILL)->where('bill_id', $billId)->find();
-        return ['ok' => true, 'data' => ['bill' => $this->billView($row), 'paid' => true], 'degraded' => [], 'degraded_detail' => []];
+        ];
+        try {
+            $id = (int)Db::name(self::T_BATCH)->insertGetId($row);
+        } catch (\Throwable $e) {
+            // 并发下 uk_bill 冲突 → 回读已有行（幂等，不报错、不重复建）
+            $again = Db::name(self::T_BATCH)->where('bill_id', $billId)->find();
+            if ($again) {
+                return $again;
+            }
+            throw new V6WriteException(409, 'BILL_BATCH_CONFLICT', '结算单资金批次写入失败（唯一键冲突）：' . $e->getMessage(), ['bill_id' => $billId]);
+        }
+        $row2 = Db::name(self::T_BATCH)->where('batch_id', $id)->find();
+        if ($row2) {
+            return $row2;
+        }
+        $row['batch_id'] = $id;
+        return $row;
+    }
+
+    private function genBatchNo(): string
+    {
+        return 'PPB' . date('YmdHis') . str_pad((string)random_int(0, 9999), 4, '0', STR_PAD_LEFT);
+    }
+
+    private function batchView(?array $b): array
+    {
+        if (!$b) {
+            return [];
+        }
+        $st = (int)($b['status'] ?? self::BST_PENDING);
+        $amt = (int)($b['amount_cents'] ?? 0);
+        $billNet = (int)($b['bill_net_cents'] ?? 0);
+        $diff = (int)($b['recon_diff_cents'] ?? ($amt - $billNet));
+        return [
+            'batch_id' => (int)($b['batch_id'] ?? 0),
+            'batch_no' => (string)($b['batch_no'] ?? ''),
+            'bill_id' => (int)($b['bill_id'] ?? 0),
+            'bill_no' => (string)($b['bill_no'] ?? ''),
+            'mer_id' => (int)($b['mer_id'] ?? 0),
+            'mer_name' => (string)($b['mer_name'] ?? ''),
+            'period' => (string)($b['period'] ?? ''),
+            'line_type' => (int)($b['line_type'] ?? 1),
+            'amount_cents' => $amt,
+            'amount' => V6FinanceSupport::centsToYuan($amt),
+            'bill_net_cents' => $billNet,
+            'bill_net' => V6FinanceSupport::centsToYuan($billNet),
+            'recon_diff_cents' => $diff,
+            'recon_diff' => V6FinanceSupport::centsToYuan($diff),
+            'recon_flag' => $diff === 0 ? '' : 'red',
+            'status' => $st,
+            'status_text' => self::BATCH_STATUS_TEXT[$st] ?? ('状态' . $st),
+            'source' => (string)($b['source'] ?? ''),
+            'voucher_no' => (string)($b['voucher_no'] ?? ''),
+            'voucher_url' => V6FinanceSupport::strOrNull($b['voucher_url'] ?? null),
+            'pay_time' => V6FinanceSupport::ts($b['pay_time'] ?? null),
+            'paid_at' => V6FinanceSupport::ts($b['paid_at'] ?? null),
+            'pay_operator_name' => V6FinanceSupport::strOrNull($b['pay_operator_name'] ?? null),
+            'remark' => V6FinanceSupport::strOrNull($b['remark'] ?? null),
+            'created_at' => V6FinanceSupport::ts($b['created_at'] ?? null),
+            'can_pay' => $st === self::BST_PENDING,
+        ];
+    }
+
+    /** 对账：结算单净额 vs 资金批次金额（差异非 0 → flag=red，前端标红） */
+    private function batchRecon(array $bill, ?array $batch): array
+    {
+        $billNet = (int)($bill['net_amount_cents'] ?? 0);
+        if (!$batch) {
+            return [
+                'ok' => false,
+                'missing' => true,
+                'batch_id' => 0,
+                'batch_no' => '',
+                'amount_cents' => 0,
+                'amount' => V6FinanceSupport::centsToYuan(0),
+                'bill_net_cents' => $billNet,
+                'bill_net' => V6FinanceSupport::centsToYuan($billNet),
+                'diff_cents' => $billNet,
+                'diff' => V6FinanceSupport::centsToYuan($billNet),
+                'flag' => 'red',
+                'note' => '还没有资金批次（点「补入资金批次」生成）',
+            ];
+        }
+        $amt = (int)($batch['amount_cents'] ?? 0);
+        $diff = $amt - $billNet;
+        return [
+            'ok' => $diff === 0,
+            'missing' => false,
+            'batch_id' => (int)($batch['batch_id'] ?? 0),
+            'batch_no' => (string)($batch['batch_no'] ?? ''),
+            'amount_cents' => $amt,
+            'amount' => V6FinanceSupport::centsToYuan($amt),
+            'bill_net_cents' => $billNet,
+            'bill_net' => V6FinanceSupport::centsToYuan($billNet),
+            'diff_cents' => $diff,
+            'diff' => V6FinanceSupport::centsToYuan($diff),
+            'flag' => $diff === 0 ? '' : 'red',
+            'note' => $diff === 0
+                ? '结算单净额 = 资金批次金额（0 差异）'
+                : '结算单净额与资金批次金额不一致（差异 ' . V6FinanceSupport::centsToYuan($diff) . ' 元），需人工核对',
+        ];
+    }
+
+    private function operatorOf(array $ctx): array
+    {
+        $name = V6FinanceSupport::strOrNull((string)($ctx['admin']['account'] ?? '')) ?? 'system';
+        return [
+            'id' => (int)($ctx['operator_id'] ?? 0),
+            'name' => mb_substr($name, 0, 64),
+        ];
     }
 
     // ==================================================================
@@ -662,21 +1174,29 @@ class SettleBillRepository
     public function withdrawable(int $merId): array
     {
         if ($merId <= 0) {
-            return $this->fail(400, 'PARAM_INVALID', '缺少品牌身份');
+            return $this->fail(400, 'PARAM_INVALID', '缺少商户身份');
         }
         $degraded = [];
         $detail = [];
         $confirmedNet = 0;
         $paidNet = 0;
         $pendingNet = 0;
+        $batchPendingNet = 0; // 已确认但已进资金批次（待打款）→ 不再计入可提现，防同一笔钱两条出口
         $bills = [];
         try {
             $rows = Db::name(self::T_BILL)->where('mer_id', $merId)->order('period asc, bill_id asc')->select()->toArray();
+            $bMap = $this->batchMap(array_map(static fn($b) => (int)$b['bill_id'], $rows));
             foreach ($rows as $b) {
                 $st = (int)$b['status'];
                 if ($st === self::ST_CONFIRMED) {
-                    $confirmedNet += (int)$b['net_amount_cents'];
-                    $bills[] = $this->billView($b);
+                    $bt = $bMap[(int)$b['bill_id']] ?? null;
+                    if ($bt && (int)$bt['status'] === self::BST_PENDING) {
+                        // 已进资金批次、等平台打款：不再作为提现来源（否则同一笔钱可被提现+打款各领一次）
+                        $batchPendingNet += (int)$b['net_amount_cents'];
+                    } else {
+                        $confirmedNet += (int)$b['net_amount_cents'];
+                    }
+                    $bills[] = $this->billView($b, $bt, true);
                 } elseif ($st === self::ST_PAID) {
                     $paidNet += (int)$b['net_amount_cents'];
                 } elseif ($st === self::ST_PENDING) {
@@ -707,6 +1227,8 @@ class SettleBillRepository
                 'mer_id' => $merId,
                 'confirmed_amount_cents' => $confirmedNet,
                 'confirmed_amount' => V6FinanceSupport::centsToYuan($confirmedNet),
+                'batch_pending_amount_cents' => $batchPendingNet,
+                'batch_pending_amount' => V6FinanceSupport::centsToYuan($batchPendingNet),
                 'pending_amount_cents' => $pendingNet,
                 'pending_amount' => V6FinanceSupport::centsToYuan($pendingNet),
                 'paid_amount_cents' => $paidNet,
@@ -719,7 +1241,7 @@ class SettleBillRepository
                 'merchant_balance' => $balanceCents === null ? null : V6FinanceSupport::centsToYuan($balanceCents),
                 'bills' => $bills,
                 'policy' => V6FinanceSupport::withdrawPolicy(),
-                'note' => '可提现上限 = 已确认结算单金额 − 已占用（申请中/已通过）。实际申请仍走既有提现接口（余额/手续费/审核规则不变）',
+                'note' => '可提现上限 = 已确认结算单金额 − 已占用（申请中/已通过）；已进资金批次待打款的结算单不再计入（防同一笔钱两条出口）。实际申请仍走既有提现接口（余额/手续费/审核规则不变）',
             ],
             'degraded' => $degraded,
             'degraded_detail' => $detail,
@@ -801,9 +1323,15 @@ class SettleBillRepository
         try {
             $rows = Db::name(self::T_BILL)->where('mer_id', $merId)->where('status', self::ST_CONFIRMED)
                 ->order('period asc, bill_id asc')->select()->toArray();
+            $bMap = $this->batchMap(array_map(static fn($b) => (int)$b['bill_id'], $rows));
             foreach ($rows as $b) {
                 if ($left <= 0) {
                     break;
+                }
+                $bt = $bMap[(int)$b['bill_id']] ?? null;
+                if ($bt && (int)$bt['status'] === self::BST_PENDING) {
+                    // 已进资金批次（待平台打款）的结算单不再被提现占用，避免同一笔钱两条出口
+                    continue;
                 }
                 $billNet = (int)$b['net_amount_cents'];
                 $usedForBill = $this->usedCents($merId, (int)$b['bill_id']);
@@ -913,10 +1441,16 @@ class SettleBillRepository
                 ];
             }
             if ($dealMerId > 0 && $dealMerId !== $bindMerId) {
+                // V4.1 对外合作快照没有 deal_merchant 角色（只有 platform / external_distributor），
+                // 且 deal_rate 列为 0.00 → 旧逻辑按 0% 算成 0；商户应得取快照 merchant_gross / 毛利三段差
+                $dealCents = $this->subjectCents($lines, 'deal_merchant', $dealRate, $profitCents);
+                if ($dealCents === 0) {
+                    $dealCents = $this->merchantFallbackCents($p, $profitCents);
+                }
                 $out[] = [
                     'mer_id' => $dealMerId,
                     'role' => 'deal',
-                    'amount_cents' => $this->subjectCents($lines, 'deal_merchant', $dealRate, $profitCents),
+                    'amount_cents' => $dealCents,
                 ];
             }
             return array_values(array_filter($out, static fn($s) => $s['mer_id'] > 0));
@@ -947,10 +1481,14 @@ class SettleBillRepository
             }
         } elseif ($splitType === 1) { // 散客单：成交商户拿
             if ($dealMerId > 0) {
+                $dealCents = $this->subjectCents($lines, 'deal_merchant', $dealRate, $profitCents);
+                if ($dealCents === 0) {
+                    $dealCents = $this->merchantFallbackCents($p, $profitCents);
+                }
                 $out[] = [
                     'mer_id' => $dealMerId,
                     'role' => 'deal',
-                    'amount_cents' => $this->subjectCents($lines, 'deal_merchant', $dealRate, $profitCents),
+                    'amount_cents' => $dealCents,
                 ];
             }
         } else { // 历史快照：商户毛利
@@ -976,6 +1514,21 @@ class SettleBillRepository
         }
         if ($rate !== null) {
             return (int)round($profitCents * $rate / 100);
+        }
+        return 0;
+    }
+
+    /** 快照里没有角色明细/比例为 0 时，商户应得回落：merchant_gross → 毛利 − 平台 − 职人 */
+    private function merchantFallbackCents(array $p, int $profitCents): int
+    {
+        $mg = (int)round((float)($p['merchant_gross'] ?? 0) * 100);
+        if ($mg !== 0) {
+            return $mg;
+        }
+        $pf = (int)round((float)($p['platform_fee'] ?? 0) * 100);
+        $df = (int)round((float)($p['distributor_fee'] ?? 0) * 100);
+        if ($pf !== 0 || $df !== 0) {
+            return $profitCents - $pf - $df;
         }
         return 0;
     }
@@ -1162,7 +1715,7 @@ class SettleBillRepository
             if (!empty($filters['period'])) {
                 $q->where('period', (string)$filters['period']);
             }
-            $rows = $q->field('status,net_amount_cents,reversal_amount_cents,order_count,recon_diff_cents')->select()->toArray();
+            $rows = $q->field('bill_id,status,net_amount_cents,reversal_amount_cents,order_count,recon_diff_cents')->select()->toArray();
         } catch (\Throwable $e) {
             return null;
         }
@@ -1175,6 +1728,11 @@ class SettleBillRepository
             'paid_cents' => 0,
             'reversal_total_cents' => 0,
             'diff_bill_count' => 0,
+            // 资金批次口径（结算单确认后自动入批）
+            'batch_pending_cents' => 0,
+            'batch_pending_count' => 0,
+            'batch_missing_count' => 0,
+            'batch_diff_count' => 0,
         ];
         foreach ($rows as $r) {
             $out['bill_count']++;
@@ -1193,19 +1751,41 @@ class SettleBillRepository
                 $out['paid_cents'] += (int)$r['net_amount_cents'];
             }
         }
-        foreach (['net_total_cents', 'pending_cents', 'confirmed_cents', 'paid_cents', 'reversal_total_cents'] as $k) {
+        // 资金批次对账：待打款金额 / 未入批单数 / 金额不一致单数（差异标红）
+        try {
+            $bMap = $this->batchMap(array_map(static fn($r) => (int)$r['bill_id'], $rows));
+            foreach ($rows as $r) {
+                $bt = $bMap[(int)$r['bill_id']] ?? null;
+                if (!$bt) {
+                    if ((int)$r['status'] === self::ST_CONFIRMED) {
+                        $out['batch_missing_count']++;
+                    }
+                    continue;
+                }
+                if ((int)$bt['status'] === self::BST_PENDING) {
+                    $out['batch_pending_cents'] += (int)$bt['amount_cents'];
+                    $out['batch_pending_count']++;
+                }
+                if ((int)$bt['amount_cents'] !== (int)$r['net_amount_cents']) {
+                    $out['batch_diff_count']++;
+                }
+            }
+        } catch (\Throwable $e) {
+            // 批次表未建（未跑 04 DDL）时汇总按 0 处理
+        }
+        foreach (['net_total_cents', 'pending_cents', 'confirmed_cents', 'paid_cents', 'reversal_total_cents', 'batch_pending_cents'] as $k) {
             $out[$k . '_yuan'] = V6FinanceSupport::centsToYuan($out[$k]);
         }
         return $out;
     }
 
-    private function billView(array $r): array
+    private function billView(array $r, ?array $batch = null, bool $batchLoaded = false): array
     {
         $st = (int)($r['status'] ?? self::ST_PENDING);
         $net = (int)($r['net_amount_cents'] ?? 0);
         $gross = (int)($r['gross_amount_cents'] ?? 0);
         $lineType = (int)($r['line_type'] ?? 1);
-        return [
+        $out = [
             'bill_id' => (int)($r['bill_id'] ?? 0),
             'bill_no' => (string)($r['bill_no'] ?? ''),
             'period' => (string)($r['period'] ?? ''),
@@ -1249,6 +1829,21 @@ class SettleBillRepository
             'can_withdraw' => $st === self::ST_CONFIRMED,
             'dry_run' => !empty($r['dry_run']),
         ];
+        // ★ 结算单 → 资金批次（确认自动入批；未传批次时按需查一次，列表页用 batchMap 预取避免 N+1）
+        if (!$batchLoaded && $batch === null && (int)($r['bill_id'] ?? 0) > 0) {
+            $batch = $this->batchOf((int)$r['bill_id']);
+        }
+        $out['batch'] = $batch ? $this->batchView($batch) : null;
+        $out['batch_no'] = $batch ? (string)($batch['batch_no'] ?? '') : '';
+        $out['batch_status'] = $batch ? (int)($batch['status'] ?? self::BST_PENDING) : null;
+        $out['batch_status_text'] = $batch ? (self::BATCH_STATUS_TEXT[(int)($batch['status'] ?? 0)] ?? '') : '未入批';
+        $out['batch_amount_cents'] = $batch ? (int)($batch['amount_cents'] ?? 0) : 0;
+        $out['batch_amount'] = V6FinanceSupport::centsToYuan($out['batch_amount_cents']);
+        $out['batch_recon'] = $this->batchRecon($r, $batch);
+        // 已确认但还没入批（老单/异常）→ 平台可一键补入；入批后待打款 → 可打款登记
+        $out['can_ensure_batch'] = $st === self::ST_CONFIRMED && !$batch;
+        $out['can_pay_batch'] = $st === self::ST_CONFIRMED && $batch && (int)($batch['status'] ?? 0) === self::BST_PENDING;
+        return $out;
     }
 
     private function merchantNames(array $merIds): array

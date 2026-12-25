@@ -232,6 +232,10 @@ Route::get('market/distributor/list', 'v6.Marketing/distributorList')->option([
     '_auth' => true,
     '_perm' => 'market.hall.view',
 ]);
+Route::post('market/distributor/audit', 'v6.Marketing/distributorAudit')->option([
+    '_auth' => true,
+    '_perm' => 'market.distributor.audit',
+]);
 Route::get('market/supply/list', 'v6.Marketing/supplyList')->option([
     '_auth' => true,
     '_perm' => 'market.hall.view|market.supply.audit',
@@ -325,7 +329,7 @@ Route::post('profit/change/submit', 'v6.Profit/changeSubmit')->option([
 
 Route::post('profit/change/decide', 'v6.Profit/changeDecide')->option([
     '_auth' => true,
-    '_perm' => 'profit.rule.edit',
+    '_perm' => 'profit.rule.edit|profit.change.audit',
 ]);
 
 Route::post('profit/change/cancel', 'v6.Profit/changeCancel')->option([

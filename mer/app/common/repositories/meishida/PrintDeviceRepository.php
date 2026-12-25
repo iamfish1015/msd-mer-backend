@@ -20,8 +20,8 @@ class PrintDeviceRepository
     /** 在线状态码 => 文案 */
     const ONLINE_NAMES = [0 => '离线', 1 => '在线', 2 => '未知/不适用'];
 
-    /** 用途 */
-    const PURPOSES = ['pick' => '拣货单', 'handover' => '交接单', 'receipt' => '回单', 'label' => '商品/库位标签', 'waybill' => '快递面单'];
+    /** 用途（multi = 多用：可承接 拣货单 / 回单 / 同城标签） */
+    const PURPOSES = ['pick' => '拣货单', 'handover' => '交接单', 'receipt' => '回单', 'label' => '同城标签', 'waybill' => '快递面单', 'multi' => '多用（拣货/回单/同城标签）'];
 
     /** 驱动 */
     const DRIVERS = ['browser' => '浏览器打印(A4)', 'escpos_local' => '局域网ESC/POS', 'feie' => '飞鹅云'];
@@ -83,7 +83,7 @@ class PrintDeviceRepository
     public function usableFor(int $merId, string $purpose, string $paper = ''): array
     {
         $q = Db::name(self::TABLE)->where('mer_id', $merId)->where('is_del', 0)
-            ->where('status', 1)->where('purpose', $purpose);
+            ->where('status', 1)->whereIn('purpose', [$purpose, 'multi']);
         if ($paper !== '') $q->where('paper', $paper);
         return $q->order('online_status desc,device_id asc')->select()->toArray();
     }

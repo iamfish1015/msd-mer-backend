@@ -267,12 +267,12 @@ class Profit extends BaseController
         $remark = trim((string)$this->request->param('remark', ''));
         $params = ['change_id' => $changeId, 'approve' => $approve, 'remark' => $remark];
         return $this->write('profit/change/decide', 'profit.change.decide', $params, function (array $params, array $ctx) {
-            if (empty($ctx['is_super'])) {
-                // 双保险（路由已挂 profit.rule.edit 红线）
-                return new \app\common\services\v6write\V6WriteException(403, 'PERM_DENIED', '仅超管可审批分润变更单', ['missing' => 'profit.rule.edit']);
-            }
             /** @var V6ProfitChangeService $svc */
             $svc = app()->make(V6ProfitChangeService::class);
+            // 2026-12-25：超管全量可审；持 profit.change.audit 的运营可审「调幅 ≤10 个百分点」的变更（阈值判定在服务层，fail-closed）
+            $ctx['can_ops_audit'] = !empty($ctx['is_super'])
+                ? true
+                : app(V6PlatformPermService::class)->can((array)($ctx['admin'] ?? []), 'profit.change.audit');
             return $svc->decide((int)$params['change_id'], (int)$params['approve'], (string)$params['remark'], $ctx);
         });
     }

@@ -7,6 +7,12 @@
 // +----------------------------------------------------------------------
 
 return [
+    // ---------------- 同城标签（58mm 小票）云打印 ----------------
+    // 老板 2026-12-25 确认：同城标签直接用平台仓飞鹅云打印机（P-01，58mm 小票纸）打，
+    // 打单成功后自动建 label 打印任务；设备离线时任务排队，不阻塞打单。
+    'label_cloud_print' => (bool)env('MSD_LABEL_CLOUD_PRINT', true),
+    'label_cloud_paper' => (string)env('MSD_LABEL_CLOUD_PAPER', 'mm58'),
+
     // ---------------- 飞鹅云（FeieYun）HTTP API ----------------
     'feie' => [
         // 正式地址：http://api.feieyun.cn/Api/Open/ ；演练用 mock：http://127.0.0.1:8099/mock/feie

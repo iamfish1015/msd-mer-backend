@@ -250,8 +250,8 @@ class StoreCart extends BaseController
      */
     public function cartCount()
     {
-        // 调用应用程序中的JSON工具类，以成功状态返回用户购物车商品数量
-        return app('json')->success($this->repository->getCartCount($this->request->uid()));
+        // 2026-12-25 角标口径与采购单页(getList)同源：只统计有效商品总件数（失效/已下架商品不计）
+        return app('json')->success($this->repository->getValidCartCount($this->request->userInfo()));
     }
 
     /**

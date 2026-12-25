@@ -557,6 +557,9 @@ class LogisticsPrintService
             $p['printCount'] = $p['reprint'] ? (int)$p['printCount'] : 0;
             $finalOrders[] = $this->orderResult($p);
         }
+        // 7) 同城标签云打印：自动把每张标签发到云打印机（默认平台仓 P-01 58mm 小票）；失败不阻塞打单
+        $cloudPrint = $this->dispatchLabelCloudPrint($finalOrders, $operator, (string)$tx['taskNo']);
+
         return [
             'taskId' => (int)$tx['taskId'],
             'taskNo' => (string)$tx['taskNo'],
@@ -574,7 +577,69 @@ class LogisticsPrintService
             'totalLabels' => count($finalOrders),
             'orders' => $finalOrders,
             'alreadyDone' => false,
+            'cloudPrint' => $cloudPrint,
         ];
+    }
+
+    /**
+     * 同城标签云打印：打单成功后把每张标签发到云打印机（优先本品牌标签机；没有则平台仓 multi/pick 58mm 云打印机，如飞鹅 P-01）。
+     * 由 config/meishida_print.php 的 label_cloud_print（默认 true）/ label_cloud_paper（默认 mm58）控制；
+     * 任何失败只记在返回值 cloudPrint 里，绝不影响打单本身。
+     */
+    protected function dispatchLabelCloudPrint(array $finalOrders, array $operator, string $taskNo): array
+    {
+        $out = ['enabled' => false, 'paper' => 'mm58', 'total' => 0, 'sent' => 0, 'queued' => 0, 'failed' => 0, 'items' => []];
+        try {
+            /** @var \app\common\services\meishida\print\PrintConfig $cfg */
+            $cfg = app()->make(\app\common\services\meishida\print\PrintConfig::class);
+            $out['enabled'] = $cfg->labelCloudPrint();
+            $out['paper'] = $cfg->labelCloudPaper();
+            if (!$out['enabled']) return $out;
+            /** @var \app\common\services\meishida\print\PrinterService $printer */
+            $printer = app()->make(\app\common\services\meishida\print\PrinterService::class);
+        } catch (\Throwable $e) {
+            return $out;
+        }
+        $paper = (string)$out['paper'];
+        foreach ($finalOrders as $idx => $o) {
+            $sn = (string)($o['orderSn'] ?? '');
+            if ($sn === '') continue;
+            $out['total']++;
+            $actor = [
+                'operator_type' => 'merchant',
+                'operator_uid' => (int)($operator['operator_uid'] ?? 0),
+                'operator_name' => (string)($operator['operator_name'] ?? '同城打单'),
+                'mer_id' => (int)($o['merId'] ?? 0),
+            ];
+            try {
+                $res = $printer->createTask([
+                    'doc_type' => 'label',
+                    'biz_type' => 'order',
+                    'biz_no' => $sn,
+                    'paper' => $paper,
+                    'idempotency_key' => 'LBL-' . substr(md5($taskNo . '|' . $sn . '|' . $idx . '|' . microtime(true)), 0, 24),
+                    'remark' => '同城打单自动云打印 ' . $taskNo,
+                ], $actor);
+                $queued = !empty($res['queued']);
+                $status = (string)($res['status'] ?? '');
+                $ok = $queued || in_array($status, ['success', 'printed'], true);
+                $out['items'][] = [
+                    'orderSn' => $sn,
+                    'taskNo' => (string)($res['task_no'] ?? ($res['taskNo'] ?? '')),
+                    'status' => $status,
+                    'queued' => $queued,
+                    'ok' => $ok,
+                    'error' => $ok ? '' : (string)($res['last_error'] ?? ($res['message'] ?? '')),
+                ];
+                if ($queued) $out['queued']++;
+                elseif ($ok) $out['sent']++;
+                else $out['failed']++;
+            } catch (\Throwable $e) {
+                $out['failed']++;
+                $out['items'][] = ['orderSn' => $sn, 'taskNo' => '', 'status' => 'failed', 'queued' => false, 'ok' => false, 'error' => $e->getMessage()];
+            }
+        }
+        return $out;
     }
 
     /** 组装单订单返回（与 label_json 快照同构） */

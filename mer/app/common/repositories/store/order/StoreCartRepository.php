@@ -75,6 +75,27 @@ class StoreCartRepository extends BaseRepository
     }
 
     /**
+     * 2026-12-25 购物车角标口径统一（老板实测 UID2：角标 2 但采购单页为空）
+     * 原 getCartCount 只按 is_del/is_new/is_pay 过滤 SUM(cart_num)，已下架(is_show=0)等失效商品仍被计入；
+     * 采购单页 getList() 走 checkCartProduct 把这些行放进 fail 不展示 → 角标与页面不一致。
+     * 现口径与采购单页同源：只统计 checkCartProduct 通过的有效商品件数合计（京东/淘宝/拼多多口径：有效商品总件数）。
+     * @param mixed $user
+     * @return array [['count' => int]]
+     */
+    public function getValidCartCount($user)
+    {
+        $n = 0;
+        if (!$user) return [['count' => 0]];
+        $res = $this->dao->getAll((int)$user->uid)->append(['checkCartProduct']);
+        foreach ($res as $item) {
+            if ($item['checkCartProduct']) {
+                $n += (int)$item['cart_num'];
+            }
+        }
+        return [['count' => $n]];
+    }
+
+    /**
      * 检查购物车列表
      * 该方法用于验证购物车中的商品信息，包括商品状态、库存、优惠券等的合法性。
      * 同时，它还会处理与商家配置、优惠券可用性等相关的信息。

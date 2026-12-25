@@ -27,13 +27,15 @@ class PrintTemplateService
         'pick' => '拣货单',
         'handover' => '交接单',
         'receipt' => '回单',
+        'label' => '同城标签',
     ];
 
     /** 单据类型 => 允许纸型 */
     const DOC_PAPERS = [
-        'pick' => ['a4', 'mm80'],
+        'pick' => ['a4', 'mm80', 'mm58'],
         'handover' => ['a4'],
-        'receipt' => ['a4', 'mm80'],
+        'receipt' => ['a4', 'mm80', 'mm58'],
+        'label' => ['mm58', 'mm80'],
     ];
 
     /** 纸型 => 中文名 */
@@ -238,7 +240,7 @@ class PrintTemplateService
         ];
     }
 
-    /** 订单快照：单订单（回单/拣货单小票场景） */
+    /** 订单快照：单订单（回单/拣货单小票场景；同城标签 label 需完整收件信息） */
     protected function snapshotOrder(string $orderSn, array $opt): array
     {
         $order = Db::name('store_order')->where('order_sn', $orderSn)->find();
@@ -250,6 +252,7 @@ class PrintTemplateService
             throw new PrintException(PrintErrorCode::DOC_NOT_FOUND, '只能打印本品牌的订单');
         }
         $merMap = $this->merchantNames([(int)$order['mer_id']]);
+        $isLabelDoc = (string)($opt['doc_type'] ?? '') === 'label';
 
         $tags = Db::name('msd_logistics_tag')->where('order_sn', $orderSn)
             ->whereIn('status', ['created', 'printed', 'scanned'])
@@ -299,10 +302,58 @@ class PrintTemplateService
             'mer_name' => $merMap[(int)$order['mer_id']] ?? '',
             'total_num' => (int)$order['total_num'],
             'pay_price' => (float)$order['pay_price'],
-            'recipient' => $this->maskName((string)($order['real_name'] ?? '')),
-            'phone' => $this->maskPhone((string)($order['user_phone'] ?? '')),
-            'address' => $this->clip((string)($order['user_address'] ?? ''), 40),
+            'recipient' => $isLabelDoc ? (string)($order['real_name'] ?? '') : $this->maskName((string)($order['real_name'] ?? '')),
+            'phone' => $isLabelDoc ? (string)($order['user_phone'] ?? '') : $this->maskPhone((string)($order['user_phone'] ?? '')),
+            'address' => $isLabelDoc ? (string)($order['user_address'] ?? '') : $this->clip((string)($order['user_address'] ?? ''), 40),
             'create_time' => (string)($order['create_time'] ?? ''),
+        ];
+
+        // 同城标签（label）：来自 B3 单据码行（tag_seq=0/order 行），拿完整收件信息与二维码内容
+        $tag0 = null;
+        foreach ($tags as $t) {
+            if ((int)($t['tag_seq'] ?? 0) === 0) { $tag0 = $t; break; }
+        }
+        if (!$tag0 && $tags) $tag0 = $tags[0];
+        $labelQty = $tag0 ? max(1, (int)$tag0['qty']) : max(1, (int)$order['total_num']);
+        $weightPerUnit = $tag0 ? (float)$tag0['weight_per_unit'] : 0.0;
+        $labelWeight = round($labelQty * $weightPerUnit, 2);
+        $labelTemp = (string)($tag0['temp_zone'] ?? ($items[0]['temp_zone'] ?? 'frozen'));
+        $labelProduct = $tag0 ? (string)$tag0['product_name'] : (string)($items[0]['product_name'] ?? '');
+        $labelSpec = $tag0 ? (string)$tag0['spec'] : (string)($items[0]['spec'] ?? '');
+        $labelLogisticsNo = $tag0 ? (string)($tag0['logistics_no'] ?? '') : '';
+        $labelTagNo = $tag0 ? (string)($tag0['tag_no'] ?? '') : '';
+        $labelQr = $tag0 ? (string)($tag0['qr_payload'] ?? '') : '';
+        $stationName = '';
+        $routeLine = '';
+        $batchNo = trim((string)($order['logistics_batch_no'] ?? ''));
+        if ($batchNo === '' && $tag0) $batchNo = trim((string)($tag0['batch_no'] ?? ''));
+        if ($batchNo !== '') {
+            try {
+                $batchRow = Db::name('msd_logistics_batch')->where('batch_no', $batchNo)
+                    ->field('station_name,route_line')->find();
+                if ($batchRow) {
+                    $stationName = (string)($batchRow['station_name'] ?? '');
+                    $routeLine = (string)($batchRow['route_line'] ?? '');
+                }
+            } catch (\Throwable $e) {
+            }
+        }
+        $labelInfo = [
+            'order_sn' => $orderSn,
+            'mer_name' => $merMap[(int)$order['mer_id']] ?? '',
+            'temp_zone' => $labelTemp !== '' ? $labelTemp : 'frozen',
+            'product_name' => $labelProduct,
+            'spec' => $labelSpec,
+            'qty' => $labelQty,
+            'weight_kg' => $labelWeight,
+            'receiver_name' => (string)($order['real_name'] ?? ''),
+            'receiver_phone' => (string)($order['user_phone'] ?? ''),
+            'receiver_address' => (string)($order['user_address'] ?? ''),
+            'logistics_no' => $labelLogisticsNo !== '' ? $labelLogisticsNo : (string)($order['logistics_no'] ?? ''),
+            'tag_no' => $labelTagNo !== '' ? $labelTagNo : $orderSn,
+            'qr_content' => $labelQr !== '' ? $labelQr : $orderSn,
+            'station_name' => $stationName,
+            'route_line' => $routeLine,
         ];
 
         return [
@@ -320,7 +371,8 @@ class PrintTemplateService
                 'piece_count' => $sumQty,
                 'weight_kg' => round($sumWeight, 2),
             ],
-            'qr_content' => $orderSn,
+            'qr_content' => $labelQr !== '' ? $labelQr : $orderSn,
+            'label_info' => $labelInfo,
         ];
     }
 
@@ -568,10 +620,60 @@ td.c { text-align:center; } td.r { text-align:right; }
 
     // ---------------- 80mm / 58mm 文本（飞鹅标记 / 纯文本） ----------------
 
+    /**
+     * 同城标签（58mm 小票版式，飞鹅标记）：品牌/温区、商品规格、件数重量、收货人电话地址、订单号/物流号、二维码
+     * 数据来自 snapshotOrder() 的 label_info（B3 单据码行 + 订单完整收件信息）
+     */
+    protected function renderTextLabel(array $doc, int $width, array $meta): string
+    {
+        $li = (array)($doc['label_info'] ?? []);
+        $tzMap = ['frozen' => '冷冻', 'chill' => '冷藏', 'ambient' => '常温'];
+        $zone = (string)($li['temp_zone'] ?? 'frozen');
+        $zoneText = $tzMap[$zone] ?? ($zone !== '' ? $zone : '冷冻');
+        $orderSn = (string)($li['order_sn'] ?? ($doc['doc_no'] ?? ''));
+        $lines = [];
+        $lines[] = '<C><B>每食达 · 同城配送标签</B></C>';
+        if (!empty($meta['reprint'])) {
+            $lines[] = '<C>[补打' . (string)($meta['reprint_label'] ? ' ' . $meta['reprint_label'] : '') . ']</C>';
+        }
+        $lines[] = $this->ruleLine($width);
+        $lines[] = $this->clip('品牌：' . (string)($li['mer_name'] ?? '—'), $width);
+        $lines[] = $this->clip('温区：' . $zoneText . '  件数：' . (int)($li['qty'] ?? 0) . ' 件', $width);
+        $lines[] = $this->clip('重量：' . number_format((float)($li['weight_kg'] ?? 0), 2, '.', '') . ' kg', $width);
+        foreach ($this->wrapText('商品：' . (string)($li['product_name'] ?? ''), $width) as $chunk) $lines[] = $chunk;
+        if ((string)($li['spec'] ?? '') !== '') {
+            foreach ($this->wrapText('规格：' . (string)$li['spec'], $width) as $chunk) $lines[] = $chunk;
+        }
+        $lines[] = $this->ruleLine($width);
+
+        $namePhone = trim((string)($li['receiver_name'] ?? '') . ' ' . (string)($li['receiver_phone'] ?? ''));
+        foreach ($this->wrapText('收货：' . $namePhone, $width) as $chunk) $lines[] = $chunk;
+        foreach ($this->wrapText('地址：' . (string)($li['receiver_address'] ?? ''), $width) as $chunk) $lines[] = $chunk;
+        $station = trim((string)($li['station_name'] ?? '') . ' ' . (string)($li['route_line'] ?? ''));
+        if ($station !== '') foreach ($this->wrapText('站区：' . $station, $width) as $chunk) $lines[] = $chunk;
+        foreach ($this->wrapText('订单：' . $orderSn, $width) as $chunk) $lines[] = $chunk;
+        $logisticsNo = (string)($li['logistics_no'] ?? '');
+        if ($logisticsNo !== '') foreach ($this->wrapText('物流：' . $logisticsNo, $width) as $chunk) $lines[] = $chunk;
+        foreach ($this->wrapText('标签：' . (string)($li['tag_no'] ?? $orderSn), $width) as $chunk) $lines[] = $chunk;
+        $lines[] = $this->ruleLine($width);
+        $lines[] = '<C>扫码核对单据</C>';
+        $qrContent = (string)($li['qr_content'] ?? ($doc['qr_content'] ?? $orderSn));
+        $lines[] = '<C>' . $this->qr->feieTag($qrContent) . '</C>';
+        $lines[] = '<C>' . $orderSn . '</C>';
+        $lines[] = $this->clip('打印：' . date('m-d H:i', strtotime((string)($meta['printed_at'] ?? 'now')) ?: time()), $width);
+        $lines[] = $this->clip('打印机：' . ((string)($meta['printer_name'] ?? '') !== '' ? (string)$meta['printer_name'] : '—'), $width);
+        $lines[] = '';
+        $lines[] = '';
+        return implode('<BR>', $lines);
+    }
+
     protected function renderText(array $doc, string $paper, array $meta): string
     {
         $width = $this->config->lineWidth($paper);
         $docType = (string)$doc['doc_type'];
+        if ($docType === 'label') {
+            return $this->renderTextLabel($doc, $width, $meta);
+        }
         $isPick = $docType === 'pick';
         $title = $isPick ? '拣货单' : '回单';
         $lines = [];

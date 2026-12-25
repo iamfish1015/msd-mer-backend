@@ -420,6 +420,8 @@ class V6RestSupport
         $map = [
             'market.supply.audit.approve' => ['market', 'market_supply', 'audit.approve'],
             'market.supply.audit.reject' => ['market', 'market_supply', 'audit.reject'],
+            'market.distributor.audit.approve' => ['market', 'distributor_apply', 'audit.approve'],
+            'market.distributor.audit.reject' => ['market', 'distributor_apply', 'audit.reject'],
             'kefu.reply' => ['kefu', 'store_service', 'reply'],
             'notice.send' => ['system', 'meishida_notice', 'send'],
         ];

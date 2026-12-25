@@ -26,6 +26,11 @@ Route::group('v6/api', function () {
         ->option(['_auth' => true, '_perm' => 'profit.settle.view', '_alias' => '生成月度结算单']);
     Route::post('profit/settle-bill/confirm', [app\controller\v6\SettleBill::class, 'confirm'])
         ->option(['_auth' => true, '_perm' => 'profit.settle.view', '_alias' => '确认结算单']);
+    // 结算单 → 资金批次（确认时自动入批；这两个是补入批 / 打款登记）
+    Route::post('profit/settle-bill/batch/ensure', [app\controller\v6\SettleBill::class, 'ensureBatch'])
+        ->option(['_auth' => true, '_perm' => 'profit.settle.view', '_alias' => '结算单补入资金批次']);
+    Route::post('profit/settle-bill/batch/pay', [app\controller\v6\SettleBill::class, 'payBatch'])
+        ->option(['_auth' => true, '_perm' => 'profit.settle.audit', '_alias' => '结算单资金批次打款登记（红线）']);
     Route::post('profit/settle-bill/mark-paid', [app\controller\v6\SettleBill::class, 'markPaid'])
         ->option(['_auth' => true, '_perm' => 'profit.settle.audit', '_alias' => '结算单打款登记（红线）']);
     Route::post('profit/settle-bill/close', [app\controller\v6\SettleBill::class, 'close'])

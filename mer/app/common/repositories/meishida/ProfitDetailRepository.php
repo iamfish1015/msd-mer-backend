@@ -15,7 +15,8 @@
 // |      **不猜单型、不编比例**；
 // |   4) 三端可见范围：
 // |      平台=全量；商户=仅当本店是绑定方/成交方（否则 403，不泄漏他人金额）；
-// |      小程序=职人看自己佣金全量、商户主账号看自己商户全量、普通买家只看「本人可得」并掩码；
+// |      小程序=职人看自己佣金全量、商户主账号看自己商户全量、**买家 403 不展示**
+// |      （2026-12-22 拍板：买家是下单购买者，分润是平台/商户/职人结算信息，不下发）；
 // |   5) 对账自证：platform+bind+deal（+legacy 职人行）之和 vs profit_amount，
 // |      差异 > 0.005 元 → recon.ok=false + degraded[]，页面标红（不静默）。
 // +----------------------------------------------------------------------
@@ -601,21 +602,16 @@ class ProfitDetailRepository
                 'my_income' => $this->myIncomeOfMerchant($data, $myMerId),
             ], 'show_full' => true];
         }
-        // 买家：只看「本人可得」（通常 0），平台/商户金额一律掩码
+        // 买家：**不展示分润明细**（2026-12-22 拍板：「买家看分润干什么？买家指下单购买产品的用户」）
+        //   买家只是下单购买者，分润是平台/商户/职人之间的结算信息，对买家无意义且属结算数据外泄。
+        //   职人（uid = distributor_uid）与商户主账号在上面已各自命中，仍然可看；其余无关用户 → 403。
         if ($uid === (int)($p['buyer_uid'] ?? 0)) {
-            return ['viewer' => [
-                'role' => self::ROLE_BUYER,
-                'role_text' => '买家',
-                'uid' => $uid,
-                'show_full' => false,
-                'my_income' => [
-                    'role' => self::ROLE_BUYER,
-                    'role_text' => '买家',
-                    'rate' => 0,
-                    'amount' => 0.0,
-                    'text' => '本单你是买家，不参与分润（可得 ¥0.00）',
-                ],
-            ], 'show_full' => false];
+            return ['error' => [
+                'http' => 403,
+                'code' => 'PROFIT_BUYER_FORBIDDEN',
+                'msg' => '买家不展示本单分润明细',
+                'data' => ['missing' => 'profit.buyer.visible', 'hint' => '分润明细仅对平台、商户与分销职人开放'],
+            ]];
         }
         return ['error' => ['http' => 403, 'code' => 'FORBIDDEN', 'msg' => '无权查看该订单分润明细']];
     }

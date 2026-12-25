@@ -5,6 +5,7 @@
 // | GET market/coupon/list        优惠券列表（状态/发放量/使用量）
 // | GET market/promoter/list      推广员列表（待审/已通过/冻结）
 // | GET market/distributor/list   分销员（职人）申请列表
+// | POST market/distributor/audit 分销员申请审核（通过/驳回，幂等+审计）
 // | GET market/supply/list        采购大厅供应审核列表
 // | POST market/supply/audit      供应审核（通过/驳回，幂等+审计）
 // | GET market/activity/list      拿样/限购活动列表
@@ -59,6 +60,15 @@ class Marketing extends BaseController
         $params = $this->params(['status', 'apply_type', 'region_level', 'keyword']);
         $res = $this->svc->distributorList($params, $page, $pageSize, $orderBy);
         return $this->respond('v6/market/distributor/list', $res, ['page' => $page, 'pageSize' => $pageSize]);
+    }
+
+    /** POST /v6/api/market/distributor/audit */
+    public function distributorAudit()
+    {
+        $params = $this->params(['id', 'action', 'reason', 'request_id']);
+        $admin = $this->adminInfo();
+        $res = $this->svc->distributorAudit($params, $admin, $this->adminId());
+        return $this->respondWrite('v6/market/distributor/audit', $res);
     }
 
     /** GET /v6/api/market/supply/list */

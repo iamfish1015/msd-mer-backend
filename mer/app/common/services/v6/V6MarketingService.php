@@ -6,6 +6,7 @@
 // |   GET  market/coupon/list        market.hall.view
 // |   GET  market/promoter/list      market.hall.view
 // |   GET  market/distributor/list   market.hall.view
+// |   POST market/distributor/audit  market.distributor.audit
 // |   GET  market/supply/list        market.hall.view|market.supply.audit
 // |   POST market/supply/audit       market.supply.audit
 // |   GET  market/activity/list      market.hall.view|market.sample.edit|market.activity.edit
@@ -419,6 +420,95 @@ class V6MarketingService
         return V6RestSupport::ok(V6Support::pageEnvelope($list, $total, $page, $pageSize, [
             'summary' => $counts,
         ]), $degraded);
+    }
+
+    /**
+     * POST market/distributor/audit（通过 / 驳回）
+     * 复用 DistributorApplyRepository::adminAudit；幂等 + 行锁事务 + 审计必落。
+     */
+    public function distributorAudit(array $p, array $admin, int $adminId): array
+    {
+        $id = (int)($p['id'] ?? 0);
+        $action = (string)($p['action'] ?? '');
+        $reason = trim((string)($p['reason'] ?? ''));
+
+        if ($id <= 0) {
+            return V6RestSupport::fail(400, 'PARAM_INVALID', '请选择要审核的分销员申请', [], 'id');
+        }
+        if (!in_array($action, ['approve', 'reject'], true)) {
+            return V6RestSupport::fail(400, 'PARAM_INVALID', 'action 只能是 approve 或 reject', [], 'action');
+        }
+        if ($action === 'reject') {
+            if ($reason === '') {
+                return V6RestSupport::fail(400, 'REASON_REQUIRED', '驳回必须填写原因', [], 'reason');
+            }
+            if (mb_strlen($reason) < 2 || mb_strlen($reason) > 200) {
+                return V6RestSupport::fail(400, 'PARAM_INVALID', '驳回原因需 2~200 字', [], 'reason');
+            }
+        } else {
+            $reason = '';
+        }
+
+        $after = $action === 'reject' ? 2 : 1;
+        $opCode = 'market.distributor.audit.' . ($action === 'reject' ? 'reject' : 'approve');
+        $params = ['id' => $id, 'action' => $action, 'reason' => $reason];
+        $meta = [
+            'operator_type' => 'platform_admin',
+            'operator_id' => $adminId,
+            'mer_id' => 0,
+        ];
+        $ctx = V6RestSupport::auditCtx($admin, $adminId);
+
+        $res = V6WriteSupport::run($opCode, 'platform', $params, $meta, function () use ($id, $action, $after, $reason, $opCode, $ctx, $adminId) {
+            return Db::transaction(function () use ($id, $action, $after, $reason, $opCode, $ctx, $adminId) {
+                $row = Db::name('meishida_distributor_apply')->where('id', $id)->lock(true)->find();
+                if (!$row) {
+                    throw new V6WriteException(404, 'APPLY_NOT_FOUND', '分销员申请不存在', ['id' => $id]);
+                }
+                $before = (int)$row['status'];
+                if ($before !== 0) {
+                    throw new V6WriteException(409, 'STATE_CONFLICT',
+                        '该申请当前状态为「' . V6RestSupport::enumText(self::DISTRIBUTOR_STATUS_TEXT, $before) . '」，仅"审核中"可审',
+                        ['id' => $id, 'current_status' => $before]);
+                }
+                try {
+                    /** @var DistributorApplyRepository $repo */
+                    $repo = app()->make(DistributorApplyRepository::class);
+                    $repo->adminAudit($adminId, $id, $after, $reason);
+                } catch (\think\exception\ValidateException $e) {
+                    throw new V6WriteException(409, 'STATE_CONFLICT', $e->getMessage(), ['id' => $id]);
+                }
+                $uid = (int)$row['uid'];
+                $ok = V6RestSupport::audit($opCode, $ctx, [
+                    'target' => ['type' => 'meishida_distributor_apply', 'id' => $id, 'sn' => (string)$id],
+                    'before' => ['status' => $before, 'status_text' => self::DISTRIBUTOR_STATUS_TEXT[$before] ?? '', 'uid' => $uid],
+                    'after' => [
+                        'status' => $after,
+                        'status_text' => self::DISTRIBUTOR_STATUS_TEXT[$after] ?? '',
+                        'audit_remark' => $action === 'reject' ? $reason : '',
+                        'uid' => $uid,
+                    ],
+                    'remark' => $action === 'reject'
+                        ? ('分销员申请驳回（#' . $id . '）：' . $reason)
+                        : ('分销员申请审核通过（#' . $id . '）'),
+                    'result' => 1,
+                ]);
+                if (!$ok) {
+                    throw new V6WriteException(500, 'AUDIT_WRITE_FAILED', '审计写入失败，已回滚本次审核，请稍后重试');
+                }
+                return ['data' => [
+                    'id' => $id,
+                    'uid' => $uid,
+                    'action' => $action,
+                    'status' => $after,
+                    'status_text' => self::DISTRIBUTOR_STATUS_TEXT[$after] ?? '',
+                    'fail_msg' => $action === 'reject' ? $reason : '',
+                    'audited_at' => date('Y-m-d H:i:s'),
+                ]];
+            });
+        });
+
+        return ['write' => true, 'http' => (int)$res['http'], 'body' => (array)$res['body'], 'replayed' => (bool)$res['replayed']];
     }
 
     // ==================================================================

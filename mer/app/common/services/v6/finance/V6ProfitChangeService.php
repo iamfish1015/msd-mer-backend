@@ -75,6 +75,9 @@ class V6ProfitChangeService
     public const RATE_MERCHANT_MIN = 20.0;
     public const RATE_TOTAL_MAX = 80.0;
 
+    /** 运营可审批的最大调幅（百分点）：≤10 运营（持 profit.change.audit）可审；>10 需超管（2026-12-25 确认） */
+    public const OPS_MAX_DELTA = 10.0;
+
     /** change/list 排序白名单 */
     public const CHANGE_SORT = ['at', 'change_id'];
 
@@ -250,16 +253,26 @@ class V6ProfitChangeService
         if (!in_array($approve, [0, 1], true)) {
             throw new V6WriteException(400, 'PARAM_INVALID', 'approve 只能为 1（通过）或 0（驳回）', ['field' => 'approve']);
         }
-        // 红线复核：路由已用 profit.rule.edit 拦截，这里再兜一层（防路由漏挂/内部调用绕过）
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '仅超管可审批分润变更单', ['missing' => 'profit.rule.edit']);
-        }
         $remark = V6WriteSupport::cut(trim($remark), 255);
         if ($approve === 0 && $remark === '') {
             throw new V6WriteException(400, 'REVIEW_REMARK_REQUIRED', '驳回必须填写驳回原因', ['field' => 'remark']);
         }
 
         $row = $this->loadChange($changeId);
+        // 审批权限（2026-12-25）：超管全量；持 profit.change.audit 的运营仅可审「调幅 ≤10 个百分点」的变更；
+        // 新增/删除合作线、调幅 >10 个百分点仍需超管（服务层兜底，fail-closed）。
+        if (empty($ctx['is_super'])) {
+            $thr = $this->approvalThreshold($row);
+            if (empty($ctx['can_ops_audit'])) {
+                throw new V6WriteException(403, 'PERM_DENIED', '仅超管或已授权的运营可审批分润变更单', ['missing' => 'profit.change.audit']);
+            }
+            if (!empty($thr['needs_super'])) {
+                throw new V6WriteException(403, 'CHANGE_NEEDS_SUPER', '该变更需超管审批（调幅超过 10 个百分点，或为新增/删除合作线）', [
+                    'missing' => 'change.needs_super',
+                    'rate_delta' => $thr['delta'],
+                ]);
+            }
+        }
         if ((int)$row['status'] === self::ST_APPROVED) {
             throw new V6WriteException(409, 'CHANGE_ALREADY_EFFECTIVE', '该变更单已通过并生效，不能重复审批', ['change_id' => $changeId]);
         }
@@ -450,7 +463,7 @@ class V6ProfitChangeService
                     . ' c.type AS target_type, c.status AS status, c.mer_id AS mer_id, m.mer_name AS mer_name,'
                     . ' c.reason AS reason, c.applicant_name AS operator_name, c.applicant_role AS operator_role,'
                     . ' c.created_at AS at, c.effective_time AS effective_at, c.review_time AS audited_at,'
-                    . ' NULL AS confirmed_at, 0 AS archived, c.source AS origin'
+                    . ' NULL AS confirmed_at, 0 AS archived, c.source AS origin, c.before_json AS before_json, c.after_json AS after_json'
                     . ' FROM eb_' . self::T_CHANGE . ' c'
                     . ' LEFT JOIN eb_' . self::T_MERCHANT . ' m ON m.mer_id = c.mer_id' . $w;
                 $unionBind = array_merge($unionBind, $b);
@@ -480,7 +493,7 @@ class V6ProfitChangeService
                     . ' c.change_type AS target_type, c.status AS status, c.mer_id AS mer_id, c.mer_name AS mer_name,'
                     . ' c.reason AS reason, c.operator_name AS operator_name, c.operator_role AS operator_role,'
                     . ' c.submitted_at AS at, c.effective_at AS effective_at, c.audited_at AS audited_at,'
-                    . ' c.confirmed_at AS confirmed_at, c.archived AS archived, c.source AS origin'
+                    . ' c.confirmed_at AS confirmed_at, c.archived AS archived, c.source AS origin, NULL AS before_json, NULL AS after_json'
                     . ' FROM eb_meishida_profit_line_change c' . $w;
                 $unionBind = array_merge($unionBind, $b);
             } catch (\Throwable $e) {
@@ -501,7 +514,7 @@ class V6ProfitChangeService
                     . ' rc.target_type AS target_type, CAST(NULL AS SIGNED) AS status, 0 AS mer_id, \'\' AS mer_name,'
                     . ' rc.reason AS reason, rc.operator_name AS operator_name, \'\' AS operator_role,'
                     . ' rc.create_time AS at, rc.effective_from AS effective_at, NULL AS audited_at,'
-                    . ' NULL AS confirmed_at, 0 AS archived, \'\' AS origin'
+                    . ' NULL AS confirmed_at, 0 AS archived, \'\' AS origin, NULL AS before_json, NULL AS after_json'
                     . ' FROM eb_meishida_profit_rule_change rc' . $w;
                 $unionBind = array_merge($unionBind, $b);
             } catch (\Throwable $e) {
@@ -549,6 +562,9 @@ class V6ProfitChangeService
                     $statusText = null;
                     $sourceText = '规则变更流水';
                 }
+                $thr = $src === 'change'
+                    ? $this->approvalThreshold(['type' => $type, 'before_json' => (string)($r['before_json'] ?? ''), 'after_json' => (string)($r['after_json'] ?? '')])
+                    : ['delta' => null, 'needs_super' => true];
                 $list[] = [
                     'source' => $src,
                     'source_text' => $sourceText,
@@ -570,6 +586,8 @@ class V6ProfitChangeService
                     'audited_at' => V6FinanceSupport::ts($r['audited_at']),
                     'confirmed_at' => V6FinanceSupport::ts($r['confirmed_at']),
                     'archived' => (int)$r['archived'] === 1,
+                    'rate_delta' => $thr['delta'],
+                    'needs_super' => $thr['needs_super'],
                 ];
             }
         } catch (\Throwable $e) {
@@ -1249,12 +1267,44 @@ class V6ProfitChangeService
         return self::STATUS_TEXT[$st] ?? ('状态' . $st);
     }
 
+    /**
+     * 审批门槛（2026-12-25 确认）：运营（持 profit.change.audit）仅可审批「调幅 ≤ OPS_MAX_DELTA 个百分点」的
+     * 改比例类变更（rate 改自然单平台比例、line_update 改合作线，按平台/职人/商户三方最大变动点数计）；
+     * 新增/删除合作线一律需超管。delta=null 表示不适用（一律需超管）。
+     * @return array{delta:?float,needs_super:bool}
+     */
+    private function approvalThreshold(array $row): array
+    {
+        $type = (string)($row['type'] ?? '');
+        $before = $this->decode((string)($row['before_json'] ?? ''));
+        $after = $this->decode((string)($row['after_json'] ?? ''));
+        $delta = null;
+        if ($type === self::TYPE_RATE) {
+            $delta = abs(round((float)($after['base_platform_rate'] ?? 0) - (float)($before['base_platform_rate'] ?? 0), 2));
+        } elseif ($type === self::TYPE_LINE_UPDATE) {
+            $bp = (float)($before['platform_rate'] ?? 0);
+            $bd = (float)($before['distributor_rate'] ?? 0);
+            $ap = (float)($after['platform_rate'] ?? 0);
+            $ad = (float)($after['distributor_rate'] ?? 0);
+            $bm = 100.0 - $bp - $bd;
+            $am = 100.0 - $ap - $ad;
+            $delta = max(
+                abs(round($ap - $bp, 2)),
+                abs(round($ad - $bd, 2)),
+                abs(round($am - $bm, 2))
+            );
+        }
+        $needs = ($delta === null) || ($delta > self::OPS_MAX_DELTA + 0.0001);
+        return ['delta' => $delta, 'needs_super' => $needs];
+    }
+
     private function changeView(array $row): array
     {
         $before = $this->decode((string)($row['before_json'] ?? ''));
         $after = $this->decode((string)($row['after_json'] ?? ''));
         $diff = $this->decode((string)($row['diff_json'] ?? ''));
         $st = (int)($row['status'] ?? self::ST_DRAFT);
+        $thr = $this->approvalThreshold($row);
         return [
             'change_id' => (int)($row['change_id'] ?? 0),
             'change_no' => (string)($row['change_no'] ?? ''),
@@ -1268,6 +1318,8 @@ class V6ProfitChangeService
             'before' => $before ?: null,
             'after' => $after ?: null,
             'diff' => $diff ?: null,
+            'rate_delta' => $thr['delta'],
+            'needs_super' => $thr['needs_super'],
             'reason' => V6FinanceSupport::strOrNull($row['reason'] ?? ''),
             'applicant_id' => (int)($row['applicant_id'] ?? 0),
             'applicant_type' => (string)($row['applicant_type'] ?? ''),

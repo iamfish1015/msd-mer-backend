@@ -116,6 +116,7 @@ class PrinterService
         }
         if ($bizNo === '') throw new PrintException(PrintErrorCode::BAD_REQUEST, '缺少单据号 biz_no');
         if (!in_array($bizType, ['batch', 'order'], true)) $bizType = 'batch';
+        if ($docType === 'label') $bizType = 'order'; // 同城标签按单订单快照（订单号）
         if ($paper === '') $paper = 'a4';
         if (!in_array($paper, PrintTemplateService::DOC_PAPERS[$docType], true)) {
             throw new PrintException(
@@ -636,8 +637,12 @@ class PrinterService
             $this->assertDeviceUsable($device);
             return $device;
         }
-        // 按用途 + 纸型自动挑机（在线优先）
+        // 按用途 + 纸型自动挑机（在线优先；multi = 多用设备可承接多类单据）
         $list = $this->devices->usableFor($merId, $docType, $paper);
+        // 同城标签：品牌自己没有标签机时，允许落到平台仓云打印机（mer_id=0，如飞鹅 P-01 58mm）
+        if (!$list && $docType === 'label' && $merId > 0) {
+            $list = $this->devices->usableFor(0, $docType, $paper);
+        }
         if (!$list) {
             throw new PrintException(
                 PrintErrorCode::DEVICE_NOT_FOUND,

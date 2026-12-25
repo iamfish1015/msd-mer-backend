@@ -29,6 +29,21 @@ class PrintConfig
         return $node;
     }
 
+    // ---------------- 同城标签云打印 ----------------
+
+    /** 打单后是否自动把同城标签发到云打印机（默认开） */
+    public function labelCloudPrint(): bool
+    {
+        return (bool)$this->get('label_cloud_print', true);
+    }
+
+    /** 同城标签云打印纸型（默认 mm58） */
+    public function labelCloudPaper(): string
+    {
+        $p = strtolower(trim((string)$this->get('label_cloud_paper', 'mm58')));
+        return $p !== '' ? $p : 'mm58';
+    }
+
     // ---------------- 飞鹅 ----------------
 
     public function feieHost(): string

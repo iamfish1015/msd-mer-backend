@@ -88,8 +88,10 @@ class V6ProfitP0MerchantService
             throw ProfitP0Caliber::err('PARAM_INVALID', '申请原因必填（≥4 字）', 400, 'reason');
         }
         // 平台比例只读：当前生效值即唯一合法值（变更单按它落库，不再采信商户入参）
+        // currentNatural() 返回 rateVersionView()：主键键名是 rate_version_id（旧代码读 rate_version 恒为空 → 商户申请全部被误拒）
         $nat = $this->repo->currentNatural($merId);
-        if (!$nat || (int)($nat['rate_version'] ?? 0) <= 0) {
+        $natVersionId = $nat ? (int)($nat['rate_version_id'] ?? $nat['rate_version'] ?? 0) : 0;
+        if (!$nat || $natVersionId <= 0) {
             throw ProfitP0Caliber::err('RATE_VERSION_MISSING', '未找到当前生效的平台比例版本，请联系平台处理后再申请', 409, 'rate_version');
         }
         $platformRateNow = ProfitP0Caliber::rate($nat['platform_rate']);
@@ -200,11 +202,17 @@ class V6ProfitP0MerchantService
     /** GET /m6/api/profit/change/pending —— 待商户确认的平台变更卡 */
     public function changePending(int $merId): array
     {
-        $list = $this->repo->merchantPendingChanges($merId);
+        $rows = $this->repo->merchantPendingChanges($merId);
+        // 商户自己发起的变更等平台审批，不进「待你确认」；否则店主会对自己提交的单再点同意/拒绝
+        $list = array_values(array_filter($rows, static function ($c) {
+            $src = strtolower((string)($c['source'] ?? ''));
+            $at = strtolower((string)($c['applicant_type'] ?? ''));
+            return $src !== 'merchant' && $at !== 'merchant';
+        }));
         return $this->ok([
             'list' => $list,
             'total' => count($list),
-            'owner_only_tip' => '仅店主可确认（agree/reject/revise）；员工只读',
+            'owner_only_tip' => '仅店主可确认（agree/reject/revise）；员工只读；商户自己发起的变更等平台审批，不在此列',
             'caliber' => ProfitP0Caliber::block(),
         ]);
     }

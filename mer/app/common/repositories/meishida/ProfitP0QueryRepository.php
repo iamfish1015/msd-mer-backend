@@ -413,6 +413,8 @@ class ProfitP0QueryRepository
             $card['after'] = $this->jsonOf($r['after_json'] ?? '');
             $card['diff'] = $this->jsonOf($r['diff_json'] ?? '');
             $card['read_at'] = null;
+            $card['source'] = (string)($r['source'] ?? '');
+            $card['applicant_type'] = (string)($r['applicant_type'] ?? '');
             $list[] = $card;
         }
         return $list;

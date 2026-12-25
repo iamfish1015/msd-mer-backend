@@ -57,6 +57,7 @@ class V6PlatformPermService
         'profit.view' => '看分润总览',
         'profit.rule.view' => '看分润规则/合作线',
         'profit.rule.edit' => '设/改分润比例与规则',
+        'profit.change.audit' => '审批分润变更单（调幅 ≤10 个百分点）',
         'profit.snapshot.view' => '看分润快照',
         'profit.bill.view' => '看分润账单',
         'profit.settle.view' => '看结算/提现单',
@@ -74,10 +75,11 @@ class V6PlatformPermService
         'kefu.merchant.monitor' => '看商户客服队列',
         'notice.view' => '看站内通知',
         'notice.edit' => '发公告/通知',
-        // ⑧ 市场运营 market（6）
+        // ⑧ 市场运营 market（7）
         'market.hall.view' => '看采购大厅',
         'market.hall.manage' => '管理采购大厅',
         'market.supply.audit' => '采购供应审核',
+        'market.distributor.audit' => '分销员申请审核',
         'market.ad.edit' => '广告位/公告位',
         'market.sample.edit' => '拿样活动',
         'market.activity.edit' => '限购/促销活动',
@@ -150,9 +152,11 @@ class V6PlatformPermService
         '#notice#i' => ['notice.view'],
         // 公告发布页（10384 /meishida/notice）＋创建/保存节点（12015/12016）
         '#(meishida/notice|notice/(create|save|publish))#i' => ['notice.view', 'notice.edit'],
-        // 分润财务（只给查看类；红线不映射）
-        '#Profit|profit#i' => ['profit.view', 'profit.bill.view'],
+        // 分润财务（只给查看类；红线不映射）；排除变更单审批专属节点 msdProfitChangeAudit（避免顺带授予账单/总览）
+        '#(Profit|profit)(?!ChangeAudit)#i' => ['profit.view', 'profit.bill.view'],
         '#profit-rule|ProfitRule|msdProfitV2Rule#i' => ['profit.rule.view'],
+        // 分润变更单审批（2026-12-25：运营可审调幅 ≤10 个百分点的变更单；专属节点 msdProfitChangeAudit，由超管在角色里勾选授权）
+        '#msdProfitChangeAudit#i' => ['profit.change.audit'],
         '#profit-snapshot|Snapshot#i' => ['profit.snapshot.view'],
         '#settle|withdraw|Withdraw#i' => ['profit.settle.view'],
         // 履约
@@ -174,6 +178,8 @@ class V6PlatformPermService
         '#meishida/market-manage#i' => ['market.hall.view', 'market.hall.manage'],
         // 采购供应审核页（10591 /meishida/market-supply）
         '#meishida/market-supply#i' => ['market.hall.view', 'market.supply.audit'],
+        // 分销员申请页（10606 /meishida/distributorApply）＋审核/列表节点（12232/12233）
+        '#meishida/distributorApply#i' => ['market.hall.view', 'market.distributor.audit'],
         // 广告位页（10391 /meishida/ad）＋广告按钮节点（12036~12039）
         '#meishida/ad#i' => ['market.ad.edit'],
         // 商家限购页（10390 /meishida/limit）＋限购按钮节点（12033~12035）；平台优惠券页（1657/1658 /marketing/platform_coupon）

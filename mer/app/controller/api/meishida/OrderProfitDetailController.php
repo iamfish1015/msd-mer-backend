@@ -6,7 +6,8 @@
 // | 角色判定（ProfitDetailRepository::resolveViewer）：
 // |   · 分销职人（uid = 快照 distributor_uid）→ 全量 + 本人佣金
 // |   · 商户主账号（merchant_admin.uid / merchant_staff.uid 命中绑定方或成交方）→ 全量 + 本店份额
-// |   · 买家（uid = order.buyer_uid）→ 只显示订单类型与「本人可得」（金额掩码，不泄漏平台/商户结算信息）
+// |   · 买家（uid = order.buyer_uid）→ **403 PROFIT_BUYER_FORBIDDEN，不展示分润明细**
+// |     （2026-12-22 拍板：买家是下单购买者，分润属平台/商户/职人结算信息，不下发）
 // |   · 其他 → 403
 // | 鉴权：路由挂 UserTokenMiddleware（小程序登录 token）。
 // +----------------------------------------------------------------------
