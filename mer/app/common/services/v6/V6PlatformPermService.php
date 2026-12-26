@@ -25,6 +25,9 @@ class V6PlatformPermService
         'workbench.stat.view' => '看经营数字（GMV/单量）',
         'todo.view' => '看待办',
         'todo.handle' => '处理待办',
+        // 支付监控（2026-12-27）：待处理告警查看 / 处理（标记恢复·忽略·重查补单）
+        'pay.monitor.view' => '看支付监控与告警',
+        'pay.monitor.handle' => '处理支付告警（标记/重查补单）',
         // ② 订单 order（6）
         'order.view' => '看订单列表（含金额）',
         'order.detail.view' => '看订单详情（含收货信息）',
@@ -32,6 +35,8 @@ class V6PlatformPermService
         'order.refund.audit' => '退款/售后审核',
         'order.remark.edit' => '订单备注',
         'order.export' => '导出订单',
+        // 订单删除（2026-12-27）：软删除（仅终态订单可删，写审计）
+        'order.delete' => '删除订单（软删除）',
         // ③ 商品 product（9）
         'product.audit.view' => '看商品审核队列',
         'product.audit.decide' => '商品审核通过/驳回',
@@ -142,6 +147,8 @@ class V6PlatformPermService
         '#(^/order/list|systemOrderLst)#i' => ['order.price.edit', 'order.remark.edit'],
         // 订单导出按钮（8315 systemOrderExcel / 8322 systemRefundOrderExcel）
         '#(^/order/list|systemOrderLst|systemOrderExcel|systemRefundOrderExcel)#i' => ['order.export'],
+        // 订单删除（2026-12-27）：菜单节点 route = meishida/order-list/delete（订单管理 541 下）
+        '#meishida/order-list/delete#i' => ['order.delete'],
         // 商户
         '#systemMerchantLst|systemMerchantCount|^/merchant/list#i' => ['merchant.list.view', 'merchant.detail.view'],
         '#systemMerchantCreate|systemMerchantUpdate#i' => ['merchant.list.view'],
@@ -192,6 +199,8 @@ class V6PlatformPermService
         '#(^/config/(classify|setting)|configSave|configClassify|configSetting)#i' => ['sys.config.view'],
         // V6 操作日志页（10392 /meishida/oplog，role21/role22 rules 已有该页但无映射 → 同病附带修正）
         '#meishida/oplog#i' => ['sys.log.view'],
+        // 支付监控（菜单 12561 /meishida/pay-monitor 及 12194~12198 子权限节点）
+        '#meishida/pay-monitor#i' => ['pay.monitor.view', 'pay.monitor.handle'],
     ];
 
     /** 超管：全部码 */

@@ -39,10 +39,9 @@ class MerchantLocalDeliveryService
     const WAY_EXPRESS     = 2;
     const WAY_LOCAL       = 3;
 
-    /** 有同城履约能力 → 默认 [到店自提, 同城配送]（老板口径：不是全选 3 种） */
-    const DEFAULT_WITH_LOCAL = [self::WAY_SELF_PICKUP, self::WAY_LOCAL];
-    /** 无同城履约能力 → 默认 [到店自提, 快递] */
-    const DEFAULT_WITHOUT_LOCAL = [self::WAY_SELF_PICKUP, self::WAY_EXPRESS];
+    /** 2026-12-27：先只支持同城配送（到店自提 / 快递下架隐藏）→ 默认只给同城 */
+    const DEFAULT_WITH_LOCAL = [self::WAY_LOCAL];
+    const DEFAULT_WITHOUT_LOCAL = [self::WAY_LOCAL];
 
     /** 配送方式中文名（审核台/前端提示共用，与 V6MerchantProductPublishService::normalizeDeliveryWay 的枚举同序） */
     const WAY_TEXT = [
@@ -190,11 +189,9 @@ class MerchantLocalDeliveryService
     /** 配送方式下拉/勾选项（与前端 DELIVERY_OPTIONS 同序） */
     public static function options(): array
     {
-        $out = [];
-        foreach (self::WAY_TEXT as $value => $label) {
-            $out[] = ['value' => $value, 'label' => $label, 'text' => $label];
-        }
-        return $out;
+        // 2026-12-27：先只支持同城配送（到店自提 / 快递下架隐藏）
+        $label = self::WAY_TEXT[self::WAY_LOCAL];
+        return [['value' => self::WAY_LOCAL, 'label' => $label, 'text' => $label]];
     }
 
     /**

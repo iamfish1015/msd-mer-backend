@@ -352,6 +352,8 @@ class MerchantProductRepository
                 : '已保存，商品内容变更需重新提交审核';
         } elseif ($autoKeptOnline) {
             $message = '保存成功（当前免审核，内容变更无需复审）';
+        } elseif (!empty($decision['content_changed'])) {
+            $message = '保存成功，资料修改已生效';
         } else {
             $message = '保存成功';
         }
@@ -420,13 +422,18 @@ class MerchantProductRepository
                 $reviewable = \app\common\services\meishida\ProductMaterialPendingService::summaryForReview($id);
                 if ((int)($reviewable['has_pending'] ?? 0) === 1) {
                     $this->saveAuditStatus($id, self::AUDIT_PENDING, ['reject_reason' => '']);
+                    $pendingFields = array_column((array)($reviewable['pending_fields'] ?? []), 'field');
+                    $onlyCost = !empty($pendingFields)
+                        && !array_diff($pendingFields, ['cost', 'sku_cost']);
                     return [
                         'product_id' => $id,
                         'is_show' => 1,
                         'audit_status' => self::AUDIT_PENDING,
                         'kept_online' => 1,
-                        'pending_fields' => array_column((array)($reviewable['pending_fields'] ?? []), 'field'),
-                        'message' => '资料变更已提交平台审核；审核期间商品照常在售，通过后自动更新',
+                        'pending_fields' => $pendingFields,
+                        'message' => $onlyCost
+                            ? '供货价已提交平台审核；审核期间商品照常在售，通过后自动更新'
+                            : '资料变更已提交平台审核；审核期间商品照常在售，通过后自动更新',
                     ];
                 }
                 // pending 里只剩主图/图集等即时生效字段（历史遗留）→ 就地落地并清掉，再按在售处理
@@ -997,7 +1004,7 @@ class MerchantProductRepository
         if (isset($params['delivery_way']) && is_array($params['delivery_way'])) {
             $params['delivery_way'] = implode(',', array_values(array_unique(array_map('intval', $params['delivery_way']))));
         }
-        $params['delivery_way'] = $params['delivery_way'] ?? '1';
+        $params['delivery_way'] = '3'; // 2026-12-27：先只支持同城配送
         $params['delivery_free'] = (int)($params['delivery_free'] ?? 1);
         $params['temp_id'] = (int)($params['temp_id'] ?? 0);
         $params['pay_limit'] = (int)($params['pay_limit'] ?? 0);
@@ -1316,17 +1323,15 @@ class MerchantProductRepository
                 $structureChanged = true;
             }
         }
-        $usePending = $changed && $auditRequired && $live && !$structureChanged && $pendingSupported;
+        // 2026-12-27 老板口径：资料变更商户自行修改即可，保存即生效；只有供货价需要平台审核。
+        // 老链（小程序 / 草稿全量保存）同样不再对内容变更触发复核或待审区（供货价另由 assertCostChangeNeedsAudit 拦截）。
+        $usePending = false;
         $keepApproved = $changed && !$auditRequired;
-        $reaudit = $changed && $auditRequired;
-        $auditAfter = $usePending
-            ? self::AUDIT_PENDING
-            : ($reaudit
-                ? ($live ? self::AUDIT_PENDING : self::AUDIT_DRAFT)
-                : ($keepApproved
-                    ? self::AUDIT_APPROVED
-                    : (isset($ext['audit_status']) ? (int)$ext['audit_status'] : null)));
-        $isShowAfter = $usePending ? 1 : ($reaudit && $live ? 0 : (int)($product['is_show'] ?? 0));
+        $reaudit = false;
+        $auditAfter = $keepApproved
+            ? self::AUDIT_APPROVED
+            : (isset($ext['audit_status']) ? (int)$ext['audit_status'] : null);
+        $isShowAfter = (int)($product['is_show'] ?? 0);
         return [
             'live' => $live,
             'approved' => $approved,
@@ -1336,6 +1341,7 @@ class MerchantProductRepository
             'keep_approved' => $keepApproved,
             'audit_after' => $auditAfter,
             'is_show_after' => $isShowAfter,
+            'content_changed' => $changed,
         ];
     }
 
@@ -2719,10 +2725,9 @@ class MerchantProductRepository
         $deliveryWayRaw = array_key_exists('delivery_way', $p)
             ? $p['delivery_way']
             : ($isUpdate ? ($curP['delivery_way'] ?? null) : null);
-        $deliveryWay = $this->adminNormalizeDeliveryWay($deliveryWayRaw);
-        if (!$deliveryWay) {
-            $deliveryWay = [1];
-        }
+        $this->adminNormalizeDeliveryWay($deliveryWayRaw);
+        // 2026-12-27：先只支持同城配送（到店自提 / 快递下架隐藏）；旧提交值统一落为 [3]
+        $deliveryWay = [3];
         if (array_diff($deliveryWay, self::ADMIN_DELIVERY_WAYS)) {
             $errors['delivery_way'] = '配送方式不正确（仅支持 1=到店自提 / 2=快递 / 3=同城配送）';
         }

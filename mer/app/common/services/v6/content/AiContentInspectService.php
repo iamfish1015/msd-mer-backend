@@ -1352,11 +1352,10 @@ class AiContentInspectService
         return $map[$status] ?? '待检查';
     }
 
-    /** 资料是否被锁（待审=1 / 已上架=3）：锁定时采纳按钮禁用，只能复制 */
+    /** 2026-12-27：资料由商户自行修改、保存即生效，不再因在售/审核态锁定（仅供货价需平台审核） */
     private function isMaterialLocked(array $p): bool
     {
-        $audit = (int)($p['audit_status'] ?? 0);
-        return in_array($audit, [1, 3], true);
+        return false;
     }
 
     private function caliber(): array

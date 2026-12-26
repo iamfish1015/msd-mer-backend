@@ -70,6 +70,7 @@ class AuditCodes
     const ORDER_SHIP             = 'order.ship';
     const ORDER_CANCEL_SHIPMENT  = 'order.cancel_shipment';
     const ORDER_REMARK           = 'order.remark';
+    const ORDER_DELETE           = 'order.delete';
     const REFUND_AUDIT_APPROVE   = 'refund.audit.approve';
     const REFUND_AUDIT_REJECT    = 'refund.audit.reject';
     const AFTERSALE_AUDIT        = 'aftersale.audit';
@@ -201,6 +202,12 @@ class AuditCodes
                 'domain' => 'order', 'module' => 'order', 'action' => 'remark',
                 'label' => '订单备注', 'target_type' => 'order',
                 'fields' => ['remark'], 'sensitive' => [], 'priority' => 'P1',
+            ],
+            self::ORDER_DELETE => [
+                'domain' => 'order', 'module' => 'order', 'action' => 'delete',
+                'label' => '订单删除', 'target_type' => 'order',
+                'fields' => ['order_id', 'order_sn', 'paid', 'status', 'pay_price', 'is_system_del'],
+                'sensitive' => [], 'priority' => 'P1',
             ],
             self::REFUND_AUDIT_APPROVE => [
                 'domain' => 'order', 'module' => 'refund', 'action' => 'audit.approve',

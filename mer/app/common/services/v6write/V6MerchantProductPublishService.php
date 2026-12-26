@@ -410,10 +410,15 @@ class V6MerchantProductPublishService
         // 2026-12-23 B1：SKU 级 unit / box_spec（DDL 未上时不写这两列，读侧回退商品级，接口不 500）
         $unitColsReady = SkuUnitService::available();
         $skuRows = Db::name('store_product_attr_value')->where('product_id', $pid)
-            ->field('value_id,unique,sku,detail,price,cost,stock,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
+            ->field('value_id,unique,sku,detail,weight,price,cost,stock,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
             ->select()->toArray();
         $visible = array_values(array_filter($skuRows, static fn($r) => (int)$r['is_show'] === 1));
         $specType = (int)$before['product']['spec_type'];
+        // 2026-12-27：在售/待审商品允许改规格结构（增行 / 删行 / 改规格名），走独立通道
+        if (isset($payload['skus']) && is_array($payload['skus']) && $payload['skus']
+            && $this->isSkuStructureChange($payload['skus'], $skuRows)) {
+            return $this->patchSkuStructure($payload, $before, $merId, $adminId, $operator, $identity, $skuRows, $unitColsReady);
+        }
         $patch = [];        // 即时生效：售价 / 库存（商品级）
         $skuPatch = [];     // 即时生效：售价 / 库存（SKU 级）
         $costPatch = null;  // 供货价（商品级）新值 —— 需平台审核，绝不直接写主表
@@ -617,10 +622,14 @@ class V6MerchantProductPublishService
         // 改供货价一律进待审；草稿/待审/驳回且未上架 → 直写（随提交审核一起审，不做双重审核）。
         $auditRequired = ProductAuditConfig::required();
         $pendingSupported = ProductMaterialPendingService::supported();
-        $costReviewRequired = ProductMaterialPendingService::costReviewRequired(
-            (int)($before['audit_status'] ?? 0),
-            (int)($before['product']['is_show'] ?? 0)
-        );
+        // 2026-12-27：资料变更不再进待审区；只要已有生效版本（已通过 / 在售 / 供货价待审中）改供货价就继续进待审，
+        // 避免「待审期间再改一次」或「已下架商品」绕过审核。
+        $pendingNow = ProductMaterialPendingService::load($pid);
+        $pendingOnlyCost = !empty($pendingNow)
+            && !array_diff(array_keys($pendingNow), [ProductMaterialPendingService::COST_KEY, ProductMaterialPendingService::SKU_COST_KEY]);
+        $costReviewRequired = (int)($before['audit_status'] ?? 0) === self::AUDIT_APPROVED
+            || (int)($before['product']['is_show'] ?? 0) === 1
+            || $pendingOnlyCost;
         $useCostPending = $costChanged
             && $auditRequired
             && $costReviewRequired
@@ -797,6 +806,591 @@ class V6MerchantProductPublishService
                 'spu_synced' => $spuSynced ? 1 : 0,
                 'operator' => $this->operatorOut($operator, $identity),
                 'readback' => 1,
+            ];
+        });
+
+        return $out;
+    }
+
+    // ==================================================================
+    // 在售/待审商品：规格结构变更（增行 / 删行 / 改规格名）
+    // ==================================================================
+
+    /** 规格结构上限（与前端 ROW_MAX 一致） */
+    const SKU_STRUCTURE_MAX = 20;
+
+    /** 规格结构是否变化：新增行 / 删行 / 规格名或规格值变化 */
+    private function isSkuStructureChange(array $skus, array $skuRows): bool
+    {
+        $byId = [];
+        $byUnique = [];
+        foreach ($skuRows as $r) {
+            $byId[(int)$r['value_id']] = $r;
+            if ((string)$r['unique'] !== '') $byUnique[(string)$r['unique']] = $r;
+        }
+        $seen = [];
+        foreach (array_values($skus) as $item) {
+            if (!is_array($item)) return false;
+            $vid = (int)($item['value_id'] ?? 0);
+            $uniq = trim((string)($item['unique'] ?? ''));
+            $row = $vid > 0 ? ($byId[$vid] ?? null) : ($uniq !== '' ? ($byUnique[$uniq] ?? null) : null);
+            if (!$row) return true;
+            $rowVid = (int)$row['value_id'];
+            if (isset($seen[$rowVid])) return true;
+            $seen[$rowVid] = true;
+            if (array_key_exists('detail', $item)) {
+                $newCombo = SkuNameService::comboKey($item['detail']);
+                $oldCombo = SkuNameService::comboKey($row['detail'] ?? '');
+                if ($newCombo !== '' && $newCombo !== $oldCombo) return true;
+            }
+            if (array_key_exists('sku', $item)) {
+                $newName = SkuNameService::clean($item['sku']);
+                if ($newName !== '' && $newName !== (string)($row['sku'] ?? '')) return true;
+            }
+        }
+        return count($seen) !== count($skuRows);
+    }
+
+    /**
+     * 待审/已通过商品：规格结构变更（增行 / 删行 / 改规格名），保存即生效（供货价仍走待审）。
+     * 入参 skus[] = 完整的新规格表（一行一规格）：
+     *   · 带 value_id / unique 的行 = 修改已有 SKU（沿用原 unique，历史订单/购物车身份不断）；
+     *   · 不带 value_id / unique 的行 = 新增 SKU（按规格组合键生成 unique）；
+     *   · 库里有但本次没提交的行 = 删除该 SKU（硬删，与全量编辑 clearAttr 同口径）。
+     * 同步维护：eb_store_product_attr（规格选项）、store_product.spec_type / 最低售价 / 总库存 / 供货价 / unit_name、SPU。
+     */
+    private function patchSkuStructure(array $payload, array $before, int $merId, int $adminId, array $operator, array $identity, array $skuRows, bool $unitColsReady, array $ctx = []): array
+    {
+        $pid = (int)$before['product']['product_id'];
+        $oldProduct = (array)$before['product'];
+        $submittedRaw = array_values((array)$payload['skus']);
+        if (count($submittedRaw) < 1) {
+            throw new V6WriteException(400, 'PARAM_INVALID', '至少保留 1 行规格', ['field' => 'skus']);
+        }
+        if (count($submittedRaw) > self::SKU_STRUCTURE_MAX) {
+            throw new V6WriteException(400, 'PARAM_INVALID', '规格最多 ' . self::SKU_STRUCTURE_MAX . ' 行', ['field' => 'skus', 'max' => self::SKU_STRUCTURE_MAX]);
+        }
+
+        $byId = [];
+        $byUnique = [];
+        foreach ($skuRows as $r) {
+            $byId[(int)$r['value_id']] = $r;
+            if ((string)$r['unique'] !== '') $byUnique[(string)$r['unique']] = $r;
+            $decoded = json_decode((string)($r['detail'] ?? ''), true);
+            if (is_array($decoded) && count($decoded) > 1) {
+                throw new V6WriteException(400, 'SPEC_STRUCTURE_UNSUPPORTED',
+                    '该商品是多维度组合规格，暂不支持在在售商品上增删规格行；如需调整请联系平台',
+                    ['field' => 'skus', 'value_id' => (int)$r['value_id']]);
+            }
+        }
+
+        $defaultUnit = (string)($oldProduct['unit_name'] ?? '') !== '' ? (string)$oldProduct['unit_name'] : '件';
+        $defaultBox = (string)($before['ext']['box_spec'] ?? '');
+        $rows = [];
+        $seenVid = [];
+        foreach ($submittedRaw as $idx => $item) {
+            if (!is_array($item)) $item = [];
+            $line = SkuNameService::rowLabel((int)$idx);
+            $vid = (int)($item['value_id'] ?? 0);
+            $uniq = trim((string)($item['unique'] ?? ''));
+            $old = $vid > 0 ? ($byId[$vid] ?? null) : ($uniq !== '' ? ($byUnique[$uniq] ?? null) : null);
+            if ($old) {
+                $ov = (int)$old['value_id'];
+                if (isset($seenVid[$ov])) {
+                    throw new V6WriteException(400, 'PARAM_INVALID', $line . '重复提交了同一规格', ['field' => 'skus', 'value_id' => $ov]);
+                }
+                $seenVid[$ov] = true;
+            }
+
+            $hasNameKey = array_key_exists('sku', $item);
+            $hasDetailKey = array_key_exists('detail', $item);
+            $nameRaw = '';
+            if ($hasNameKey) {
+                $nv = $item['sku'];
+                $nameRaw = is_scalar($nv) ? trim((string)$nv) : '';
+            }
+            $detailParts = [];
+            if ($hasDetailKey) {
+                $dv = $item['detail'];
+                if (is_array($dv)) {
+                    foreach ($dv as $one) {
+                        $one = is_scalar($one) ? trim((string)$one) : '';
+                        if ($one !== '') $detailParts[] = $one;
+                    }
+                } elseif (is_scalar($dv) && trim((string)$dv) !== '') {
+                    $detailParts[] = trim((string)$dv);
+                }
+            }
+            if (count($detailParts) > 1) {
+                throw new V6WriteException(400, 'SPEC_STRUCTURE_UNSUPPORTED', $line . '是多维度组合规格，暂不支持直接修改', ['field' => 'skus[' . $idx . '].detail']);
+            }
+
+            if (!$old && !$hasNameKey && !$hasDetailKey) {
+                throw new V6WriteException(400, 'SKU_NAME_INVALID', SkuNameService::message(SkuNameService::CODE_BLANK, $line), ['field' => 'skus[' . $idx . '].sku']);
+            }
+            if ($hasNameKey && $nameRaw !== '') {
+                $bad = SkuNameService::problem($nameRaw);
+                if ($bad !== null) {
+                    throw new V6WriteException(400, 'SKU_NAME_INVALID', SkuNameService::message($bad, $line), ['field' => 'skus[' . $idx . '].sku']);
+                }
+                $name = SkuNameService::clean($nameRaw);
+            } elseif ($hasDetailKey) {
+                $name = (string)($detailParts[0] ?? '');
+                if ($name !== '') {
+                    $bad = SkuNameService::problem($name);
+                    if ($bad !== null) {
+                        throw new V6WriteException(400, 'SKU_NAME_INVALID', SkuNameService::message($bad, $line), ['field' => 'skus[' . $idx . '].detail']);
+                    }
+                    $name = SkuNameService::clean($name);
+                }
+            } else {
+                $name = (string)($old['sku'] ?? '');
+            }
+
+            $oldPrice = $old ? round((float)$old['price'], 2) : null;
+            $oldStock = $old ? (int)$old['stock'] : null;
+            $oldCost = $old ? round((float)$old['cost'], 2) : null;
+            $oldUnit = $old && $unitColsReady ? (string)($old['unit'] ?? '') : '';
+            if ($oldUnit === '') $oldUnit = $defaultUnit;
+            $oldBox = $old && $unitColsReady ? (string)($old['box_spec'] ?? '') : '';
+            if ($oldBox === '') $oldBox = $defaultBox;
+            $oldWeight = $old ? (float)($old['weight'] ?? 0) : 0.0;
+
+            $priceIn = array_key_exists('price', $item) ? $item['price'] : null;
+            if ($priceIn === null && $oldPrice === null) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '售价不能为空', ['field' => 'skus[' . $idx . '].price']);
+            }
+            if ($priceIn !== null && (!is_numeric($priceIn) || round((float)$priceIn, 2) <= 0)) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '售价必须大于 0', ['field' => 'skus[' . $idx . '].price']);
+            }
+            $price = $priceIn !== null ? round((float)$priceIn, 2) : (float)$oldPrice;
+
+            $stockIn = array_key_exists('stock', $item) ? $item['stock'] : null;
+            if ($stockIn === null && $oldStock === null) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '库存不能为空', ['field' => 'skus[' . $idx . '].stock']);
+            }
+            if ($stockIn !== null) {
+                $sn = is_numeric($stockIn) ? (float)$stockIn : -1;
+                if ($sn < 0 || floor($sn) != $sn) {
+                    throw new V6WriteException(400, 'PARAM_INVALID', $line . '库存必须是不小于 0 的整数', ['field' => 'skus[' . $idx . '].stock']);
+                }
+            }
+            $stock = $stockIn !== null ? (int)$stockIn : (int)$oldStock;
+
+            $costIn = array_key_exists('cost', $item) ? $item['cost'] : null;
+            if ($costIn === null && $oldCost === null) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '请填写供货价（必须大于 0 元）', ['field' => 'skus[' . $idx . '].cost']);
+            }
+            if ($costIn !== null && (!is_numeric($costIn) || round((float)$costIn, 2) <= 0)) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '请填写供货价（必须大于 0 元）', ['field' => 'skus[' . $idx . '].cost']);
+            }
+            $costNew = $costIn !== null ? round((float)$costIn, 2) : (float)$oldCost;
+
+            $unit = $oldUnit;
+            if (array_key_exists('unit', $item)) {
+                $unitIn = SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX);
+                if ($unitIn === '') {
+                    throw new V6WriteException(400, 'PARAM_INVALID', $line . '售卖单位不能为空', ['field' => 'skus[' . $idx . '].unit']);
+                }
+                if (SkuUnitService::tooLong($item['unit'], SkuUnitService::UNIT_MAX)) {
+                    throw new V6WriteException(400, 'PARAM_INVALID', '售卖单位不能超过 ' . SkuUnitService::UNIT_MAX . ' 个字符（' . $line . '）', ['field' => 'skus[' . $idx . '].unit']);
+                }
+                $unit = $unitIn;
+            } elseif (!$old) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '售卖单位不能为空', ['field' => 'skus[' . $idx . '].unit']);
+            }
+            $box = $oldBox;
+            if (array_key_exists('box_spec', $item)) {
+                $boxIn = SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX);
+                if ($boxIn === '') {
+                    throw new V6WriteException(400, 'PARAM_INVALID', $line . '包装规格不能为空', ['field' => 'skus[' . $idx . '].box_spec']);
+                }
+                if (SkuUnitService::tooLong($item['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
+                    throw new V6WriteException(400, 'PARAM_INVALID', '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符（' . $line . '）', ['field' => 'skus[' . $idx . '].box_spec']);
+                }
+                $box = $boxIn;
+            } elseif (!$old) {
+                throw new V6WriteException(400, 'PARAM_INVALID', $line . '包装规格不能为空', ['field' => 'skus[' . $idx . '].box_spec']);
+            }
+            $weight = $oldWeight;
+            if (array_key_exists('weight', $item)) {
+                $wv = $item['weight'];
+                if ($wv === null || $wv === '' || $wv === 0 || $wv === '0') {
+                    $weight = 0.0;
+                } elseif (is_numeric($wv) && (float)$wv >= 0) {
+                    $weight = round((float)$wv, 2);
+                }
+            }
+
+            $rows[] = [
+                'value_id' => $old ? (int)$old['value_id'] : 0,
+                'name' => $name,
+                'price' => $price,
+                'stock' => $stock,
+                'cost_new' => $costNew,
+                'cost_old' => $oldCost,
+                'cost_db' => $costNew,
+                'unit' => $unit,
+                'box_spec' => $box,
+                'weight' => $weight,
+            ];
+        }
+
+        $rowCount = count($rows);
+        $names = array_map(static fn($r) => (string)$r['name'], $rows);
+        $hasAnyName = false;
+        foreach ($names as $n) {
+            if ($n !== '') {
+                $hasAnyName = true;
+                break;
+            }
+        }
+        $specType = ($rowCount > 1 || $hasAnyName) ? 1 : 0;
+        if ($specType === 1) {
+            foreach ($rows as $i => $r) {
+                if ($r['name'] === '') {
+                    throw new V6WriteException(400, 'SKU_NAME_INVALID',
+                        SkuNameService::message(SkuNameService::CODE_BLANK, SkuNameService::rowLabel((int)$i)),
+                        ['field' => 'skus[' . $i . '].sku']);
+                }
+            }
+            $dups = SkuNameService::duplicates($names);
+            if ($dups) {
+                $conflicts = [];
+                foreach ($dups as $dup) {
+                    [$nm, $idxList] = $dup;
+                    $conflicts[] = ['sku' => (string)$nm, 'rows' => array_map(static fn($i) => SkuNameService::rowLabel((int)$i), $idxList)];
+                }
+                throw new V6WriteException(400, 'SKU_NAME_DUPLICATE',
+                    '规格名不能重复：' . SkuNameService::duplicateMessage($dups),
+                    ['field' => 'skus.sku', 'conflicts' => $conflicts]);
+            }
+        }
+
+        // 供货价：在售/已通过/供货价待审中 → 新供货价进待审区（分润基数审核期间按旧值）
+        $auditRequired = ProductAuditConfig::required();
+        $pendingSupported = ProductMaterialPendingService::supported();
+        $pendingNow = ProductMaterialPendingService::load($pid);
+        $pendingOnlyCost = !empty($pendingNow)
+            && !array_diff(array_keys($pendingNow), [ProductMaterialPendingService::COST_KEY, ProductMaterialPendingService::SKU_COST_KEY]);
+        $costReviewRequired = (int)($before['audit_status'] ?? 0) === self::AUDIT_APPROVED
+            || (int)($oldProduct['is_show'] ?? 0) === 1
+            || $pendingOnlyCost;
+        $useCostPending = $auditRequired && $pendingSupported && $costReviewRequired;
+
+        $oldProductCost = round((float)($oldProduct['cost'] ?? 0), 2);
+        $minOldCost = null;
+        foreach ($skuRows as $r) {
+            $c = round((float)($r['cost'] ?? 0), 2);
+            if ($c > 0 && ($minOldCost === null || $c < $minOldCost)) $minOldCost = $c;
+        }
+        $fallbackOldCost = $oldProductCost > 0 ? $oldProductCost : ($minOldCost ?? 0);
+
+        $costChanged = false;
+        $pendingSkuCosts = [];
+        foreach ($rows as &$r) {
+            $isNew = (int)$r['value_id'] <= 0;
+            if ($isNew) {
+                $costChanged = true;
+                if ($useCostPending) {
+                    $pendingSkuCosts[$r['name']] = $r['cost_new'];
+                    $r['cost_db'] = $fallbackOldCost > 0 ? $fallbackOldCost : $r['cost_new'];
+                }
+            } elseif (abs((float)$r['cost_new'] - (float)$r['cost_old']) > 0.0001) {
+                $costChanged = true;
+                if ($useCostPending) {
+                    $pendingSkuCosts[$r['name']] = $r['cost_new'];
+                    $r['cost_db'] = (float)$r['cost_old'];
+                }
+            }
+        }
+        unset($r);
+
+        if ($costChanged) {
+            $this->assertCostPerm($ctx, $identity);
+        }
+        $costPendingOn = $useCostPending && $costChanged;
+        $costPendingPayload = $costPendingOn
+            ? ProductMaterialPendingService::normalizeCostPayload(
+                ($specType === 0 && isset($pendingSkuCosts[''])) ? $pendingSkuCosts[''] : null,
+                $pendingSkuCosts
+            )
+            : [];
+        $costPendingReason = '';
+        if ($costChanged && !$useCostPending) {
+            $costPendingReason = !$auditRequired
+                ? 'audit_disabled'
+                : (!$pendingSupported ? 'pending_not_supported' : 'no_effective_version');
+        }
+
+        $now = V6WriteSupport::now();
+        $beforeSnapshot = [
+            'spec_type' => (int)($oldProduct['spec_type'] ?? 0),
+            'sku_count' => count($skuRows),
+            'price' => (float)($oldProduct['price'] ?? 0),
+            'cost' => $oldProductCost,
+            'stock' => (int)($oldProduct['stock'] ?? 0),
+        ];
+        $attrValuesWant = $specType === 1 ? implode(SkuNameService::ATTR_VALUE_SEP, array_values($names)) : '';
+
+        $out = Db::transaction(function () use (
+            $pid, $merId, $rows, $specType, $skuRows, $useCostPending, $costPendingOn, $costPendingPayload,
+            $operator, $identity, $now, $unitColsReady, $names, $attrValuesWant, $beforeSnapshot, $auditRequired,
+            $pendingSupported, $costPendingReason, $costChanged, $pendingOnlyCost
+        ) {
+            Db::name('store_product')->where('product_id', $pid)->lock(true)->find();
+
+            // 1) 删除本次没提交的旧 SKU
+            $keep = [];
+            foreach ($rows as $r) {
+                if ((int)$r['value_id'] > 0) $keep[] = (int)$r['value_id'];
+            }
+            $removeIds = [];
+            foreach ($skuRows as $sr) {
+                $sid = (int)$sr['value_id'];
+                if (!in_array($sid, $keep, true)) $removeIds[] = $sid;
+            }
+            if ($removeIds) {
+                Db::name('store_product_attr_value')->where('product_id', $pid)->whereIn('value_id', $removeIds)->delete();
+            }
+
+            // 2) 更新已有 / 新增（新行沿用历史 unique 生成规则：substr(md5(组合键.product_id), 12, 11) . '0'）
+            $finalIds = [];
+            foreach ($rows as $i => $r) {
+                $detailJson = $r['name'] !== '' ? json_encode([$r['name']], JSON_UNESCAPED_UNICODE) : '[]';
+                $base = [
+                    'sku' => $r['name'],
+                    'detail' => $detailJson,
+                    'price' => $r['price'],
+                    'cost' => $r['cost_db'],
+                    'stock' => $r['stock'],
+                    'weight' => $r['weight'],
+                    'is_show' => 1,
+                    'is_default_select' => $i === 0 ? 1 : 0,
+                ];
+                if ($unitColsReady) {
+                    $base['unit'] = $r['unit'];
+                    $base['box_spec'] = $r['box_spec'];
+                }
+                if ((int)$r['value_id'] > 0) {
+                    Db::name('store_product_attr_value')->where('product_id', $pid)->where('value_id', (int)$r['value_id'])->update($base);
+                    $finalIds[$i] = (int)$r['value_id'];
+                } else {
+                    $comboKey = $r['name'];
+                    $unique = substr(md5($comboKey . $pid), 12, 11) . '0';
+                    $exists = Db::name('store_product_attr_value')->where('product_id', $pid)->where('unique', $unique)->count();
+                    if ($exists > 0) $unique = substr(md5($comboKey . $pid . '#' . $i . '#' . $now), 12, 11) . '0';
+                    $ins = array_merge($base, [
+                        'product_id' => $pid,
+                        'unique' => $unique,
+                        'ot_price' => $r['price'],
+                        'image' => null,
+                        'bar_code' => '',
+                        'sales' => 0,
+                    ]);
+                    $finalIds[$i] = (int)Db::name('store_product_attr_value')->insertGetId($ins);
+                }
+            }
+
+            // 3) 规格维度表与 spec_type 对齐
+            $oldAttrName = (string)(Db::name('store_product_attr')->where('product_id', $pid)->value('attr_name') ?? '');
+            Db::name('store_product_attr')->where('product_id', $pid)->delete();
+            if ($specType === 1) {
+                Db::name('store_product_attr')->insert([
+                    'product_id' => $pid,
+                    'attr_name' => $oldAttrName !== '' ? $oldAttrName : '箱规',
+                    'attr_values' => $attrValuesWant,
+                    'type' => 0,
+                ]);
+            }
+
+            // 4) 主表汇总：最低售价 / 总库存 / 供货价（待审时不改）/ 售卖单位 / spec_type
+            $prices = [];
+            $costs = [];
+            $stockSum = 0;
+            foreach ($rows as $r) {
+                $prices[] = (float)$r['price'];
+                $costs[] = (float)$r['cost_db'];
+                $stockSum += (int)$r['stock'];
+            }
+            $agg = [
+                'spec_type' => $specType,
+                'price' => $prices ? round(min($prices), 2) : 0,
+                'stock' => $stockSum,
+            ];
+            $topUnit = (string)($rows[0]['unit'] ?? '');
+            if ($unitColsReady && $topUnit !== '') $agg['unit_name'] = $topUnit;
+            if (!($useCostPending && $costChanged)) {
+                $validCosts = array_values(array_filter($costs, static fn($c) => $c > 0));
+                if ($validCosts) $agg['cost'] = round(min($validCosts), 2);
+            }
+            Db::name('store_product')->where('product_id', $pid)->where('mer_id', $merId)->update($agg);
+
+            // 5) 供货价待审：先剔除已删除/改名后不存在的 sku_cost 残留键，再合并本次新值；
+            //    有待审新值 → 只进待审区并转待审（主表/SKU 仍保持旧供货价）。
+            ProductMaterialPendingService::lock($pid);
+            $extRow = Db::name('meishida_product_ext')->where('product_id', $pid)->find();
+            $pendingCur = [];
+            if ($extRow && is_string($extRow['pending_payload'] ?? null) && trim((string)$extRow['pending_payload']) !== '') {
+                $decodedPending = json_decode((string)$extRow['pending_payload'], true);
+                if (is_array($decodedPending)) $pendingCur = $decodedPending;
+            }
+            $keepNames = [];
+            foreach ($rows as $r) {
+                if ((string)$r['name'] !== '') $keepNames[(string)$r['name']] = true;
+            }
+            if (!empty($pendingCur[ProductMaterialPendingService::SKU_COST_KEY]) && is_array($pendingCur[ProductMaterialPendingService::SKU_COST_KEY])) {
+                $cleanPendingCost = [];
+                foreach ($pendingCur[ProductMaterialPendingService::SKU_COST_KEY] as $pk => $pv) {
+                    if (isset($keepNames[(string)$pk])) $cleanPendingCost[(string)$pk] = $pv;
+                }
+                if ($cleanPendingCost) $pendingCur[ProductMaterialPendingService::SKU_COST_KEY] = $cleanPendingCost;
+                else unset($pendingCur[ProductMaterialPendingService::SKU_COST_KEY]);
+            }
+            $mergedPending = array_merge($pendingCur, $costPendingPayload);
+            if ($mergedPending) {
+                $extPatch = [
+                    'pending_payload' => json_encode($mergedPending, JSON_UNESCAPED_UNICODE),
+                    'pending_time' => $now,
+                    'update_time' => $now,
+                ];
+                if ($costPendingOn) {
+                    $extPatch['audit_status'] = self::AUDIT_PENDING;
+                    $extPatch['submit_time'] = $now;
+                    $extPatch['reject_reason'] = '';
+                }
+                if ($extRow) {
+                    Db::name('meishida_product_ext')->where('product_id', $pid)->update($extPatch);
+                } else {
+                    Db::name('meishida_product_ext')->insert(array_merge($extPatch, ['product_id' => $pid]));
+                }
+            } elseif ($extRow && (string)($extRow['pending_payload'] ?? '') !== '') {
+                // 待审区被清空（如删掉了唯一带待审供货价的规格行）：只有「仅供货价待审」才回已通过
+                $extPatch = ['pending_payload' => null, 'pending_time' => null, 'update_time' => $now];
+                if ($pendingOnlyCost && (int)($extRow['audit_status'] ?? 0) === self::AUDIT_PENDING) {
+                    $extPatch['audit_status'] = self::AUDIT_APPROVED;
+                    $extPatch['reject_reason'] = '';
+                }
+                Db::name('meishida_product_ext')->where('product_id', $pid)->update($extPatch);
+            }
+
+            // 6) 回读校验（每行逐字段比对 + 主表 spec_type / 规格选项）
+            $dbRows = Db::name('store_product_attr_value')->where('product_id', $pid)
+                ->field('value_id,sku,unique,detail,price,cost,stock,weight,is_show' . ($unitColsReady ? ',unit,box_spec' : ''))
+                ->order('value_id', 'asc')->select()->toArray();
+            $mismatch = [];
+            if (count($dbRows) !== count($rows)) {
+                $mismatch['sku_count'] = ['want' => count($rows), 'actual' => count($dbRows)];
+            }
+            $byVid = [];
+            foreach ($dbRows as $d) $byVid[(int)$d['value_id']] = $d;
+            foreach ($rows as $i => $r) {
+                $vid = (int)($finalIds[$i] ?? 0);
+                $got = $byVid[$vid] ?? null;
+                if (!$got) {
+                    $mismatch['row' . $i] = ['want' => 'exists', 'actual' => 'missing'];
+                    continue;
+                }
+                if ((string)$got['sku'] !== (string)$r['name']) {
+                    $mismatch['row' . $i . '.sku'] = ['want' => (string)$r['name'], 'actual' => (string)$got['sku']];
+                }
+                if (abs((float)$got['price'] - (float)$r['price']) > 0.0001) {
+                    $mismatch['row' . $i . '.price'] = ['want' => (float)$r['price'], 'actual' => (float)$got['price']];
+                }
+                if ((int)$got['stock'] !== (int)$r['stock']) {
+                    $mismatch['row' . $i . '.stock'] = ['want' => (int)$r['stock'], 'actual' => (int)$got['stock']];
+                }
+                if (abs((float)$got['cost'] - (float)$r['cost_db']) > 0.0001) {
+                    $mismatch['row' . $i . '.cost'] = ['want' => (float)$r['cost_db'], 'actual' => (float)$got['cost']];
+                }
+                if ($unitColsReady) {
+                    if ((string)($got['unit'] ?? '') !== (string)$r['unit']) {
+                        $mismatch['row' . $i . '.unit'] = ['want' => (string)$r['unit'], 'actual' => (string)($got['unit'] ?? '')];
+                    }
+                    if ((string)($got['box_spec'] ?? '') !== (string)$r['box_spec']) {
+                        $mismatch['row' . $i . '.box_spec'] = ['want' => (string)$r['box_spec'], 'actual' => (string)($got['box_spec'] ?? '')];
+                    }
+                }
+            }
+            $pNow = Db::name('store_product')->where('product_id', $pid)->field('spec_type,price,stock,cost,unit_name')->find() ?: [];
+            if ((int)($pNow['spec_type'] ?? -1) !== $specType) {
+                $mismatch['product.spec_type'] = ['want' => $specType, 'actual' => (int)($pNow['spec_type'] ?? -1)];
+            }
+            if ($specType === 1) {
+                $attrGot = (string)(Db::name('store_product_attr')->where('product_id', $pid)->value('attr_values') ?? '');
+                if ($attrGot !== $attrValuesWant) {
+                    $mismatch['attr.attr_values'] = ['want' => $attrValuesWant, 'actual' => $attrGot];
+                }
+            }
+            if ($mismatch) {
+                throw new V6WriteException(500, 'READBACK_MISMATCH', '保存后回读不一致，已回滚，请联系平台', ['mismatch' => $mismatch]);
+            }
+
+            // 7) SPU 同步（失败只记日志、不回滚本单主表，与既有通道一致）
+            $spuSynced = app()->make(SpuSyncService::class)->safeSync($pid, $merId);
+            $read = $this->readBack($merId, $pid);
+
+            V6WriteSupport::audit(
+                'product.merchant.price_update',
+                [
+                    'target' => ['type' => 'product', 'id' => $pid, 'sn' => (string)($read['product']['bar_code'] ?? '')],
+                    'before' => $beforeSnapshot,
+                    'after' => [
+                        'spec_type' => $specType,
+                        'sku_count' => count($rows),
+                        'price' => (float)($read['product']['price'] ?? 0),
+                        'cost' => (float)($read['product']['cost'] ?? 0),
+                        'stock' => (int)($read['product']['stock'] ?? 0),
+                        'sku_structure_changed' => 1,
+                        'cost@pending' => $costPendingOn ? ($costPendingPayload[ProductMaterialPendingService::SKU_COST_KEY] ?? null) : null,
+                        'spu_synced' => $spuSynced ? 1 : 0,
+                    ],
+                    'merchant_id' => $merId,
+                    'remark' => ($costPendingOn
+                            ? '商户改价/改库存/改规格 + 提交供货价审核（'
+                            : '商户改价/改库存/改规格（')
+                        . V6WriteSupport::cut((string)($read['product']['store_name'] ?? ''), 40) . '）'
+                        . $this->identityRemark($identity),
+                ],
+                array_merge(V6WriteSupport::requestMeta(), ['operator' => $operator, 'source' => 'merchant']),
+                ['domain' => 'product', 'module' => 'product', 'action' => 'update'],
+                true
+            );
+
+            return [
+                'product_id' => $pid,
+                'mer_id' => $merId,
+                'audit_status' => (int)$read['audit_status'],
+                'audit_status_text' => self::AUDIT_STATUS_TEXT[(int)$read['audit_status']] ?? '',
+                'is_show' => (int)($read['product']['is_show'] ?? 0),
+                'message' => $costPendingOn
+                    ? '规格与售价/库存已生效；供货价已提交平台审核，审核期间仍按原供货价结算'
+                    : '已保存（规格与售价/库存已生效，不触发重新审核）',
+                'cost_pending' => $costPendingOn ? 1 : 0,
+                'cost_pending_hint' => $costPendingOn ? '供货价修改需平台审核，审核期间按原供货价结算' : '',
+                'cost_pending_reason' => $costPendingReason,
+                'audit' => [
+                    'cost_pending' => $costPendingOn ? 1 : 0,
+                    'cost_pending_hint' => $costPendingOn ? '供货价修改需平台审核，审核期间按原供货价结算' : '',
+                    'cost_pending_reason' => $costPendingReason,
+                    'pending_fields' => $costPendingOn ? array_keys(ProductMaterialPendingService::load($pid)) : [],
+                    'kept_online' => (int)($read['product']['is_show'] ?? 0) === 1 ? 1 : 0,
+                    'message' => $costPendingOn
+                        ? '供货价已提交平台审核；审核期间仍按原供货价结算'
+                        : '已保存（当前状态不需要平台审核）',
+                ],
+                'pending_cost' => $costPendingOn ? ProductMaterialPendingService::pendingCostOf($pid) : null,
+                'price_stock_applied' => 1,
+                'pending_fields' => $costPendingOn ? array_keys(ProductMaterialPendingService::load($pid)) : [],
+                'missing_cost' => 0,
+                'missing_cost_hint' => '',
+                'product' => $read['product'],
+                'sku_count' => (int)$read['sku_count'],
+                'tier_count' => (int)$read['tier_count'],
+                'spu_synced' => $spuSynced ? 1 : 0,
+                'operator' => $this->operatorOut($operator, $identity),
+                'readback' => 1,
+                'sku_structure_changed' => 1,
             ];
         });
 
@@ -1052,6 +1646,9 @@ class V6MerchantProductPublishService
             'audit_status_text' => self::AUDIT_STATUS_TEXT[$status] ?? '',
             'is_show' => (int)$product['is_show'],
             'editable' => in_array($status, [self::AUDIT_DRAFT, self::AUDIT_REJECTED], true) ? 'all' : 'price_stock',
+            // 2026-12-27：资料变更由商户自行修改、保存即生效，不再随审核态锁定（仅供货价仍需平台审核）
+            'material_editable' => 1,
+            'material_locked' => 0,
             'can_submit' => in_array($status, [self::AUDIT_DRAFT, self::AUDIT_REJECTED], true) ? 1 : 0,
             'can_delete' => in_array($status, [self::AUDIT_DRAFT, self::AUDIT_REJECTED], true) ? 1 : 0,
             'product' => $product,
@@ -2300,8 +2897,8 @@ class V6MerchantProductPublishService
         if (!$out) {
             return '';
         }
-        sort($out);
-        return implode(',', $out);
+        // 2026-12-27：先只支持同城配送（到店自提 / 快递下架隐藏）；旧客户端传 1/2 也统一落为 3
+        return '3';
     }
 
     /** 由错误文案猜字段（用于 400 data.field，仅辅助，不改变 fail-closed 语义） */

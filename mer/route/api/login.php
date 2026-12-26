@@ -530,6 +530,7 @@ Route::group(function () {
     Route::get('coupon/merchant/member/list/ids', [app\controller\api\store\product\StoreCoupon::class,'merchantMemberListByIds']);
     //上传图片
     Route::post('upload/image/:field', [app\controller\api\Common::class,'uploadImage']);
+    Route::post('upload/file/:field', [app\controller\api\Common::class,'uploadFile']);
     Route::post('scan_upload/image/:field/:token', [app\controller\api\Common::class,'scanUploadImage']);
     //入住商户上传证件接口
     Route::post('upload/certificate/:field', [app\controller\api\Common::class,'uploadCertificate']);

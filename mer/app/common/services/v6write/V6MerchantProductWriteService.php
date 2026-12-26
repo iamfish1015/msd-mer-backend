@@ -391,16 +391,21 @@ class V6MerchantProductWriteService
         $now = V6WriteSupport::now();
         $productStatusPatch = [];
         $extPatch = [];
-        /** 待审资料变更（不写主表，主表保持旧值对外） */
+        /** 待审区：只放「供货价」（资料变更由商户自行修改，保存即生效） */
         $pendingMaterial = [];
-        // 「在售」= is_show=1（不要求 audit_status=3：复审被驳回后商品仍在售、audit_status=2，
-        // 此时再次改资料仍应走双轨，否则会掉回「下架重审」，与老板口径冲突）
-        $liveApproved = ((int)($p['is_show'] ?? 0) === 1);
         $pendingSupported = ProductMaterialPendingService::supported();
-        $useMaterialPending = $materialChanged && $auditRequired && $liveApproved && $pendingSupported;
-        // G8（2026-12-20 定稿）：**不论是否在售**，只要有「对外生效版本」（在售 or audit_status=3）→ 改供货价进待审；
-        // 草稿/待审/驳回且未上架 → 直写（随提交审核一起审）。与资料双轨共用同一待审区（一商品一 pending）。
-        $costReviewRequired = ProductMaterialPendingService::costReviewRequired($auditStatus, (int)($p['is_show'] ?? 0));
+        // 是否已有「对外生效版本」（已通过 / 在售 / 仅供货价待审中的商品）：
+        //   有生效版本 → 改资料直接保存生效、不进平台复核；草稿 / 已驳回 / 首次待审仍按首次发布审核流程。
+        $pendingNow = ProductMaterialPendingService::load($pid);
+        $pendingOnlyCost = !empty($pendingNow)
+            && !array_diff(array_keys($pendingNow), [ProductMaterialPendingService::COST_KEY, ProductMaterialPendingService::SKU_COST_KEY]);
+        $hasEffectiveVersion = $auditStatus === self::AUDIT_APPROVED
+            || (int)($p['is_show'] ?? 0) === 1
+            || $pendingOnlyCost;
+        $useMaterialPending = false;
+        // 只要已有对外生效版本（已通过 / 在售 / 供货价待审中）→ 改供货价仍进待审区，避免「待审期间再改一次」绕过审核；
+        // 草稿/首次待审且未上架 → 直写（随首次提交审核一起审）。
+        $costReviewRequired = $hasEffectiveVersion;
         $useCostPending = $costChanged && $auditRequired && $costReviewRequired && $pendingSupported;
         $costPendingReason = '';
         if ($costChanged && !$useCostPending) {
@@ -419,7 +424,7 @@ class V6MerchantProductWriteService
                 }
             }
         }
-        $usePending = $useMaterialPending || $useCostPending;
+        $usePending = $useCostPending;
 
         // 只有真的走「供货价审核」时才把 cost 从即时写库集合里摘掉；免审核/已下架仍即时生效（旧行为）
         if ($useCostPending) {
@@ -430,30 +435,12 @@ class V6MerchantProductWriteService
             }
         }
 
-        if ($usePending) {
-            // 在售商品资料变更：新值进「待审区」，主表保持旧值 → 买家继续看到旧信息，商品不下架
-            foreach (array_keys($productUpdate) as $f) {
-                if (ProductMaterialPendingService::isMaterialField($f)) {
-                    $pendingMaterial[$f] = $productUpdate[$f];
-                    unset($productUpdate[$f]);
-                }
-            }
-            foreach (array_keys($extUpdate) as $f) {
-                if (ProductMaterialPendingService::isMaterialField($f)) {
-                    $pendingMaterial[$f] = $extUpdate[$f];
-                    unset($extUpdate[$f]);
-                }
-            }
-            // M6 商品文案 5 段中的「详情」不在主表也不在 ext：新值以段落 HTML 进待审区
-            // （CONTENT_KEY 与小程序链同一键；转义规则复用仓储 contentHtmlOf()，与 saveContentText 同源）。
-            // 在售期间绝不调 saveContentText()，否则未审核详情立刻对外。
-            if ($copyContent !== null) {
-                $pendingMaterial[ProductMaterialPendingService::CONTENT_KEY]
-                    = app()->make(MerchantProductRepository::class)->contentHtmlOf($pid, $copyContent);
-            }
-            // 供货价（商品级 + SKU 级）同批进待审区；上面已把这些值从 $productUpdate/$skuUpdates 摘掉
-            foreach (ProductMaterialPendingService::normalizeCostPayload($productCostPending, $skuCostPending) as $ck => $cv) {
-                $pendingMaterial[$ck] = $cv;
+        if ($useCostPending) {
+            // 供货价（商品级 + SKU 级）进待审区；上面已把这些值从 $productUpdate/$skuUpdates 摘掉。
+            // 资料字段不再进待审区 —— 商户改资料直接写主库生效。
+            $pendingMaterial = ProductMaterialPendingService::normalizeCostPayload($productCostPending, $skuCostPending);
+            if (!$pendingMaterial) {
+                throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的供货价', ['field' => 'body']);
             }
             $extPatch['audit_status'] = self::AUDIT_PENDING;
             $extPatch['submit_time'] = $now;
@@ -464,27 +451,20 @@ class V6MerchantProductWriteService
             $audit['next_action'] = 'wait_audit';
             $audit['pending_material'] = array_keys($pendingMaterial);
             $audit['kept_online'] = 1;
-            $audit['message'] = $useCostPending && !$useMaterialPending
-                ? '供货价已提交平台审核；审核期间仍按原供货价结算，商品不会下架'
-                : '已提交资料变更审核；审核期间买家继续看到当前信息，商品不会下架';
+            $audit['message'] = ($materialChanged || $copyContent !== null)
+                ? '资料已保存并生效；供货价已提交平台审核，审核期间仍按原供货价结算，商品不会下架'
+                : '供货价已提交平台审核；审核期间仍按原供货价结算，商品不会下架';
             if ($instantFields) {
-                $audit['message'] .= '；' . implode('、', $instantLabels) . '已即时生效（无需审核）';
+                $audit['message'] .= '；' . implode('、', $instantLabels) . '已更新（保存即生效，无需审核）';
             }
-            $audit['cost_pending'] = $useCostPending ? 1 : 0;
-            $audit['cost_pending_hint'] = $useCostPending ? '供货价修改需平台审核，审核期间按原供货价结算' : '';
+            $audit['cost_pending'] = 1;
+            $audit['cost_pending_hint'] = '供货价修改需平台审核，审核期间按原供货价结算';
             $audit['cost_pending_reason'] = $costPendingReason;
             $audit['pending_fields'] = array_keys($pendingMaterial);
-            // 2026-12-20 配送方式：审核期间买家**仍按原配送方式**下单（新值只在待审区，主表没动）
-            $audit['delivery_pending'] = array_key_exists('delivery_way', $pendingMaterial) ? 1 : 0;
-            $audit['delivery_pending_hint'] = $audit['delivery_pending']
-                ? '配送方式变更需平台审核，审核期间买家仍按原配送方式下单，商品不会下架'
-                : '';
-            if (!$pendingMaterial) {
-                throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的资料字段', ['field' => 'body']);
-            }
-        } elseif ($materialChanged && $auditRequired) {
-            // 材料变更 → 必须重新审：进入待审并下架（防未审核内容在售）
-            // 说明：只对「非在售」商品生效（草稿/驳回/已下架）；在售商品走上面的待审区分支
+            $audit['delivery_pending'] = 0;
+            $audit['delivery_pending_hint'] = '';
+        } elseif ($materialChanged && $auditRequired && !$hasEffectiveVersion) {
+            // 还没有对外生效版本（草稿 / 已驳回 / 首次待审）：改资料仍走首次发布/重新提交审核；商品不上架。
             $extPatch['audit_status'] = self::AUDIT_PENDING;
             $extPatch['submit_time'] = $now;
             $extPatch['reject_reason'] = '';
@@ -496,7 +476,7 @@ class V6MerchantProductWriteService
             $audit['next_action'] = 'wait_audit';
             $audit['message'] = '已保存并提交平台审核；审核通过前商品不会上架';
             if ($instantFields) {
-                $audit['message'] .= '；' . implode('、', $instantLabels) . '已即时生效（无需审核）';
+                $audit['message'] .= '；' . implode('、', $instantLabels) . '已更新（保存即生效，无需审核）';
             }
         } elseif ($materialChanged && !$auditRequired) {
             // 免审核：直接通过（与旧链“免审核自动上架”同口径）
@@ -510,15 +490,18 @@ class V6MerchantProductWriteService
             $audit['audit_status'] = self::AUDIT_APPROVED;
             $audit['audit_status_text'] = '已通过';
             $audit['next_action'] = 'none';
-            $audit['message'] = '已保存（平台未开启商品审核，改动自动生效）';
+            $audit['message'] = $hasEffectiveVersion
+                ? '资料已保存并生效'
+                : '已保存（平台未开启商品审核，改动自动生效）';
         } else {
-            $audit['next_action'] = ($auditStatus === self::AUDIT_REJECTED) ? 'resubmit' : 'none';
-            // 只有图片改动（免审即时生效）时，不能说「已保存」糊过去，要明确「已更新/已生效」
-            $audit['message'] = $instantFields
-                ? implode('、', $instantLabels) . '已更新（保存即生效，无需审核）'
-                : '已保存';
+            // 已通过 / 在售商品改资料：直接保存生效，不重审、不下架
+            $audit['next_action'] = 'none';
+            $msgs = [];
+            if ($materialChanged || $copyContent !== null) $msgs[] = '资料已保存并生效';
+            if ($instantFields) $msgs[] = implode('、', $instantLabels) . '已更新（保存即生效，无需审核）';
+            $audit['message'] = $msgs ? implode('；', $msgs) : '已保存';
         }
-        if ($auditStatus === self::AUDIT_REJECTED && $materialChanged) {
+        if ($auditStatus === self::AUDIT_REJECTED && $materialChanged && !$hasEffectiveVersion) {
             $audit['resubmitted_from_rejected'] = 1;
         }
 
@@ -561,8 +544,8 @@ class V6MerchantProductWriteService
 
             // 2026-12-19 商品文案 5 段 · 详情：落 eb_store_product_content（type=0 段落 HTML，先清后写）。
             // 复用 MerchantProductRepository::saveContentText() → 与小程序的 <p> + htmlspecialchars 转义规则同源。
-            // M1 双轨：在售商品改详情的场景**不写**，新 HTML 已在 $pendingMaterial[CONTENT_KEY]，等审核通过 apply。
-            if ($copyContent !== null && !$pendingMaterial) {
+            // 2026-12-27：资料变更不再进待审区 → 详情直接写库生效（即使同一次还提交了供货价待审）。
+            if ($copyContent !== null) {
                 app()->make(MerchantProductRepository::class)->saveContentText($pid, $copyContent);
             }
 
@@ -599,7 +582,11 @@ class V6MerchantProductWriteService
                     $after[$f . '@pending'] = (string)($copyContent ?? '');
                     continue;
                 }
-                if ($pendingMaterial && $f === 'product_params') {
+                if ($pendingMaterial && (
+                    array_key_exists('product_advantage', $pendingMaterial)
+                    || array_key_exists('fit_store', $pendingMaterial)
+                    || array_key_exists('recommend_way', $pendingMaterial)
+                )) {
                     $after[$f . '@pending'] = [
                         'advantage' => (string)($pendingMaterial['product_advantage'] ?? ''),
                         'fit_store' => (string)($pendingMaterial['fit_store'] ?? ''),
@@ -675,8 +662,8 @@ class V6MerchantProductWriteService
             'changed_fields' => array_values(array_unique($changedFields)),
             'changed_count' => count(array_unique($changedFields)),
             'material_changed' => $materialChanged ? 1 : 0,
-            // 在售商品资料变更：新值进待审区、主表与上下架状态均不变
-            'kept_online' => $pendingMaterial ? 1 : 0,
+            // 2026-12-27：只有供货价进待审区；资料变更已直接写主库生效
+            'kept_online' => ((int)($fresh['is_show'] ?? 0) === 1) ? 1 : 0,
             'cost_pending' => $useCostPending ? 1 : 0,
             'cost_pending_hint' => $useCostPending ? '供货价修改需平台审核，审核期间按原供货价结算' : '',
             'cost_pending_reason' => $costPendingReason,

@@ -209,6 +209,47 @@ class Common extends BaseController
     }
 
     /**
+     * 通用附件上传（协议 / 单证等：pdf、doc、docx、xls、xlsx、jpg、jpeg、png）
+     * 公开上传口，落 OSS def/ 目录，返回 data.path（与 uploadImage 同口径）
+     */
+    public function uploadFile($field)
+    {
+        $file = $this->request->file($field);
+        if (!$file) {
+            return app('json')->fail('请上传文件');
+        }
+        $file = is_array($file) ? $file[0] : $file;
+        $allowedExt = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'jpg', 'jpeg', 'png'];
+        $allowedMime = ['application/pdf', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'image/jpeg', 'image/png', 'application/octet-stream'];
+        validate(["$field|文件" => [
+            'fileSize' => config('upload.filesize'),
+            'fileExt' => implode(',', $allowedExt),
+            'fileMime' => implode(',', $allowedMime),
+        ]])->check([$field => $file]);
+        $upload = UploadService::create();
+        $info = $upload->to('def')->asFile([
+            'filesize' => config('upload.filesize'),
+            'fileExt' => $allowedExt,
+            'fileMime' => $allowedMime,
+        ])->move($field);
+        if ($info === false) {
+            return app('json')->fail($upload->getError());
+        }
+        $res = $upload->getUploadInfo();
+        $path = (string)($res['dir'] ?? '');
+        if ($path === '') {
+            return app('json')->fail('上传失败，请重试');
+        }
+        $path = preg_match('~^https?://~i', $path)
+            ? $path
+            : tidy_url($path, null, $this->request->domain());
+        return app('json')->success('上传成功', [
+            'path' => $path,
+            'name' => $file->getOriginalName(),
+        ]);
+    }
+
+    /**
      * C端-扫码上传图片（校验扫码商户后上传，并记录附件信息）
      * @param $field 上传文件字段名
      * @param $token 扫码上传令牌

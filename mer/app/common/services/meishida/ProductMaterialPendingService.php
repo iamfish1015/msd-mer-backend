@@ -660,6 +660,64 @@ class ProductMaterialPendingService
         return $pending;
     }
 
+    /**
+     * 2026-12-27：资料变更改为商户自行修改、保存即生效。
+     * 把历史 pending 里的「资料类字段」立即落库生效，只把供货价（cost / sku_cost）留在待审区。
+     * 不触碰 audit_status（调用方按剩余待审内容处理）。返回本次落地的字段集。
+     */
+    public static function applyMaterialOnly(int $productId): array
+    {
+        if (!self::supported()) {
+            return [];
+        }
+        self::lock($productId);
+        $pending = self::load($productId);
+        if (!$pending) {
+            return [];
+        }
+        $apply = [];
+        $keep = [];
+        foreach ($pending as $k => $v) {
+            if ($k === self::COST_KEY || $k === self::SKU_COST_KEY) {
+                $keep[$k] = $v;
+            } else {
+                $apply[$k] = $v;
+            }
+        }
+        if (!$apply) {
+            return [];
+        }
+        $productCols = [];
+        $extCols = [];
+        $contentHtml = null;
+        foreach ($apply as $k => $v) {
+            if ($k === self::CONTENT_KEY) {
+                $contentHtml = (string)$v;
+            } elseif (in_array($k, self::PRODUCT_COLUMNS, true)) {
+                $productCols[$k] = $v;
+            } elseif (in_array($k, self::EXT_COLUMNS, true)) {
+                $extCols[$k] = $v;
+            }
+        }
+        if ($productCols) {
+            Db::name(self::PRODUCT_TABLE)->where('product_id', $productId)->where('is_del', 0)->update($productCols);
+        }
+        if ($extCols) {
+            Db::name(self::EXT_TABLE)->where('product_id', $productId)->update($extCols);
+        }
+        if ($contentHtml !== null) {
+            self::writeContent($productId, $contentHtml);
+        }
+        self::syncSpu($productId, $productCols);
+        self::write($productId, $keep);
+        try {
+            cache('_get_content_' . $productId, null);
+            cache('_get_content' . $productId, null);
+        } catch (\Throwable $e) {
+        }
+        return $apply;
+    }
+
     /** 详情富文本落内容表（type=0 普通详情；与 ProductRepository::createContent 同口径） */
     private static function writeContent(int $productId, string $html): void
     {

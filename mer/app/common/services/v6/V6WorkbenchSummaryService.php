@@ -469,25 +469,73 @@ class V6WorkbenchSummaryService
         return $g;
     }
 
-    /** 支付告警（V6 无支付监控页 → 报数不占位；同 alert_key 去重） */
+    /** 支付告警（已接入 V6 支付监控页；待处理 + 待人工补单 = 今日待办） */
     private function payAlertGroup(array $admin, array &$degraded): array
     {
-        $g = $this->groupShell('pay_alert', '支付告警', 'high', 'pending', true, '');
-        $g['to'] = '';
-        $g['action_text'] = '';
-        $g['available'] = false;
-        $g['hint'] = '支付回调失败 / 对账不一致 / 自动取消查询失败；支付监控页未开通，只报数';
-        $g['access_note'] = 'V6 还没有支付监控页（P2 待开发，旧后台可查）';
-        $count = null;
+        $can = $this->can($admin, 'pay.monitor.view');
+        $g = $this->groupShell('pay_alert', '支付告警', 'high', 'pending', $can, 'pay.monitor.view');
+        $g['to'] = '/pay-monitor?status=0';
+        $g['action_text'] = '去处理';
+        $g['hint'] = '待处理 + 待人工补单的支付异常告警；已恢复 / 已忽略只作参考';
+        if (!$can) {
+            return $g;
+        }
+        $repoClass = '\\app\\common\\repositories\\meishida\\MeishidaPayAlertRepository';
         try {
-            $row = Db::query('SELECT COUNT(DISTINCT alert_key) AS c FROM ' . Db::name('meishida_pay_alert_log')->getTable());
-            $count = (int)($row[0]['c'] ?? 0);
+            /** @var \app\common\repositories\meishida\MeishidaPayAlertRepository $repo */
+            $repo = app()->make($repoClass);
+            if (!$repo->ready()) {
+                $degraded[] = 'summary.pay_alert.not_ready';
+                return $g;
+            }
+            $counts = [];
+            $rows = Db::name('meishida_pay_alert')->field('status, COUNT(*) AS c')->group('status')->select()->toArray();
+            foreach ($rows as $r) {
+                $counts[(int)$r['status']] = (int)$r['c'];
+            }
+            $pending = $counts[0] ?? 0;
+            $manual = $counts[1] ?? 0;
+            $recovered = $counts[2] ?? 0;
+            $g['count'] = $pending + $manual;
+            $g['breakdown'] = [
+                ['key' => 'pending', 'label' => '待处理', 'count' => $pending, 'to' => '/pay-monitor?status=0'],
+                ['key' => 'manual', 'label' => '待人工补单', 'count' => $manual, 'to' => '/pay-monitor?status=1'],
+                ['key' => 'recovered', 'label' => '已恢复', 'count' => $recovered, 'to' => '/pay-monitor?status=2'],
+            ];
+            $bizText = ['order' => '商城订单', 'groupbuy' => '社区团购'];
+            $preview = Db::name('meishida_pay_alert')->whereIn('status', [0, 1])
+                ->field('alert_id,out_trade_no,biz_type,alert_type,errmsg,status,last_fail_time')
+                ->order('status desc, last_fail_time desc')
+                ->limit(self::PREVIEW_LIMIT)->select()->toArray();
+            $items = [];
+            foreach ($preview as $r) {
+                $status = (int)$r['status'];
+                $type = (string)$r['alert_type'];
+                $typeText = $repoClass::TYPE_TEXT[$type] ?? $type;
+                $sn = trim((string)$r['out_trade_no']);
+                $biz = (string)$r['biz_type'];
+                $items[] = [
+                    'id' => (int)$r['alert_id'],
+                    'title' => ($sn !== '' ? $sn : '无业务单号') . ' · ' . $typeText,
+                    'merName' => $bizText[$biz] ?? '支付异常',
+                    'status' => $repoClass::STATUS_TEXT[$status] ?? '',
+                    'statusKey' => $status === 1 ? 'manual' : 'pending',
+                    'approve_state' => null,
+                    'approve_state_text' => null,
+                    'blocker_text' => (string)$r['errmsg'],
+                    'price' => null,
+                    'stock' => null,
+                    'time' => (string)$r['last_fail_time'],
+                    'to' => '/pay-monitor?alert_id=' . (int)$r['alert_id'],
+                ];
+            }
+            $g['items'] = $items;
         } catch (\Throwable $e) {
             $degraded[] = 'summary.pay_alert';
+            $g['count'] = null;
+            $g['breakdown'] = [];
+            $g['items'] = [];
         }
-        $g['count'] = $count;
-        $g['breakdown'] = [['key' => 'pending', 'label' => '待处理告警', 'count' => $count, 'to' => '']];
-        $g['items'] = [];
         return $g;
     }
 
@@ -643,11 +691,15 @@ class V6WorkbenchSummaryService
             $degraded[] = 'summary.health.notice';
         }
 
-        // 待处理告警（支付对账/回调告警，与「支付告警」卡同源）
+        // 待处理告警（支付监控：待处理 + 待人工补单，与「支付告警」卡同源）
         try {
-            $row = Db::query('SELECT COUNT(DISTINCT alert_key) AS c FROM ' . Db::name('meishida_pay_alert_log')->getTable());
-            $out['pending_alert'] = (int)($row[0]['c'] ?? 0);
-            $out['sources']['pending_alert'] = '支付告警去重后的告警数（eb_meishida_pay_alert_log）';
+            $repo = app()->make('\\app\\common\\repositories\\meishida\\MeishidaPayAlertRepository');
+            if ($repo->ready()) {
+                $out['pending_alert'] = (int)$repo->countActionNeeded();
+                $out['sources']['pending_alert'] = '支付监控里待处理 + 待人工补单的告警数';
+            } else {
+                $degraded[] = 'summary.health.pending_alert';
+            }
         } catch (\Throwable $e) {
             $degraded[] = 'summary.health.pending_alert';
         }
@@ -768,7 +820,7 @@ class V6WorkbenchSummaryService
         $out = [
             'can_access' => $can,
             'scope_total' => null,
-            'scope' => '已通过商品（audit_status=3，含在售与已下架）',
+            'scope' => '已通过审核的商品（含在售与已下架）',
             'items' => [],
             'access_note' => $can ? '' : '缺少权限码：product.manage.view',
         ];
@@ -827,8 +879,7 @@ class V6WorkbenchSummaryService
                 'label' => $meta['label'],
                 'count' => $c,
                 'to' => $meta['to'],
-                'note' => $meta['note'] . ($k === 'no_cost' || $k === 'compliance' || $k === 'negative_profit'
-                    ? '；商品库页暂无该筛选项（P1 接线，先看数）' : ''),
+                'note' => $meta['note'],
                 'scope_total' => $out['scope_total'],
             ];
         }
@@ -883,19 +934,18 @@ class V6WorkbenchSummaryService
     private function caliber(): array
     {
         return [
-            'generated_at' => '服务端生成时间（Asia/Shanghai），不是浏览器时间',
-            'product_pending' => '待审 = eb_meishida_product_ext.audit_status=1；驳回待改 = audit_status=2；可过三态由 V6ProductPrecheckService 全量预检（与审核页 pass_summary、通过闸门同源）',
-            'join' => '入驻：待审 + 待补件（tab_counts.pending / tab_counts.returned）',
-            'after_sale' => '售后：待审核 + 已同意但退款失败（/v6/api/refund/list 的 summary）',
-            'logistics_exception' => '履约异常：eb_msd_logistics_exception.status in (0,1)（未结案）',
-            'pay_alert' => '支付告警：eb_meishida_pay_alert_log 按 alert_key 去重',
-            'stock' => '存量体检只算已通过（audit_status=3）商品，不阻断在售、不计入今日待办',
-            'kefu' => '客服消息独立成卡：买家待回复 / 商户侧待回复 / 超时未回 / 历史会话（只读）四类。'
-                . '待回复 = 该会话最后一条消息是买家发的（与「已读」无关，点开没回仍然算待回复）；'
-                . '超时未回 = 待回复且等待超过 120 分钟；历史会话只读、不计入待回复。'
-                . '（eb_store_service_user 按 mer_id+uid 聚合 + eb_store_service_log 取最后一条消息判断发送方）',
-            'health' => '系统健康里有 3 项没有数据源（慢请求/定时任务），一律显示「—」，不用 0 冒充正常',
-            'missing' => '缺数据一律 null + degraded[]，禁止 0 兜底；无权限的类别不下发数字（count=null）',
+            'generated_at' => '服务端生成时间（北京时间），不是浏览器时间',
+            'product_pending' => '待审商品、驳回待改与可过三态都来自商品审核队列，与审核页计数同源',
+            'join' => '入驻审核：待审核 + 待补件',
+            'after_sale' => '售后/退款：待审核 + 已同意但退款失败',
+            'logistics_exception' => '履约异常：尚未结案的配送异常',
+            'pay_alert' => '支付告警：待处理 + 待人工补单的告警数',
+            'stock' => '存量体检只统计已通过审核的商品（含在售与已下架），不阻断在售、不计入今日待办',
+            'kefu' => '客服消息：买家待回复 / 商户侧待回复 / 超时未回 / 历史会话（只读）。'
+                . '待回复 = 该会话最后一条消息是买家发的（与是否已读无关）；'
+                . '超时未回 = 待回复且等待超过 120 分钟；历史会话只读、不计入待回复。',
+            'health' => '没有数据源的健康项显示「—」，不用 0 冒充正常',
+            'missing' => '缺数据一律显示「—」，不用 0 冒充；无权限的类别不下发数字',
             'version' => self::VERSION,
         ];
     }

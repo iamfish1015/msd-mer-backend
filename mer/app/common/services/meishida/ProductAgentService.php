@@ -41,8 +41,6 @@ class ProductAgentService
     const UNIT_OPTIONS = ['件', '箱', '组', '袋', '包', '条', '盒', '个', '枚', '提', '把', '瓶', '桶', '听', '罐', '斤', 'kg', 'ml', 'g', 'L', '升'];
     const STORAGE_TEMP_OPTIONS = ['-18℃冷冻', '-25℃冷冻', '冷藏 0-4℃', '冰鲜', '常温'];
     const DELIVERY_WAY_OPTIONS = [
-        ['value' => 1, 'label' => '到店自提'],
-        ['value' => 2, 'label' => '快递'],
         ['value' => 3, 'label' => '同城配送'],
     ];
     const GROUPS = [
@@ -738,6 +736,12 @@ class ProductAgentService
     public static function cateMap(): array
     {
         $map = [];
+        // 2026-12-27 分类树重建：优先取当前启用（is_show=1）的新平台类目 id；历史旧类目 id 仅作兜底
+        $visibleIds = [];
+        foreach (self::platformCategories() as $r) {
+            $visibleIds[(int)$r['store_category_id']] = true;
+        }
+        $mapVisible = [];
         $rows = self::migrateMapRows();
         foreach ($rows as $r) {
             $code = (string)$r['new_code'];
@@ -745,7 +749,14 @@ class ProductAgentService
             if ($code === '' || $old <= 0) {
                 continue;
             }
-            if (!isset($map[$code]) || $old < $map[$code]) {
+            $isVisible = isset($visibleIds[$old]);
+            if (!isset($map[$code])) {
+                $map[$code] = $old;
+                $mapVisible[$code] = $isVisible;
+            } elseif ($isVisible && empty($mapVisible[$code])) {
+                $map[$code] = $old;
+                $mapVisible[$code] = true;
+            } elseif ($isVisible === !empty($mapVisible[$code]) && $old < $map[$code]) {
                 $map[$code] = $old;
             }
         }
@@ -957,7 +968,7 @@ class ProductAgentService
             'spec_type' => 0,
             'once_min_count' => 1,
             'is_show' => 0,
-            'delivery_way' => [1],
+            'delivery_way' => [3], // 2026-12-27：先只支持同城配送
             'delivery_free' => 1,
             'temp_id' => 0,
             'pay_limit' => 0,
