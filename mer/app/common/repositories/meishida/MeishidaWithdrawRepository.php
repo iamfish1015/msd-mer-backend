@@ -9,6 +9,9 @@
 // | 钱包类型（2026-12-12 商户销售员体系）：source 保留兼容 reward/profit，新增 staff=商户销售员提成；
 // | wallet_type 区分资金池：reward->reward / profit->profit / staff->merchant_staff
 // | （独立钱包 eb_meishida_staff_wallet，复用同一套申请/审核/1% 手续费/线下打款流程）。
+// | 2026-12-27 Task 5：source=profit 提现改为强制使用已保存的角色收款账户（eb_meishida_role_payout_account），
+// |   未保存 → 「请先设置收款账户」；account_type/account_info 只取自已保存账户（account_info 仅落掩码 + 开户行）；
+// |   reward / staff 两个来源逻辑不变。
 // +----------------------------------------------------------------------
 
 namespace app\common\repositories\meishida;
@@ -128,8 +131,17 @@ class MeishidaWithdrawRepository
             throw new ValidateException('单笔最高提现 ¥' . number_format($max, 2));
         }
         $accountType = trim($accountType);
-        if (!in_array($accountType, self::ACCOUNT_TYPES, true)) throw new ValidateException('收款方式无效');
         $accountInfo = trim($accountInfo);
+        if ($source === self::SOURCE_PROFIT) {
+            // Task 5（2026-12-27 评审 Important 1）：分润收益提现只能打款到已保存的角色收款账户
+            // （eb_meishida_role_payout_account）。未保存 → 拒绝「请先设置收款账户」；
+            // 已保存 → 收款方式/收款信息只取自已保存账户（account_info 只落掩码 + 开户行，绝不落完整账号），
+            // 不信任前端传来的 account_type / account_info。
+            $payout = $this->profitPayoutAccount($uid);
+            $accountType = $payout['account_type'];
+            $accountInfo = $payout['account_info'];
+        }
+        if (!in_array($accountType, self::ACCOUNT_TYPES, true)) throw new ValidateException('收款方式无效');
         if ($accountType === 'wechat') {
             if ($this->routineOpenid($uid) === '') {
                 throw new ValidateException('请先用微信登录小程序后再申请提现');
@@ -226,6 +238,39 @@ class MeishidaWithdrawRepository
         ];
     }
 
+    /**
+     * 分润收益（source=profit）收款账户门禁（Task 5，2026-12-27）：
+     * 只认已保存的角色收款账户 eb_meishida_role_payout_account（status=1，默认账户优先）。
+     * 未保存 / 表不可用 / 掩码缺失 → ValidateException('请先设置收款账户')（fail-closed）。
+     * 返回的 account_info 仅含掩码（+ 银行卡开户行），绝不含完整账号/密文/哈希。
+     * @return array{account_id:int,account_type:string,account_info:string}
+     */
+    public function profitPayoutAccount(int $uid): array
+    {
+        if ($uid <= 0) throw new ValidateException('请先登录');
+        try {
+            $saved = Db::name('meishida_role_payout_account')->where('uid', $uid)->where('status', 1)
+                ->order('is_default desc, id asc')->find();
+        } catch (\Throwable $e) {
+            $saved = null;
+        }
+        if (!$saved) throw new ValidateException('请先设置收款账户');
+        $type = (string)($saved['account_type'] ?? '');
+        if (!in_array($type, self::ACCOUNT_TYPES, true)) $type = 'bank';
+        $masked = trim((string)($saved['account_masked'] ?? ''));
+        if ($masked === '') throw new ValidateException('请先设置收款账户');
+        $info = $masked;
+        if ($type === 'bank') {
+            $bank = trim((string)($saved['bank_name'] ?? ''));
+            if ($bank !== '') $info .= ' ' . $bank;
+        }
+        return [
+            'account_id' => (int)($saved['id'] ?? 0),
+            'account_type' => $type,
+            'account_info' => mb_substr($info, 0, 120),
+        ];
+    }
+
     public function cancel(int $uid, int $id): bool
     {
         $row = Db::name(self::TABLE)->where('withdraw_id', $id)->where('uid', $uid)->find();
@@ -237,13 +282,22 @@ class MeishidaWithdrawRepository
         return true;
     }
 
-    public function audit(int $id, int $status, int $adminId, string $remark = ''): bool
+    /**
+     * 审核提现申请。
+     * $allowProfit=false（默认，旧 /sys 后台路径）：对 source=profit 的分润提现直接拒绝
+     * （fix wave 2 · E1：分润提现只能走 v6「分润提现审批」红线权限 + 审计 + 行锁路径）；
+     * v6 ProfitWithdrawService 显式传 true。
+     */
+    public function audit(int $id, int $status, int $adminId, string $remark = '', bool $allowProfit = false): bool
     {
         if (!in_array($status, [self::STATUS_APPROVED, self::STATUS_REJECTED], true)) {
             throw new ValidateException('审核状态无效');
         }
         $row = Db::name(self::TABLE)->where('withdraw_id', $id)->find();
         if (!$row) throw new ValidateException('提现申请不存在');
+        if (!$allowProfit && (string)($row['source'] ?? '') === self::SOURCE_PROFIT) {
+            throw new ValidateException('分润提现请到平台「分润提现审批」处理');
+        }
         if ((int)$row['status'] !== self::STATUS_WAIT) throw new ValidateException('该申请不在待审核状态');
         $now = date('Y-m-d H:i:s');
         Db::name(self::TABLE)->where('withdraw_id', $id)->update([
@@ -269,10 +323,14 @@ class MeishidaWithdrawRepository
         return true;
     }
 
-    public function pay(int $id, int $adminId, string $voucher = '', string $remark = ''): bool
+    /** 登记打款；$allowProfit=false（旧 /sys 路径）拒绝 source=profit（见 audit() 注释） */
+    public function pay(int $id, int $adminId, string $voucher = '', string $remark = '', bool $allowProfit = false): bool
     {
         $row = Db::name(self::TABLE)->where('withdraw_id', $id)->find();
         if (!$row) throw new ValidateException('提现申请不存在');
+        if (!$allowProfit && (string)($row['source'] ?? '') === self::SOURCE_PROFIT) {
+            throw new ValidateException('分润提现请到平台「分润提现审批」处理');
+        }
         if ((int)$row['status'] !== self::STATUS_APPROVED) throw new ValidateException('请先审核通过再登记打款');
         if (in_array((string)($row['pay_state'] ?? ''), self::PAY_STATE_PROCESSING, true)) {
             throw new ValidateException('微信打款处理中，不能重复登记');
@@ -292,15 +350,18 @@ class MeishidaWithdrawRepository
         return true;
     }
 
-    /** 财务手动发起微信零钱打款（D-629） */
-    public function payByWechat(int $id, int $adminId, bool $confirmRetry = false): array
+    /** 财务手动发起微信零钱打款（D-629）；旧 /sys 路径对 source=profit 直接拒绝 */
+    public function payByWechat(int $id, int $adminId, bool $confirmRetry = false, bool $allowProfit = false): array
     {
+        $row = Db::name(self::TABLE)->where('withdraw_id', $id)->find();
+        if (!$row) throw new ValidateException('提现申请不存在');
+        if (!$allowProfit && (string)($row['source'] ?? '') === self::SOURCE_PROFIT) {
+            throw new ValidateException('分润提现请到平台「分润提现审批」处理');
+        }
         $cfg = app()->make(MeishidaCommissionConfigRepository::class);
         if (!$cfg->getBool('withdraw.wechat_pay_enabled', false)) {
             throw new ValidateException('微信打款未启用，请先在佣金设置中开启');
         }
-        $row = Db::name(self::TABLE)->where('withdraw_id', $id)->find();
-        if (!$row) throw new ValidateException('提现申请不存在');
         if ((int)$row['status'] === self::STATUS_PAID) throw new ValidateException('该笔已打款');
         if ((int)$row['status'] !== self::STATUS_APPROVED) throw new ValidateException('请先审核通过再发起微信打款');
         if ((string)$row['account_type'] !== 'wechat') throw new ValidateException('该笔收款方式不是微信零钱');
@@ -448,8 +509,10 @@ class MeishidaWithdrawRepository
 
     public function list(array $where, int $page, int $limit): array
     {
+        // fix wave 3 · minor：旧 /sys 提现列表不再列出 source=profit（分润提现只在平台 v6「分润提现审批」可见可审）
         $query = Db::name(self::TABLE)->alias('a')
-            ->leftJoin('user u', 'u.uid = a.uid');
+            ->leftJoin('user u', 'u.uid = a.uid')
+            ->where('a.source', '<>', self::SOURCE_PROFIT);
         if (!empty($where['uid'])) $query->where('a.uid', (int)$where['uid']);
         if (!empty($where['source'])) $query->where('a.source', (string)$where['source']);
         if (!empty($where['wallet_type'])) $query->where('a.wallet_type', (string)$where['wallet_type']);
@@ -518,7 +581,9 @@ class MeishidaWithdrawRepository
 
     public function taxRows(array $where, int $limit = 5000): array
     {
-        $query = Db::name(self::TABLE)->where('status', self::STATUS_PAID);
+        // fix wave 3 · minor：旧 /sys 财税明细不再导出 source=profit（分润提现归平台 v6 审批/打款链路）
+        $query = Db::name(self::TABLE)->where('status', self::STATUS_PAID)
+            ->where('source', '<>', self::SOURCE_PROFIT);
         if (!empty($where['start_time'])) $query->where('pay_time', '>=', $where['start_time']);
         if (!empty($where['end_time'])) $query->where('pay_time', '<=', $where['end_time']);
         return $query->order('withdraw_id asc')->limit($limit)->select()->toArray();

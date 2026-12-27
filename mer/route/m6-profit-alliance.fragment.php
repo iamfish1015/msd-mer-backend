@@ -16,7 +16,11 @@ Route::group('m6/api', function () {
 
     Route::get('profit/alliance', [app\controller\m6\ProfitAlliance::class, 'mine'])
         ->option(['_auth' => true, '_perm' => 'profit.view']);
-    Route::post('profit/alliance/leave', [app\controller\m6\ProfitAlliance::class, 'leave'])
+    // 2026-12-27 分润两线（Task 8）：退盟属旧联盟规则写操作 → 下线（HTTP 410 + code=RULE_RETIRED）。
+    // 读接口（我的联盟）保留。
+    Route::post('profit/alliance/leave', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('merchant');
+    })
         ->option(['_auth' => true, '_perm' => 'profit.view']);
 
 })->middleware(AllowOriginMiddleware::class)

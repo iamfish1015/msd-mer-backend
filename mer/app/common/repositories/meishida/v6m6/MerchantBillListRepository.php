@@ -3,10 +3,10 @@
 // | 每食达 V6/M6 · 分润账单列表只读仓储（GET /m6/api/bill/list 的数据层）
 // +----------------------------------------------------------------------
 // | 数据源（不新造表）：
-// |   主：eb_meishida_order_profit（分润快照，逐单一行：实付/成本/毛利/平台分润佣金/分销职人佣金/商户毛利/状态/来源）
+// |   主：eb_meishida_order_profit（分润快照，逐单一行：实付/成本/毛利/平台分润佣金/分润对象佣金/商户毛利/状态/线别）
 // |   辅：eb_meishida_profit_snapshot_item（逐主体明细，segment=platform|channel|merchant；用于补缺与交叉核对）
 // |   关联：eb_store_order（订单号/支付时间/实付/运费）、eb_store_order_product + eb_store_product（商品名）
-// | 术语（严格）：平台分润佣金 / 分销职人佣金 / 商户毛利；禁止「平台抽成/平台服务费/毛利池/留存」。
+// | 术语（严格）：平台分润佣金 / 分润对象佣金 / 商户毛利；两线线别 = 自然单 / 联盟内单，旧快照 = 历史快照（不得标「自然单」）。
 // | 隔离：WHERE p.mer_id = :mer（会话注入），本类不接受外部 mer_id。
 // | 缺数据：字段 null + degraded 码；禁止 0 兜底。
 // +----------------------------------------------------------------------
@@ -21,14 +21,15 @@ class MerchantBillListRepository
     /** 分润快照状态（与 ProfitSnapshotRepository / ProfitLineBillRepository 一致） */
     public const STATUS_TEXT = [1 => '待结算', 2 => '已结算', 3 => '已冲正'];
 
-    /** 来源（商户端用词：自然单 / 合作线；不用"抽成/服务费/池/留存"） */
+    /** 来源（两线线别 / 历史快照；不用"抽成/服务费/池/留存"旧词，不再把旧快照标成「自然单」） */
     public const SOURCE_TEXT = [
-        'matched' => '合作线',
+        'matched' => '历史快照',
         'natural' => '自然单',
-        'line_missing' => '合作线未设·待核对',
-        'distributor_not_bound' => '非本店职人·待核对',
-        'legacy_salesman' => '旧规则·分销职人',
-        'legacy_natural' => '旧规则·自然单',
+        'alliance' => '联盟内单',
+        'line_missing' => '历史快照·待核对',
+        'distributor_not_bound' => '历史快照·待核对',
+        'legacy_salesman' => '历史快照',
+        'legacy_natural' => '历史快照',
     ];
 
     /** status 入参别名 */
@@ -110,7 +111,7 @@ class MerchantBillListRepository
             $where .= ' AND p.status <> 3';
         }
 
-        $sql = "SELECT p.id AS profit_id, p.order_id, p.mer_id, p.status, p.rule_mode, p.line_status,
+        $sql = "SELECT p.id AS profit_id, p.order_id, p.mer_id, p.status, p.rule_mode, p.line_status, p.profit_line,
                        p.cost_amount, p.cost_module_amount, p.profit_amount,
                        p.platform_fee, p.distributor_fee, p.merchant_gross, p.pending_verify, p.pending_verify_handled,
                        p.create_time
@@ -310,11 +311,27 @@ class MerchantBillListRepository
             $rowDegraded[] = 'bill.profit.missing';
         }
 
-        // 来源（自然单 / 合作线）
-        $lineStatus = (string)($p['line_status'] ?? '');
-        $source = self::SOURCE_TEXT[$lineStatus] ?? null;
-        if ($source === null) {
-            $rowDegraded[] = 'bill.source.missing';
+        // 线别 / 来源（fix wave 3 · S2-1）：以 profit_line 为准——
+        //   两线新快照 natural → 自然单，alliance → 联盟内单（rule_mode='lines'）；
+        //   旧快照 profit_line=''（旧 20/80 行 line_status 仍为 natural）→ 历史快照，绝不标「自然单」。
+        $rawPl = strtolower(trim((string)($p['profit_line'] ?? '')));
+        $isTwoLine = ($rawPl === 'natural' || $rawPl === 'alliance');
+        $ruleModeRaw = strtolower(trim((string)($p['rule_mode'] ?? '')));
+        if ($isTwoLine) {
+            $ruleMode = 'lines';
+            $profitLine = $rawPl;
+            $lineLabel = $rawPl === 'alliance' ? '联盟内单' : '自然单';
+            $lineStatus = $rawPl;
+            $lineStatusText = $lineLabel;
+            $source = $lineLabel;
+        } else {
+            // 旧快照：rule_mode 原样（new/legacy/空），profit_line 显式给空串；标签统一「历史快照」
+            $ruleMode = $ruleModeRaw === 'lines' ? 'legacy' : $ruleModeRaw;
+            $profitLine = '';
+            $lineLabel = '历史快照';
+            $lineStatus = 'history';
+            $lineStatusText = '历史快照';
+            $source = '历史快照';
         }
 
         // 状态
@@ -351,6 +368,12 @@ class MerchantBillListRepository
             'merchant_gross_cents' => $merchantGrossCents,
             'merchant_gross' => V6M6Caliber::centsToAmount($merchantGrossCents),
             'source' => $source,
+            'rule_mode' => $ruleMode,
+            'rule_mode_text' => $lineLabel,
+            'profit_line' => $profitLine,
+            'line_status' => $lineStatus,
+            'line_status_text' => $lineStatusText,
+            'line_label' => $lineLabel,
             'status' => $status,
             'status_text' => $statusText,
             'fee_source' => $feeSource,

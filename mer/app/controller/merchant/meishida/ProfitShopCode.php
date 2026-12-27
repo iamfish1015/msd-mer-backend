@@ -1,8 +1,10 @@
 <?php
 // +----------------------------------------------------------------------
 // | 每食达 分润 v2 · S3 店铺码（商户 PC 后台）
-// | 路由前缀：/merchant/meishida/profit-shop/*
-// | 能力：我的店铺码（码值/二维码/统计）、重新生成、已绑定买家列表
+// | 路由前缀：/mer/meishida/profit-shop/*
+// | 能力：我的推广码（只读：码值/二维码/统计）、已绑定买家列表
+// | 分润两线（2026-12-27）：推广码由平台统一发放 / 停用 / 重新生成；
+// |   商户端只读，不再自动建码，也不可自助重新生成（403 SHOP_CODE_PLATFORM_ONLY）。
 // | 红线：商户端没有解绑接口（解绑只能平台强制：原因 + 双人复核 + 审计）
 // +----------------------------------------------------------------------
 
@@ -22,7 +24,7 @@ class ProfitShopCode extends BaseController
         $this->repository = $repository;
     }
 
-    /** 我的店铺码 */
+    /** 我的推广码（只读：平台未发放时返回空态「未发放」，不自动建码） */
     public function code()
     {
         $merId = (int)$this->request->merId();
@@ -30,12 +32,15 @@ class ProfitShopCode extends BaseController
         return app('json')->success($this->repository->merchantCodeInfo($merId, $withQr));
     }
 
-    /** 重新生成店铺码（商户管理员；旧码立即失效，历史绑定快照不变） */
+    /** 重新生成推广码：已下线 → 403 SHOP_CODE_PLATFORM_ONLY（推广码由平台统一发放） */
     public function regenerate()
     {
-        $merId = (int)$this->request->merId();
-        $res = $this->repository->regenerateShopCode($merId, 'pc_merchant', (int)$this->request->merId());
-        return app('json')->success($res, '已重新生成店铺码（旧码立即失效）');
+        return json([
+            'status' => 403,
+            'code' => 'SHOP_CODE_PLATFORM_ONLY',
+            'message' => '推广码由平台统一发放，请联系平台',
+            'data' => new \stdClass(),
+        ], 403);
     }
 
     /** 已绑定买家列表 */

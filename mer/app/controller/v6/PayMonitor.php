@@ -17,9 +17,11 @@ namespace app\controller\v6;
 use app\common\repositories\meishida\MeishidaPayAlertRepository;
 use app\common\services\pay\MeishidaPayRecoveryService;
 use app\common\services\v6\V6Support;
+use app\common\services\v6write\V6WriteSupport;
 use crmeb\basic\BaseController;
 use think\App;
 use think\exception\ValidateException;
+use think\facade\Db;
 
 class PayMonitor extends BaseController
 {
@@ -111,7 +113,30 @@ class PayMonitor extends BaseController
         }
         $remark = mb_substr(trim((string)$this->request->param('remark', '')), 0, 255);
         try {
-            $this->repo->handle($alertId, $status, $this->adminId(), $remark);
+            // 2026-12-27 评审修复：处理告警与审计同事务（must=true），留操作人/前后状态；不存在告警统一 404
+            $beforeDetail = $this->repo->alertDetail($alertId);
+            $beforeStatus = (int)($beforeDetail['alert']['status'] ?? 0);
+            $admin = (array)$this->request->adminInfo();
+            $adminId = (int)($admin['admin_id'] ?? 0);
+            $operator = V6WriteSupport::platformOperator($admin, $adminId);
+            $reqMeta = V6WriteSupport::requestMeta();
+            Db::transaction(function () use ($alertId, $status, $adminId, $remark, $beforeStatus, $operator, $reqMeta) {
+                $this->repo->handle($alertId, $status, $adminId, $remark);
+                V6WriteSupport::audit(
+                    'pay.alert.handle',
+                    [
+                        'target' => ['type' => 'pay_alert', 'id' => $alertId, 'sn' => ''],
+                        'before' => ['status' => $beforeStatus],
+                        'after' => ['status' => $status],
+                        'merchant_id' => 0,
+                        'remark' => '支付告警处理（' . ($status === MeishidaPayAlertRepository::STATUS_RECOVERED ? '已恢复' : '已忽略') . '）'
+                            . ($remark !== '' ? '：' . $remark : ''),
+                    ],
+                    array_merge($reqMeta, ['operator' => $operator, 'source' => 'platform']),
+                    ['domain' => 'pay', 'module' => 'pay_alert', 'action' => 'handle'],
+                    true
+                );
+            });
             $detail = $this->repo->alertDetail($alertId);
             return V6Support::ok(
                 ['alert' => $detail['alert'] ?? []],
@@ -119,7 +144,7 @@ class PayMonitor extends BaseController
                 ['message' => $status === MeishidaPayAlertRepository::STATUS_RECOVERED ? '已标记为已恢复' : '已忽略该告警']
             );
         } catch (ValidateException $e) {
-            return V6Support::err(400, 'HANDLE_FAILED', $e->getMessage());
+            return V6Support::err(404, 'NOT_FOUND', $e->getMessage());
         } catch (\Throwable $e) {
             return V6Support::err(500, 'INTERNAL_ERROR', '处理支付告警失败，请稍后重试');
         }
@@ -161,12 +186,34 @@ class PayMonitor extends BaseController
             return V6Support::err(422, 'REQUERY_FAILED', $msg, ['result' => $result]);
         }
         try {
-            $this->repo->handle(
-                $alertId,
-                MeishidaPayAlertRepository::STATUS_RECOVERED,
-                $this->adminId(),
-                '后台重查补单成功'
-            );
+            $admin = (array)$this->request->adminInfo();
+            $adminId = (int)($admin['admin_id'] ?? 0);
+            $operator = V6WriteSupport::platformOperator($admin, $adminId);
+            $reqMeta = V6WriteSupport::requestMeta();
+            $beforeStatus = (int)($alert['status'] ?? 0);
+            $snLog = (string)($alert['out_trade_no'] ?? '');
+            // 2026-12-27 评审修复：重查补单成功后的状态回写与审计同事务（must=true），资金相关操作可追溯
+            Db::transaction(function () use ($alertId, $adminId, $snLog, $beforeStatus, $operator, $reqMeta) {
+                $this->repo->handle(
+                    $alertId,
+                    MeishidaPayAlertRepository::STATUS_RECOVERED,
+                    $adminId,
+                    '后台重查补单成功'
+                );
+                V6WriteSupport::audit(
+                    'pay.alert.requery',
+                    [
+                        'target' => ['type' => 'pay_alert', 'id' => $alertId, 'sn' => $snLog],
+                        'before' => ['status' => $beforeStatus],
+                        'after' => ['status' => MeishidaPayAlertRepository::STATUS_RECOVERED],
+                        'merchant_id' => 0,
+                        'remark' => '支付告警重查补单成功并置已恢复',
+                    ],
+                    array_merge($reqMeta, ['operator' => $operator, 'source' => 'platform']),
+                    ['domain' => 'pay', 'module' => 'pay_alert', 'action' => 'requery'],
+                    true
+                );
+            });
             $after = $this->repo->alertDetail($alertId);
             return V6Support::ok(
                 ['alert' => $after['alert'] ?? [], 'result' => $result],

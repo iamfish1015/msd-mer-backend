@@ -62,6 +62,10 @@ class ProfitDetailRepository
         'gross_non_positive' => '订单可分利润 ≤ 0，本单不产生分润',
         'cost_missing' => '成本未确认，分润为预估',
         'tail_to_platform' => '尾差计入平台',
+        // 两线快照（profit_line=alliance|natural）降级码
+        'bind_inactive' => '店铺绑定已失效，本单按自然单计算',
+        'auto_unmatched' => '自动归因未匹配到有效角色绑定，该段归平台',
+        'assign_target_missing' => '分润设置缺少对象，该段归平台',
     ];
 
     /** 视图角色 */
@@ -153,6 +157,30 @@ class ProfitDetailRepository
             return ['exists' => false, 'line_type' => 0, 'amount' => null];
         }
         $lineType = $this->lineTypeOf($p);
+        $profitLine = (string)($p['profit_line'] ?? '');
+        if ($profitLine === 'alliance' || $profitLine === 'natural') {
+            // 两线快照：本店可得 = distribute_json.items 中 mer_id=本店 的各段合计（自店 = 绑定 50% + 成交 10%）
+            $dist = json_decode((string)($p['distribute_json'] ?? ''), true);
+            $dist = is_array($dist) ? $dist : [];
+            $amt = null;
+            $sum = 0;
+            $hit = false;
+            foreach ((array)($dist['items'] ?? []) as $it) {
+                if (is_array($it) && (int)($it['mer_id'] ?? 0) === $merId) {
+                    $sum += isset($it['cents']) ? (int)$it['cents'] : self::toCents($it['amount'] ?? 0);
+                    $hit = true;
+                }
+            }
+            if ($hit) {
+                $amt = self::centsToFloat($sum);
+            } elseif ($profitLine === 'natural' && (int)$p['mer_id'] === $merId) {
+                $mc = isset($dist['merchant']['cents']) ? (int)$dist['merchant']['cents'] : self::toCents($p['merchant_gross'] ?? 0);
+                $amt = self::centsToFloat($mc);
+            } elseif ($profitLine === 'alliance') {
+                $amt = 0.0;
+            }
+            return ['exists' => true, 'line_type' => $lineType, 'amount' => $amt, 'profit_line' => $profitLine];
+        }
         $amt = null;
         if ($this->merchantRelated($p, $merId)) {
             // 本店可得：成交方 <-> 绑定方
@@ -174,6 +202,13 @@ class ProfitDetailRepository
 
     private function buildData(array $p, ?array $order): array
     {
+        // 两线快照（profit_line=alliance|natural）：标题/线别按「联盟内单 / 自然单」展示，明细行读 distribute_json.items；
+        // 旧快照（profit_line=''）保持下方原展示逻辑不变（line_type 1/2 仅用于旧快照）。
+        $profitLine = (string)($p['profit_line'] ?? '');
+        if ($profitLine === 'alliance' || $profitLine === 'natural') {
+            return $this->buildLinesData($p, $order, $profitLine);
+        }
+
         $degraded = [];
         $detail = [];
 
@@ -435,6 +470,220 @@ class ProfitDetailRepository
         ];
     }
 
+    /**
+     * 两线快照读模型（profit_line=alliance|natural）：
+     *   - 线别/标题：联盟内单 / 自然单（line_type 旧值不参与新快照判定）；
+     *   - 明细行：distribute_json.items（自然单带 uid/role_key/bind_mode；联盟单为 bind_merchant / deal_merchant 两行 mer_id）；
+     *   - 金额全部取快照（平台段 / 各对象段 / 商户段），recon 自证 平台 + 各段 = 可分利润。
+     */
+    private function buildLinesData(array $p, ?array $order, string $profitLine): array
+    {
+        $degraded = [];
+        $detail = [];
+
+        $orderId = (int)$p['order_id'];
+        $profitCents = self::toCents($p['profit_amount'] ?? 0);
+        $dist = json_decode((string)($p['distribute_json'] ?? ''), true);
+        if (!is_array($dist)) {
+            $dist = [];
+        }
+        $platCents = isset($dist['platform']['cents'])
+            ? (int)$dist['platform']['cents'] : self::toCents($p['platform_fee'] ?? 0);
+        $merchCents = isset($dist['merchant']['cents'])
+            ? (int)$dist['merchant']['cents'] : self::toCents($p['merchant_gross'] ?? 0);
+        $platRate = isset($dist['platform']['rate']) && is_numeric($dist['platform']['rate'])
+            ? round((float)$dist['platform']['rate'], 2) : $this->numOrNull($p['platform_rate'] ?? null);
+        $merchRate = isset($dist['merchant']['rate']) && is_numeric($dist['merchant']['rate'])
+            ? round((float)$dist['merchant']['rate'], 2) : $this->numOrNull($p['merchant_rate'] ?? null);
+
+        $merId = (int)$p['mer_id'];
+        $bindMerId = (int)($p['bind_mer_id'] ?? 0);
+        $selfStore = $profitLine === 'alliance' && $bindMerId > 0 && $bindMerId === $merId;
+        $rawItems = (isset($dist['items']) && is_array($dist['items'])) ? $dist['items'] : [];
+
+        // 降级码（distribute_json.degraded 优先；缺失回退列 degraded_reason）
+        $codes = [];
+        if (isset($dist['degraded']) && is_array($dist['degraded'])) {
+            foreach ($dist['degraded'] as $c) {
+                $c = trim((string)$c);
+                if ($c !== '') $codes[] = $c;
+            }
+        }
+        if (!$codes) {
+            $rawReason = trim((string)($p['degraded_reason'] ?? ''));
+            if ($rawReason !== '') {
+                foreach (preg_split('/[,;|]+/', $rawReason) as $c) {
+                    $c = trim($c);
+                    if ($c !== '') $codes[] = $c;
+                }
+            }
+        }
+        $codes = array_values(array_unique($codes));
+        foreach ($codes as $c) {
+            $degraded[] = $c;
+            $detail[$c] = self::DEGRADED_TEXT[$c] ?? $c;
+        }
+        $degradedText = $this->degradedTextOf(implode(',', $codes));
+
+        // 商户名补全
+        $merIds = [$merId, $bindMerId];
+        foreach ($rawItems as $it) {
+            if (is_array($it) && !empty($it['mer_id'])) {
+                $merIds[] = (int)$it['mer_id'];
+            }
+        }
+        $merNames = $this->merchantNames($merIds);
+
+        $items = [];
+        $items[] = $this->itemRow('platform', '平台', $platRate, self::centsToFloat($platCents), 0, '', 'platform');
+        $sum = $platCents;
+        $bind = null;
+        $deal = null;
+
+        foreach ($rawItems as $it) {
+            if (!is_array($it)) continue;
+            $roleKey = (string)($it['role_key'] ?? '');
+            if ($roleKey === '') continue;
+            $cents = isset($it['cents']) ? (int)$it['cents'] : self::toCents($it['amount'] ?? 0);
+            $ratio = (isset($it['ratio']) && is_numeric($it['ratio'])) ? round((float)$it['ratio'], 2) : null;
+            $amount = self::centsToFloat($cents);
+            $sum += $cents;
+
+            if ($profitLine === 'alliance' || array_key_exists('mer_id', $it)) {
+                // 联盟内单（或任何带 mer_id 的对象行）：绑定商户 / 成交商户
+                $itMerId = (int)($it['mer_id'] ?? 0);
+                $itMerName = (string)($merNames[$itMerId] ?? '');
+                $isDeal = $roleKey === 'deal_merchant';
+                $row = $this->itemRow(
+                    $isDeal ? 'deal' : 'bind',
+                    $isDeal ? '成交方（商户 Y）' : ($selfStore ? '绑定方（本店）' : '绑定方（商户 X）'),
+                    $ratio,
+                    $amount,
+                    $itMerId,
+                    $itMerName,
+                    'me'
+                );
+                $row['role_key'] = $roleKey;
+                if ($isDeal) {
+                    $deal = ['mer_id' => $itMerId, 'mer_name' => $itMerName, 'rate' => $ratio, 'amount' => $amount];
+                } else {
+                    $bind = ['mer_id' => $itMerId, 'mer_name' => $itMerName, 'rate' => $ratio, 'amount' => $amount];
+                }
+                $items[] = $row;
+            } else {
+                // 自然单对象段（role_key + uid + bind_mode）
+                $uid = (int)($it['uid'] ?? 0);
+                $name = (string)($it['name'] ?? '');
+                $label = $name !== '' ? $name : ('用户' . $uid);
+                $row = $this->itemRow($roleKey, $label, $ratio, $amount, 0, '', 'other');
+                $row['role_key'] = $roleKey;
+                $row['uid'] = $uid;
+                $row['name'] = $name;
+                $row['bind_mode'] = (string)($it['bind_mode'] ?? '');
+                $items[] = $row;
+            }
+        }
+        // 自然单成交商户段（10%）；联盟单仅在无对象行（如负毛利 pending 快照）时补商户行使对账闭合
+        if ($profitLine === 'natural' || !$rawItems) {
+            $sum += $merchCents;
+            $items[] = $this->itemRow(
+                'merchant',
+                '商户（成交）',
+                $merchRate,
+                self::centsToFloat($merchCents),
+                $merId,
+                (string)($merNames[$merId] ?? ''),
+                'me'
+            );
+        }
+
+        $merchant = [
+            'mer_id' => $merId,
+            'mer_name' => (string)($merNames[$merId] ?? ''),
+            'rate' => $merchRate,
+            'amount' => self::centsToFloat($merchCents),
+            'source' => 'merchant_gross',
+        ];
+
+        $diffCents = $sum - $profitCents;
+        $reconOk = abs($diffCents) <= 1;
+        if (!$reconOk) {
+            $degraded[] = 'profit.recon.diff';
+            $detail['profit.recon.diff'] = '各段金额之和与可分利润相差 ' . self::centsToYuan($diffCents)
+                . ' 元（快照内部不一致，请核对分润引擎与冲正记录）';
+        }
+
+        $payPrice = $order !== null && isset($order['pay_price']) ? self::centsToFloatOrNull(self::toCentsOrNull($order['pay_price'])) : null;
+        $postage = $order !== null && isset($order['pay_postage']) ? self::centsToFloatOrNull(self::toCentsOrNull($order['pay_postage'])) : null;
+
+        $splitType = $profitLine === 'alliance'
+            ? ($selfStore ? self::SPLIT_SELF : self::SPLIT_ALLIANCE)
+            : self::SPLIT_SCATTER;
+        $splitTypeText = $profitLine === 'alliance'
+            ? ($selfStore ? '自店单' : '联盟跨店单')
+            : '自然单';
+
+        return [
+            'order_id' => $orderId,
+            'order_sn' => (string)($order['order_sn'] ?? ''),
+            'order_status' => $order !== null ? (int)($order['status'] ?? 0) : null,
+            'buyer_uid' => (int)($p['buyer_uid'] ?? 0),
+            'order_amount' => $payPrice,
+            'postage' => $postage,
+            'settle_amount' => self::centsToFloat(self::toCents($p['settle_amount'] ?? 0)),
+            'profit_line' => $profitLine,
+            'line_type' => self::LINE_ALLIANCE, // 旧列仅兼容；新快照线别以 profit_line / line_type_text 为准
+            'line_type_text' => $profitLine === 'alliance' ? '联盟内单' : '自然单',
+            'split_type' => $splitType,
+            'split_type_text' => $splitTypeText,
+            'profit_amount' => self::centsToFloat($profitCents),
+            'platform' => ['rate' => $platRate, 'amount' => self::centsToFloat($platCents)],
+            'bind' => $bind,
+            'deal' => $deal,
+            'merchant' => [
+                'mer_id' => (int)$merchant['mer_id'],
+                'mer_name' => (string)$merchant['mer_name'],
+                'rate' => $merchant['rate'],
+                'amount' => $merchant['amount'],
+            ],
+            'distributor' => null,
+            'items' => $items,
+            'degraded_reason' => implode(',', $codes),
+            'degraded_reason_text' => $degradedText,
+            'calculated_at' => self::ts($p['create_time'] ?? null),
+            'available_at' => self::ts($p['available_at'] ?? null),
+            'snapshot' => [
+                'profit_id' => (int)($p['id'] ?? 0),
+                'status' => (int)($p['status'] ?? 1),
+                'status_text' => [1 => '待结算', 2 => '已结算', 3 => '已冲正'][(int)($p['status'] ?? 1)] ?? '待结算',
+                'calc_version' => (string)($p['calc_version'] ?? ''),
+                'rule_mode' => (string)($p['rule_mode'] ?? ''),
+                'line_id' => 0,
+                'line_status' => (string)($p['line_status'] ?? ''),
+                'profit_line' => $profitLine,
+                'bind_mer_id' => $bindMerId,
+                'bind_rate' => $this->numOrNull($p['bind_rate'] ?? null),
+                'deal_rate' => $this->numOrNull($p['deal_rate'] ?? null),
+                'platform_rate' => $this->numOrNull($p['platform_rate'] ?? null),
+                'distributor_rate' => 0.0,
+                'merchant_rate' => $this->numOrNull($p['merchant_rate'] ?? null),
+                'platform_fee_cents' => $platCents,
+                'distributor_fee_cents' => 0,
+                'merchant_gross_cents' => $merchCents,
+                'profit_amount_cents' => $profitCents,
+            ],
+            'recon' => [
+                'ok' => $reconOk,
+                'diff' => self::centsToFloat($diffCents),
+                'sum' => self::centsToFloat($sum),
+                'expected' => self::centsToFloat($profitCents),
+                'note' => $reconOk ? '各段金额之和 = 可分利润（快照自洽）' : '各段金额之和与可分利润不一致，已标红',
+            ],
+            'degraded' => array_values(array_unique($degraded)),
+            'degraded_detail' => $detail,
+        ];
+    }
+
     private function itemRow(string $key, string $label, ?float $rate, ?float $amount, int $merId, string $merName, string $side): array
     {
         return [
@@ -620,6 +869,16 @@ class ProfitDetailRepository
     {
         $isBind = (int)($data['bind']['mer_id'] ?? 0) === $merId;
         $isDeal = (int)($data['deal']['mer_id'] ?? 0) === $merId;
+        if ($isDeal && $isBind && ($data['profit_line'] ?? '') === 'alliance') {
+            // 联盟自店：绑定 50% + 成交 10% = 60%（本店合计）
+            return [
+                'role' => 'deal',
+                'role_text' => '成交方',
+                'rate' => null,
+                'amount' => round((float)($data['bind']['amount'] ?? 0) + (float)($data['deal']['amount'] ?? 0), 2),
+                'text' => '本单本品牌为成交方（自店，含绑定方 50% + 成交方 10%）',
+            ];
+        }
         if ($isDeal && isset($data['deal']['amount'])) {
             return [
                 'role' => 'deal',

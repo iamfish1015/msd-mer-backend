@@ -737,7 +737,8 @@ class ProductRepository extends BaseRepository
             'guarantee_template_id' => $data['guarantee_template_id'] ?? 0,
             'is_gift_bag' => $data['is_gift_bag'] ?? 0,
             'integral_rate' => $integral_rate ?? 0,
-            'delivery_way' => is_array($data['delivery_way'] ?? []) && !empty($data['delivery_way']) ? implode(',', $data['delivery_way']) : ($data['delivery_way'] ?? ''),
+            // 2026-12-27 评审修复：全站仅同城配送（旧 /mer/store/product 通道也强制 3，不允许再写入自提/快递）
+            'delivery_way' => '3',
             'delivery_free' => $data['delivery_free'] ?? 0,
             'once_min_count' => $data['once_min_count'] ?? 0,
             'once_max_count' => $data['once_max_count'] ?? 0,

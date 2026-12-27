@@ -95,7 +95,8 @@ class ProfitLine extends BaseController
     public function plan()
     {
         return $this->respond('view', function (array $mer) {
-            return $this->chg->merchantPlan($mer);
+            // 2026-12-27 分润两线（fix wave 1 W1-H）：plan 读接口改写为两线固定口径（不再下发旧合作线/20-0-80）
+            return $this->chg->merchantPlanTwoLine($mer);
         });
     }
 

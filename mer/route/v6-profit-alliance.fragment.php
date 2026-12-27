@@ -28,19 +28,28 @@ Route::group('v6/api', function () {
     Route::get('profit/alliance/rate', [app\controller\v6\ProfitAlliance::class, 'rate'])
         ->option(['_auth' => true, '_perm' => 'profit.view']);
 
-    // ---------------- 写：联盟 CRUD + 成员 + 比例（红线码） ----------------
-    Route::post('profit/alliance/create', [app\controller\v6\ProfitAlliance::class, 'create'])
-        ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
-    Route::post('profit/alliance/update', [app\controller\v6\ProfitAlliance::class, 'update'])
-        ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
-    Route::post('profit/alliance/status', [app\controller\v6\ProfitAlliance::class, 'status'])
-        ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
+    // ---------------- 写：成员维护（红线码）；联盟圈建/改/停用已下线（fix wave 2 · E1） ----------------
+    // 2026-12-27 分润两线：结算只认买家店铺绑定，联盟圈配置不再参与金额 → create/update/status 统一
+    // HTTP 410 + code=RULE_RETIRED；成员维护（member/add|remove）保留（设计稿 §5.6）。
+    Route::post('profit/alliance/create', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('platform');
+    })->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
+    Route::post('profit/alliance/update', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('platform');
+    })->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
+    Route::post('profit/alliance/status', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('platform');
+    })->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
     Route::post('profit/alliance/member/add', [app\controller\v6\ProfitAlliance::class, 'memberAdd'])
         ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
     Route::post('profit/alliance/member/remove', [app\controller\v6\ProfitAlliance::class, 'memberRemove'])
         ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
-    Route::post('profit/alliance/rate/save', [app\controller\v6\ProfitAlliance::class, 'rateSave'])
-        ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
+    // 2026-12-27 分润两线（Task 8）：联盟比例固定 平台 40 / 绑定商户 50 / 成交商户 10（自店 60），
+    // 不可再改 → 旧「保存联盟比例」写接口下线（HTTP 410 + code=RULE_RETIRED）。
+    // 成员维护保留（设计稿 §5.6）；联盟圈 create/update/status 已下线（见上）。
+    Route::post('profit/alliance/rate/save', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('platform');
+    })->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
 
 })->middleware(AllowOriginMiddleware::class)
     ->middleware(V6MaintenanceMiddleware::class, 'platform')

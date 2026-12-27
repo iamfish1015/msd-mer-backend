@@ -57,11 +57,107 @@ class ProfitRefundReversalRepository
     public function enabled(): bool
     {
         if (!$this->tableReady()) return false;
+        // 两线引擎（profit.v4_enabled=1）的快照同样走本类回冲（按 distribute_json.items 逐行等比例）
+        return $this->v2Enabled() || $this->linesEnabled();
+    }
+
+    /** 分润 v2 引擎开关（msd_profit_v2_enabled=1） */
+    private function v2Enabled(): bool
+    {
         try {
-            return app()->make(MeishidaProfitV2CalcRepository::class)->enabled();
+            return (bool)app()->make(MeishidaProfitV2CalcRepository::class)->enabled();
         } catch (\Throwable $e) {
             return false;
         }
+    }
+
+    /** 两线引擎开关（profit.v4_enabled=1；Task 4 新快照 calc_version='lines'） */
+    private function linesEnabled(): bool
+    {
+        try {
+            return (bool)ProfitLineRules::cfg('v4_enabled', false);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * 只读：按快照 ID 汇总已落库的退款冲正（eb_meishida_profit_reversal.items_json，status=1）。
+     * 供月结结算单（SettleBillRepository）/ 周批（ProfitBatchRepository）把部分退款（未达全额、
+     * 快照 status 仍为 1/2）按对象段计入商户应结净额；金额为整数分，冲正为负数。
+     * @param array<int|string> $profitIds
+     * @return array<int,array{platform:int,channel:int,merchant:array<string,int>,roles:array<string,int>,total:int}>
+     */
+    public function refundDeltas(array $profitIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $profitIds))));
+        $out = [];
+        if (!$ids || !$this->tableReady()) {
+            return $out;
+        }
+        foreach (array_chunk($ids, 500) as $chunk) {
+            $revs = Db::name(self::TABLE)->whereIn('profit_id', $chunk)->where('status', 1)
+                ->field('profit_id,items_json')->order('id asc')->select()->toArray();
+            foreach ($revs as $rev) {
+                $pid = (int)($rev['profit_id'] ?? 0);
+                if ($pid <= 0) {
+                    continue;
+                }
+                $items = json_decode((string)($rev['items_json'] ?? ''), true);
+                if (!is_array($items)) {
+                    continue;
+                }
+                if (!isset($out[$pid])) {
+                    $out[$pid] = ['platform' => 0, 'channel' => 0, 'merchant' => [], 'roles' => [], 'total' => 0];
+                }
+                foreach ($items as $it) {
+                    if (!is_array($it)) {
+                        continue;
+                    }
+                    $cents = (int)round((float)($it['amount'] ?? 0) * 100);
+                    if ($cents === 0) {
+                        continue;
+                    }
+                    $segment = (string)($it['segment'] ?? '');
+                    $out[$pid]['total'] += $cents;
+                    if ($segment === 'platform') {
+                        $out[$pid]['platform'] += $cents;
+                        continue;
+                    }
+                    if ($segment === 'channel') {
+                        $out[$pid]['channel'] += $cents;
+                        // 报表按个人角色维度（byRole）需要按 role_key 拆分冲正；无 role_key 的历史行只进 channel 合计
+                        $rkRole = (string)($it['role_key'] ?? '');
+                        if ($rkRole !== '') {
+                            $out[$pid]['roles'][$rkRole] = (int)($out[$pid]['roles'][$rkRole] ?? 0) + $cents;
+                        }
+                        continue;
+                    }
+                    if ($segment !== 'merchant') {
+                        continue;
+                    }
+                    $merId = (int)($it['mer_id'] ?? 0);
+                    if ($merId <= 0) {
+                        $sid = $it['subject_id'] ?? '';
+                        $merId = is_numeric($sid) ? (int)$sid : 0;
+                    }
+                    if ($merId <= 0) {
+                        continue;
+                    }
+                    $rk = (string)($it['role_key'] ?? '');
+                    if ($rk === 'bind_merchant') {
+                        $bucket = 'bind';
+                    } elseif (in_array($rk, ['deal_merchant', 'merchant', 'merchant_gross'], true)) {
+                        $bucket = 'deal';
+                    } else {
+                        continue;
+                    }
+                    $key = $merId . '|' . $bucket;
+                    $out[$pid]['merchant'][$key] = (int)($out[$pid]['merchant'][$key] ?? 0) + $cents;
+                }
+            }
+        }
+        return $out;
     }
 
     // ==================================================================
@@ -81,11 +177,18 @@ class ProfitRefundReversalRepository
             return $out;
         }
         $limit = max(1, $limit);
+        $versions = [];
+        if ($this->v2Enabled()) $versions[] = MeishidaProfitV2CalcRepository::CALC_VERSION;
+        if ($this->linesEnabled()) $versions[] = 'lines';
+        if (!$versions) {
+            $out['disabled'] = true;
+            return $out;
+        }
         $refunds = Db::name(self::REFUND_TABLE)->alias('r')
             ->join('meishida_order_profit p', 'p.biz_key = CONCAT(\'o:\', r.order_id)')
             ->where('r.refund_type', 'in', [1, 2])
             ->where('r.status', 3)->where('r.is_del', 0)
-            ->where('p.calc_version', MeishidaProfitV2CalcRepository::CALC_VERSION)
+            ->whereIn('p.calc_version', $versions)
             ->field('r.refund_order_id,r.order_id,r.refund_type')
             ->order('r.refund_order_id desc')->limit($limit)->select()->toArray();
         $out['scanned'] = count($refunds);
@@ -117,13 +220,18 @@ class ProfitRefundReversalRepository
      */
     public function reverseRefund(int $orderId, int $refundOrderId, string $source = self::SRC_COMMAND): array
     {
-        if (!$this->enabled()) {
+        if (!$this->tableReady()) {
+            throw new ValidateException('分润 v2 退款回冲未启用（开关=0 或冲正表未建），拒绝执行');
+        }
+        $v2On = $this->v2Enabled();
+        $linesOn = $this->linesEnabled();
+        if (!$v2On && !$linesOn) {
             throw new ValidateException('分润 v2 退款回冲未启用（开关=0 或冲正表未建），拒绝执行');
         }
         if ($orderId <= 0 || $refundOrderId <= 0) throw new ValidateException('订单/退款单 ID 必填');
         $now = date('Y-m-d H:i:s');
 
-        return Db::transaction(function () use ($orderId, $refundOrderId, $source, $now) {
+        return Db::transaction(function () use ($orderId, $refundOrderId, $source, $now, $v2On) {
             Db::name(self::ORDER_TABLE)->where('order_id', $orderId)->lock(true)->find();
             $refund = Db::name(self::REFUND_TABLE)->where('refund_order_id', $refundOrderId)->find();
             if (!$refund || (int)$refund['order_id'] !== $orderId) {
@@ -136,8 +244,15 @@ class ProfitRefundReversalRepository
                 return $this->result('skipped', $orderId, $refundOrderId, ['reason' => 'refund_type_not_in_scope']);
             }
             $snap = Db::name(self::PROFIT_TABLE)->where('biz_key', 'o:' . $orderId)->lock(true)->find();
-            if (!$snap || (string)$snap['calc_version'] !== MeishidaProfitV2CalcRepository::CALC_VERSION) {
+            if (!$snap) {
                 return $this->result('skipped', $orderId, $refundOrderId, ['reason' => 'no_v2_snapshot']);
+            }
+            $isLines = $this->isLinesSnapshot($snap);
+            if (!$isLines && (string)$snap['calc_version'] !== MeishidaProfitV2CalcRepository::CALC_VERSION) {
+                return $this->result('skipped', $orderId, $refundOrderId, ['reason' => 'no_v2_snapshot']);
+            }
+            if (!$isLines && !$v2On) {
+                throw new ValidateException('分润 v2 退款回冲未启用（开关=0 或冲正表未建），拒绝执行');
             }
             $profitId = (int)$snap['id'];
             // 幂等：同一退款只冲一次（唯一键兜底）
@@ -165,6 +280,13 @@ class ProfitRefundReversalRepository
             $ratio = min(1.0, round($cumRefund / $settleAmount, 6));
             if ($ratio <= 0.000001) {
                 return $this->result('skipped', $orderId, $refundOrderId, ['reason' => 'refund_ratio_zero']);
+            }
+
+            // ①-b 两线新快照（profit_line 非空 / distribute_json.items）：按 items 逐行等比例回冲，不走 v2 规则副本重放
+            if ($isLines) {
+                return $this->reverseLinesSnapshot(
+                    $snap, $refund, $ratio, $cumRefund, $orderId, $refundOrderId, $source, $now, $profitId
+                );
             }
 
             // ② 重算目标毛利池（整数分）：G' = round(G × (1−退款比例))；全额退=0
@@ -314,7 +436,11 @@ class ProfitRefundReversalRepository
     {
         $snap = app()->make(ProfitSnapshotRepository::class)->findByOrder($orderId);
         if (!$snap) throw new ValidateException('该订单尚无分润快照：' . $orderId);
-        $items = app()->make(ProfitSnapshotRepository::class)->netItems((int)$snap['id']);
+        if ($this->isLinesSnapshot($snap)) {
+            $items = $this->linesNetItems($snap);
+        } else {
+            $items = app()->make(ProfitSnapshotRepository::class)->netItems((int)$snap['id']);
+        }
         $reversals = Db::name(self::TABLE)->where('order_id', $orderId)->order('id asc')->select()->toArray();
         $netCents = 0;
         foreach ($items as $it) $netCents += (int)round((float)$it['amount'] * 100);
@@ -366,6 +492,298 @@ class ProfitRefundReversalRepository
         return $engine->calculateFromSnapshot($ruleset);
     }
 
+    /**
+     * 两线新快照判定：calc_version='lines'，或 distribute_json 为 {calc_version:lines, items:[...]} 结构
+     * 且不是 v2 规则副本（rule_snapshot_json 无 profit_cents）。旧快照（无 profit_line/items）返回 false。
+     */
+    private function isLinesSnapshot(array $snap): bool
+    {
+        $calc = (string)($snap['calc_version'] ?? '');
+        if ($calc === 'lines') {
+            return true;
+        }
+        if ($calc === MeishidaProfitV2CalcRepository::CALC_VERSION) {
+            return false;
+        }
+        $dist = json_decode((string)($snap['distribute_json'] ?? ''), true);
+        if (!is_array($dist) || array_is_list($dist)) {
+            return false;
+        }
+        if (!array_key_exists('items', $dist) || !is_array($dist['items'])) {
+            return false;
+        }
+        $ruleset = json_decode((string)($snap['rule_snapshot_json'] ?? ''), true);
+        if (is_array($ruleset) && isset($ruleset['profit_cents'])) {
+            return false; // v2 规则副本结构
+        }
+        return (string)($dist['calc_version'] ?? '') === 'lines' || (string)($dist['profit_line'] ?? '') !== '';
+    }
+
+    /**
+     * 两线快照原始分段（platform / items / merchant）→ key => ['row'=>..,'cents'=>int]
+     * 个人收益行：segment=channel + uid（role_key+uid 定位）；联盟单商户行：segment=merchant + mer_id。
+     */
+    private function linesLegs(array $dist, int $merId): array
+    {
+        $legs = [];
+        $platKey = 'platform|platform|0|platform';
+        $legs[$platKey] = [
+            'row' => [
+                'segment' => 'platform', 'subject_type' => 'platform', 'subject_id' => '0',
+                'role_key' => 'platform', 'role_name' => '平台', 'mer_id' => 0, 'uid' => 0,
+            ],
+            'cents' => (int)($dist['platform']['cents'] ?? 0),
+        ];
+        $dealCovered = false;
+        foreach ((array)($dist['items'] ?? []) as $it) {
+            if (!is_array($it)) continue;
+            $roleKey = (string)($it['role_key'] ?? '');
+            if ($roleKey === '') continue;
+            $cents = isset($it['cents'])
+                ? (int)$it['cents']
+                : (int)round((float)($it['amount'] ?? 0) * 100);
+            $uid = (int)($it['uid'] ?? 0);
+            $itMerId = (int)($it['mer_id'] ?? 0);
+            $name = (string)($it['name'] ?? '');
+            if ($uid > 0 && $roleKey !== 'platform' && $roleKey !== 'merchant') {
+                $row = [
+                    'segment' => 'channel', 'subject_type' => 'user', 'subject_id' => (string)$uid,
+                    'role_key' => $roleKey, 'role_name' => $name !== '' ? $name : $roleKey,
+                    'mer_id' => 0, 'uid' => $uid,
+                ];
+            } else {
+                $row = [
+                    'segment' => 'merchant', 'subject_type' => 'merchant',
+                    'subject_id' => $itMerId > 0 ? (string)$itMerId : '0',
+                    'role_key' => $roleKey, 'role_name' => $name !== '' ? $name : $roleKey,
+                    'mer_id' => $itMerId, 'uid' => 0,
+                ];
+                // 联盟单：deal_merchant 行已代表成交商户段（distribute.merchant 是同一段金额，不重复计入）
+                if ($roleKey === 'deal_merchant' && $itMerId === $merId) {
+                    $dealCovered = true;
+                }
+            }
+            $key = $this->itemKey($row);
+            if (isset($legs[$key])) {
+                $legs[$key]['cents'] += $cents;
+            } else {
+                $legs[$key] = ['row' => $row, 'cents' => $cents];
+            }
+        }
+        if (!$dealCovered) {
+            $mKey = 'merchant|merchant|' . $merId . '|merchant';
+            $mCents = isset($dist['merchant']['cents'])
+                ? (int)$dist['merchant']['cents']
+                : (int)round((float)($dist['merchant']['amount'] ?? 0) * 100);
+            if (isset($legs[$mKey])) {
+                $legs[$mKey]['cents'] += $mCents;
+            } else {
+                $legs[$mKey] = [
+                    'row' => [
+                        'segment' => 'merchant', 'subject_type' => 'merchant', 'subject_id' => (string)$merId,
+                        'role_key' => 'merchant', 'role_name' => '商户', 'mer_id' => $merId, 'uid' => 0,
+                    ],
+                    'cents' => $mCents,
+                ];
+            }
+        }
+        return $legs;
+    }
+
+    /**
+     * 两线新快照退款回冲（在 reverseRefund 事务内调用）：
+     * 按 distribute_json.items 逐行等比例回冲（role_key+uid 定位收益人；平台段吃舍入差）；
+     * 冲正明细写 eb_meishida_profit_reversal.items_json（原快照不可变）；累计全额时原快照 status 置 3。
+     */
+    private function reverseLinesSnapshot(
+        array $snap,
+        array $refund,
+        float $ratio,
+        float $cumRefund,
+        int $orderId,
+        int $refundOrderId,
+        string $source,
+        string $now,
+        int $profitId
+    ): array {
+        $dist = json_decode((string)($snap['distribute_json'] ?? ''), true);
+        if (!is_array($dist)) {
+            throw new ValidateException('两线快照 distribute_json 非法，无法回冲：' . $orderId);
+        }
+        $originalCents = (int)round((float)$snap['profit_amount'] * 100);
+        if ($originalCents <= 0) {
+            return $this->result('skipped', $orderId, $refundOrderId, ['reason' => 'non_positive_profit']);
+        }
+        $merId = (int)($snap['mer_id'] ?? 0);
+        $legs = $this->linesLegs($dist, $merId);
+        $legsSum = 0;
+        foreach ($legs as $leg) {
+            $legsSum += (int)$leg['cents'];
+        }
+        if ($legsSum !== $originalCents) {
+            throw new ValidateException('两线快照分段合计与 profit_amount 不一致（' . $legsSum . ' vs ' . $originalCents . '）：' . $orderId);
+        }
+
+        // 目标净额：总额 = round(原基数 × (1−比例))；非平台段 floor，平台段 = 总额 − 其余段（吃舍入差）
+        $targetTotalCents = $ratio >= 0.999999 ? 0 : (int)round($originalCents * (1 - $ratio));
+        $targets = [];
+        $others = 0;
+        $platKey = 'platform|platform|0|platform';
+        foreach ($legs as $key => $leg) {
+            if ($key === $platKey) continue;
+            $t = (int)floor($leg['cents'] * (1 - $ratio) + 1e-9);
+            if ($t < 0) $t = 0;
+            if ($t > $leg['cents']) $t = $leg['cents'];
+            $targets[$key] = $t;
+            $others += $t;
+        }
+        $platTarget = $targetTotalCents - $others;
+        if ($platTarget < 0) $platTarget = 0;
+        $targets[$platKey] = $platTarget;
+
+        // 当前净额 = 原始分段 + 历史冲正（items_json）累计
+        $prevDelta = [];
+        $prevRows = Db::name(self::TABLE)->where('profit_id', $profitId)->where('order_id', $orderId)
+            ->order('id asc')->select()->toArray();
+        foreach ($prevRows as $pr) {
+            $its = json_decode((string)($pr['items_json'] ?? ''), true);
+            if (!is_array($its)) continue;
+            foreach ($its as $it) {
+                if (!is_array($it)) continue;
+                $k = $this->itemKey($it);
+                $prevDelta[$k] = ($prevDelta[$k] ?? 0) + (int)round((float)($it['amount'] ?? 0) * 100);
+            }
+        }
+
+        $rows = [];
+        $totalReversalCents = 0;
+        $curNetCents = 0;
+        foreach ($legs as $key => $leg) {
+            $curNet = (int)$leg['cents'] + (int)($prevDelta[$key] ?? 0);
+            $curNetCents += $curNet;
+            $target = (int)($targets[$key] ?? 0);
+            $delta = $target - $curNet;
+            if ($delta === 0) continue;
+            $totalReversalCents += $delta;
+            $r = $leg['row'];
+            $row = [
+                'segment' => $r['segment'],
+                'subject_type' => $r['subject_type'],
+                'subject_id' => $r['subject_id'],
+                'role_key' => $r['role_key'],
+                'role_name' => $r['role_name'],
+                'calc_type' => 'lines_reversal',
+                'value_base' => 'profit_amount',
+                'ratio' => round($ratio * 100, 4),
+                'tier_id' => 0,
+                'base_amount' => round((int)$leg['cents'] / 100, 2),
+                'amount' => round($delta / 100, 2),
+                'rule_id' => 0,
+                'rule_scope' => '',
+                'rule_source' => 'reversal',
+                'is_capped' => 0,
+                'reversal_of' => 0,
+            ];
+            if ($r['segment'] === 'channel' && (int)$r['uid'] > 0) {
+                $row['uid'] = (int)$r['uid'];
+            }
+            if ((int)$r['mer_id'] > 0) {
+                $row['mer_id'] = (int)$r['mer_id'];
+            }
+            $rows[] = $row;
+        }
+
+        $bizKey = 'r:' . $orderId . ':' . $refundOrderId;
+        $reversalId = (int)Db::name(self::TABLE)->insertGetId([
+            'profit_id' => $profitId,
+            'order_id' => $orderId,
+            'mer_id' => $merId,
+            'refund_order_id' => $refundOrderId,
+            'refund_type' => (int)($refund['refund_type'] ?? 1),
+            'refund_goods_amount' => round(max(0, (float)($refund['refund_price'] ?? 0) - (float)($refund['refund_postage'] ?? 0)), 2),
+            'cumulative_refund_amount' => round($cumRefund, 2),
+            'refund_ratio' => $ratio,
+            'before_profit' => round($originalCents / 100, 2),
+            'current_net_profit' => round($curNetCents / 100, 2),
+            'after_profit' => round($targetTotalCents / 100, 2),
+            'items_json' => json_encode($rows, JSON_UNESCAPED_UNICODE),
+            'item_count' => count($rows),
+            'total_reversal' => round($totalReversalCents / 100, 2),
+            'rule_set_id' => (int)($snap['rule_set_id'] ?? 0),
+            'rule_set_version' => (int)($snap['rule_set_version'] ?? 0),
+            'snapshot_hash' => (string)($snap['snapshot_hash'] ?? ''),
+            'status' => 1,
+            'source' => mb_substr($source, 0, 16),
+            'create_time' => $now,
+        ]);
+
+        // 已入账角色收益冲正（仅个人收益行 role_key+uid 定位；未入账则跳过，入账时按净额发放）
+        $roleAdj = $this->syncRoleIncome($orderId, $profitId, $rows, $bizKey, $snap, $ratio);
+
+        // 累计全额冲销（净额归零）：原快照置「已冲正」（不改写任何金额；与旧整单冲正 status=3 同口径）
+        if ($targetTotalCents === 0) {
+            Db::name(self::PROFIT_TABLE)->where('id', $profitId)->whereIn('status', [1, 2])
+                ->update(['status' => 3, 'update_time' => $now]);
+        }
+
+        return $this->result('reversed', $orderId, $refundOrderId, [
+            'reversal_id' => $reversalId,
+            'profit_id' => $profitId,
+            'refund_type' => (int)($refund['refund_type'] ?? 1),
+            'refund_ratio' => $ratio,
+            'item_count' => count($rows),
+            'total_reversal' => round($totalReversalCents / 100, 2),
+            'before_profit' => round($originalCents / 100, 2),
+            'current_net_profit' => round($curNetCents / 100, 2),
+            'after_profit' => round($targetTotalCents / 100, 2),
+            'biz_key' => $bizKey,
+            'snapshot_kind' => 'lines',
+            'role_income_adjust' => $roleAdj,
+            'staff_commission_sync' => ['status' => 'skipped'],
+        ]);
+    }
+
+    /** 两线快照净额明细（原始分段 + 全部冲正行；供 detail() 只读展示） */
+    private function linesNetItems(array $snap): array
+    {
+        $dist = json_decode((string)($snap['distribute_json'] ?? ''), true);
+        if (!is_array($dist)) {
+            return [];
+        }
+        $out = [];
+        $legs = $this->linesLegs($dist, (int)($snap['mer_id'] ?? 0));
+        foreach ($legs as $leg) {
+            $r = $leg['row'];
+            $out[] = [
+                'segment' => $r['segment'],
+                'subject_type' => $r['subject_type'],
+                'subject_id' => $r['subject_id'],
+                'role_key' => $r['role_key'],
+                'role_name' => $r['role_name'],
+                'amount' => round((int)$leg['cents'] / 100, 2),
+                'status' => 1,
+            ];
+        }
+        $revs = Db::name(self::TABLE)->where('profit_id', (int)($snap['id'] ?? 0))->order('id asc')->select()->toArray();
+        foreach ($revs as $rev) {
+            $its = json_decode((string)($rev['items_json'] ?? ''), true);
+            if (!is_array($its)) continue;
+            foreach ($its as $it) {
+                if (!is_array($it)) continue;
+                $out[] = [
+                    'segment' => (string)($it['segment'] ?? ''),
+                    'subject_type' => (string)($it['subject_type'] ?? ''),
+                    'subject_id' => (string)($it['subject_id'] ?? ''),
+                    'role_key' => (string)($it['role_key'] ?? ''),
+                    'role_name' => (string)($it['role_name'] ?? ''),
+                    'amount' => round((float)($it['amount'] ?? 0), 2),
+                    'status' => 3,
+                ];
+            }
+        }
+        return $out;
+    }
+
     /** 已入账角色收益冲正：追加负项日志 + 扣回账户（幂等：biz_scope=rv:订单:退款） */
     private function syncRoleIncome(int $orderId, int $profitId, array $rows, string $bizKey, array $snap, float $ratio): array
     {
@@ -382,14 +800,26 @@ class ProfitRefundReversalRepository
             $delta = round((float)($row['amount'] ?? 0), 2);
             if ($delta === 0.0) continue;
             // 仅当该单该角色已入账（批次已确认）才冲账户；未入账则入账时按净额发放
-            $log = Db::name(self::ROLE_LOG)->where('order_id', $orderId)->where('role_key', $roleKey)
-                ->where('source_type', 'profit')->where('status', 1)->find();
+            // 两线快照：按 role_key + uid 定位收益人（旧行无 uid 时沿用 order_id + role_key）
+            $logQuery = Db::name(self::ROLE_LOG)->where('order_id', $orderId)->where('role_key', $roleKey)
+                ->where('source_type', 'profit')->where('status', 1);
+            if ((int)($row['uid'] ?? 0) > 0) {
+                $logQuery->where('uid', (int)$row['uid']);
+            }
+            $log = $logQuery->find();
             if (!$log) {
                 $result['skipped']++;
                 continue;
             }
-            $exists = Db::name(self::ROLE_LOG)->where('biz_scope', $scope)
-                ->where('role_key', $roleKey)->where('source_type', 'profit_reversal')->find();
+            // 两线快照：按 role_key + uid 定位收益人（旧行无 uid 时沿用 order_id + role_key）
+            // Task 5：同一 role_key 的多条两线分润行可指向不同 uid → 冲正幂等同样补 uid（biz_scope + role_key + uid）
+            $logUid = (int)($log['uid'] ?? 0);
+            $existsQuery = Db::name(self::ROLE_LOG)->where('biz_scope', $scope)
+                ->where('role_key', $roleKey)->where('source_type', 'profit_reversal');
+            if ($logUid > 0) {
+                $existsQuery->where('uid', $logUid);
+            }
+            $exists = $existsQuery->find();
             if ($exists) {
                 $result['skipped']++;
                 continue;

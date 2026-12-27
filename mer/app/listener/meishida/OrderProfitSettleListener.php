@@ -24,38 +24,22 @@ class OrderProfitSettleListener
             $groupId = (int)($groupOrder->group_order_id ?? 0);
             if ($groupId <= 0) return;
 
-            // V4.1 合作线（2026-12-16）：profit.v4_enabled=1 时优先走 V4；按 plan.mode 决定合作线/旧规则；
-            // 白名单 out_of_scope 订单回落 V2/旧链路；V2 保留为回退（关开关即回 V2）。
-            try {
-                if (\app\common\repositories\meishida\ProfitLineRules::cfg('v4_enabled', false)) {
+            // V4.1 两线（2026-12-16 / fix wave 1 W1-A）：profit.v4_enabled=1 时只走两线引擎；
+            // 白名单 out_of_scope / 异常一律记警告待人工核对，绝不回落旧引擎（避免静默按旧比例落快照）。
+            if (\app\common\repositories\meishida\ProfitLineRules::cfg('v4_enabled', false)) {
+                try {
                     $v4 = app()->make(\app\common\repositories\meishida\ProfitLineOrderSettle::class);
                     $r = $v4->settleGroupOrder($groupId);
                     if (!empty($r['out_of_scope_order_ids'])) {
-                        $v2en = false;
-                        try {
-                            $v2en = app()->make(\app\common\repositories\meishida\MeishidaProfitV2CalcRepository::class)->enabled();
-                        } catch (\Throwable $e) {
-                            $v2en = false;
-                        }
-                        foreach ($r['out_of_scope_order_ids'] as $oid) {
-                            try {
-                                if ($v2en) {
-                                    app()->make(\app\common\repositories\meishida\MeishidaProfitV2CalcRepository::class)->settleOrder((int)$oid);
-                                } else {
-                                    app()->make(\app\common\repositories\meishida\ProfitCalcRepository::class)->settleOne((int)$oid, false);
-                                }
-                            } catch (\Throwable $e) {
-                                Log::warning('msd profit-line v4 out_of_scope fallback fail: order=' . $oid . ' err=' . $e->getMessage());
-                            }
-                        }
+                        Log::warning('msd profit-line v4 out_of_scope (no legacy fallback): ' . json_encode($r['out_of_scope_order_ids']));
                     }
                     if (!empty($r['errors'])) {
                         Log::warning('msd profit-line v4 settle partial fail: ' . json_encode($r, JSON_UNESCAPED_UNICODE));
                     }
-                    return;
+                } catch (\Throwable $e) {
+                    Log::warning('msd profit-line v4 settle fail (no legacy fallback): ' . $e->getMessage());
                 }
-            } catch (\Throwable $e) {
-                Log::warning('msd profit-line v4 settle fail: ' . $e->getMessage());
+                return;
             }
 
             // P1 开关：默认关闭 → 旧链路（行为不变）；开启 → v2 三段引擎

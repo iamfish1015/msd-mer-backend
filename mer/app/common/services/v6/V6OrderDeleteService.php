@@ -54,18 +54,28 @@ class V6OrderDeleteService
         $this->assertDeletable($order);
 
         $now = V6WriteSupport::now();
-        $before = [
-            'order_id' => $orderId,
-            'order_sn' => (string)$order['order_sn'],
-            'mer_id' => (int)$order['mer_id'],
-            'uid' => (int)$order['uid'],
-            'paid' => (int)$order['paid'],
-            'status' => (int)$order['status'],
-            'pay_price' => (string)$order['pay_price'],
-            'is_system_del' => 0,
-        ];
+        $before = [];
 
-        Db::transaction(function () use ($orderId, $reason, $adminId, $operator, $reqMeta, $before, $now) {
+        Db::transaction(function () use ($orderId, $reason, $adminId, $operator, $reqMeta, $now, &$before) {
+            // 2026-12-27 评审修复：事务内加行锁重读并重新校验终态/售后，避免校验与更新之间订单状态变化（TOCTOU）
+            $fresh = Db::name('store_order')->where('order_id', $orderId)->lock(true)->find();
+            if (!$fresh) {
+                throw new V6WriteException(404, 'ORDER_NOT_FOUND', '订单不存在', ['order_id' => $orderId]);
+            }
+            if ((int)($fresh['is_system_del'] ?? 0) === 1 || (int)($fresh['is_del'] ?? 0) === 1) {
+                throw new V6WriteException(409, 'ORDER_ALREADY_DELETED', '该订单已删除或已取消，无需重复删除', ['order_id' => $orderId]);
+            }
+            $this->assertDeletable($fresh);
+            $before = [
+                'order_id' => $orderId,
+                'order_sn' => (string)$fresh['order_sn'],
+                'mer_id' => (int)$fresh['mer_id'],
+                'uid' => (int)$fresh['uid'],
+                'paid' => (int)$fresh['paid'],
+                'status' => (int)$fresh['status'],
+                'pay_price' => (string)$fresh['pay_price'],
+                'is_system_del' => 0,
+            ];
             $affected = Db::name('store_order')
                 ->where('order_id', $orderId)
                 ->where('is_system_del', 0)
@@ -130,6 +140,10 @@ class V6OrderDeleteService
             } catch (V6WriteException $e) {
                 $failed++;
                 $results[] = ['order_id' => $id, 'ok' => false, 'code' => $e->getErrorCode(), 'message' => $e->getMessage()];
+            } catch (\Throwable $e) {
+                // 2026-12-27 评审修复：非预期异常也按单条失败处理，不中止整批
+                $failed++;
+                $results[] = ['order_id' => $id, 'ok' => false, 'code' => 'INTERNAL_ERROR', 'message' => '处理失败，请稍后重试'];
             }
         }
         return [

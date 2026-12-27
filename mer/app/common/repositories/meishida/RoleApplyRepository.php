@@ -20,6 +20,9 @@ class RoleApplyRepository
         'leader' => '团长',
         'province' => '省合伙人',
         'city' => '城市合伙人',
+        // 2026-12-27 Task 5（分润两线）：工厂 / 经销商 为可申请角色（与 eb_meishida_profit_role_type 对齐）
+        'factory' => '工厂',
+        'dealer' => '经销商',
     ];
     /** 区域合伙人角色（与 eb_meishida_region_partner.level / role_binding.role_key 对齐） */
     const REGION_ROLES = ['province', 'city'];
@@ -66,7 +69,7 @@ class RoleApplyRepository
     {
         if ($uid <= 0) throw new ValidateException('请先登录');
         $roleKey = (string)($data['role_key'] ?? '');
-        if (!isset(self::ROLES[$roleKey])) throw new ValidateException('请选择申请角色（服务商/团长/区域合伙人）');
+        if (!isset(self::ROLES[$roleKey])) throw new ValidateException('请选择申请角色（服务商/团长/区域合伙人/工厂/经销商）');
         $leaderType = (string)($data['leader_type'] ?? 'community');
         if (!in_array($leaderType, ['community', 'sales'], true)) $leaderType = 'community';
         $phone = trim((string)($data['phone'] ?? ''));

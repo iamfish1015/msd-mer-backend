@@ -34,6 +34,14 @@ class Product extends BaseController
         'sales' => 'sales',
         'sort' => 'sort',
         'product_id' => 'product_id',
+        // 2026-12-27 老板确认加白：供货价 / 商户毛利（排序表达式在 V6ProductService::merchantList：缺值恒排最后，需 product.cost.view）
+        'cost' => 'cost',
+        'gross' => 'gross',
+        'gross_profit' => 'gross',
+        // 2026-12-27 老板追加：金额/比例类列全给正倒序（平台分润 / 分润对象 / 商户毛利率；表达式在 V6ProductService::merchantList）
+        'platform_fee' => 'platform_fee', 'platformFee' => 'platform_fee',
+        'line_fee' => 'line_fee', 'lineFee' => 'line_fee',
+        'gross_rate' => 'gross_rate', 'grossRate' => 'gross_rate',
     ];
 
     public function __construct(App $app)
@@ -83,7 +91,19 @@ class Product extends BaseController
         $upTo = $lf->dateTo('updated_to');
         $lf->dateRangeOk('updated', $upFrom, $upTo);
 
-        $statusList = $lf->ints('status');
+        // 2026-12-27 评审修复：单值 status（含 -2 已下架 / 1 在售）按单值透传给服务走统一口径；
+        // 只有多选（status[] 数组或逗号串）才按 status_list 处理（此前单值被当多选，-2 被过滤丢弃 → 已下架=全部）
+        $statusRawParam = $this->request->param('status', '');
+        $statusScalar = '';
+        $statusList = [];
+        if (is_array($statusRawParam) || strpos((string)$statusRawParam, ',') !== false) {
+            $statusList = $lf->ints('status');
+        } else {
+            $statusScalar = trim((string)$statusRawParam);
+            if ($statusScalar !== '' && !preg_match('/^-?\d{1,12}$/', $statusScalar)) {
+                $lf->ints('status');
+            }
+        }
         // audit_status 老口径同时认页签词（draft/pending/rejected/passed）；只有纯数字/逗号串才按多选解析，
         // 否则原样透传给服务里的 mapAuditStatus（不在这里 400，避免把已上线的审核态页签打坏）
         $auditRaw = trim((string)$this->request->param('audit_status', ''));
@@ -110,7 +130,7 @@ class Product extends BaseController
             'on_sale' => $this->request->param('on_sale', ''),
             'with_sum' => $this->request->param('with_sum', '1'),
             // 单值 status 只在没传 status[] 时生效（老语义保留）
-            'status' => $statusList ? '' : $this->request->param('status', ''),
+            'status' => $statusList ? '' : $statusScalar,
             'status_list' => $statusList,
             'is_show' => $this->request->param('is_show', ''),
             'missing_cost' => (int)$this->request->param('missing_cost', 0),
@@ -172,6 +192,8 @@ class Product extends BaseController
                 'count_mer_id' => $merId, // 件数只算本店
                 'scope' => $scope,
                 'with_count' => $withCount,
+                // 2026-12-27 评审修复：商户商品列表分类筛选只下发启用分类（is_show=1），旧隐藏类目不再出现
+                'is_show' => 1,
             ]);
         } catch (\Throwable $e) {
             return V6Support::ok(null, ['product.category.tree.unavailable']);

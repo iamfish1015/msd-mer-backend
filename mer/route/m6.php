@@ -116,32 +116,48 @@ Route::get('profit/line/list', 'm6.ProfitLine/lineList')->option([
     '_perm' => 'profit.view',
 ]);
 
-Route::get('profit/change/list', 'm6.ProfitLine/changeList')->option([
+// 2026-12-27 分润两线（fix wave 1 W1-H）：旧「合作线」变更单读接口也下线（410 RULE_RETIRED）；
+// 新口径读接口 profit/line/list 保留（两线固定方案）。
+Route::get('profit/change/list', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.view',
 ]);
 
-Route::get('profit/change/detail', 'm6.ProfitLine/changeDetail')->option([
+Route::get('profit/change/detail', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.view',
 ]);
 
-Route::post('profit/change/create', 'm6.ProfitLine/changeCreate')->option([
+// ===== 2026-12-27 分润两线（Task 8）：旧「职人合作线 / 变更单」写接口下线（HTTP 410 + code=RULE_RETIRED）=====
+// 新的分润设置走 /m6/api/profit/assign/*；读接口 profit/line/list 保留（两线固定方案）。
+Route::post('profit/change/create', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.line.edit',
 ]);
 
-Route::post('profit/change/cancel', 'm6.ProfitLine/changeCancel')->option([
+Route::post('profit/change/cancel', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.line.edit',
 ]);
 
-Route::post('profit/line/save', 'm6.ProfitLine/lineSave')->option([
+Route::post('profit/line/save', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.line.edit',
 ]);
 
-Route::post('profit/line/delete', 'm6.ProfitLine/lineDelete')->option([
+Route::post('profit/line/delete', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('merchant');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.line.edit',
 ]);
@@ -172,6 +188,12 @@ Route::post('finance/account/save', 'm6.Finance/accountSave')->option([
     Route::get('refund/detail', 'm6.Refund/detail')->option(['_auth' => true, '_perm' => 'after_sale.view|order.view']);
 
     Route::post('refund/decide', 'm6.RefundDecide/decide')->option(['_auth' => true, '_perm' => 'after_sale.audit']);
+
+    // ===== 2026-12-27 批量能力：商户自行上下架 / 批量改价库存 / 售后批量处置 =====
+    Route::post('product/shelf', 'm6.ProductBatch/shelf')->option(['_auth' => true, '_perm' => 'product.publish']);
+    Route::post('product/shelf/batch', 'm6.ProductBatch/shelfBatch')->option(['_auth' => true, '_perm' => 'product.publish']);
+    Route::post('product/batch_update', 'm6.ProductBatch/batchUpdate')->option(['_auth' => true, '_perm' => 'product.price.edit']); // 2026-12-27 评审修复：与前端「批量调价」按钮同权
+    Route::post('refund/decide/batch', 'm6.RefundDecide/batch')->option(['_auth' => true, '_perm' => 'after_sale.audit']);
 
     // ===== AI 内容巡检（商户端；2026-12-20）=====
     Route::get('product/content-review/:product_id', 'm6.ProductContentReview/latest')->option([

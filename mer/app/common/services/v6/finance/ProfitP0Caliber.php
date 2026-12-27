@@ -87,7 +87,7 @@ class ProfitP0Caliber
             'detail_source' => 'eb_meishida_profit_snapshot_item（明细行，含比例快照 rate_version）',
             'period_field' => 'order_profit.create_time（快照生成时间）',
             'test_orders' => '排除：profit.test_order_ids + 测试商户(13/46) + is_test=1',
-            'terms' => '平台分润佣金 / 分销职人佣金 / 业务员提成 / 商户毛利（禁用抽成/服务费/毛利池/留存）',
+            'terms' => '平台分润佣金 / 分润对象佣金 / 商户毛利（禁用抽成/服务费/毛利池/留存）',
             'rounding' => '尾差归平台（决策#4）',
             'gross_formula' => 'G = 实付 − 供货价快照 − 运费成本 − 打包成本 − 退款冲销',
             'missing' => 'null + degraded[]，禁止 0 兜底',

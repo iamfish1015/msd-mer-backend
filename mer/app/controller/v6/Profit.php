@@ -31,6 +31,8 @@
 
 namespace app\controller\v6;
 
+use app\common\repositories\meishida\ProfitAssignRules;
+use app\common\repositories\meishida\ProfitTwoLinePlan;
 use app\common\services\v6\V6PlatformPermService;
 use app\common\services\v6\V6Support;
 use app\common\services\v6\finance\V6FinanceSupport;
@@ -86,13 +88,79 @@ class Profit extends BaseController
         ]);
     }
 
-    /** GET /v6/api/profit/rule/list?mer_id=&mode=&keyword=&page=&pageSize= */
+    /**
+     * GET /v6/api/profit/rule/list?mer_id=&mode=&keyword=&page=&pageSize=
+     * 2026-12-27 分润两线（fix wave 1 W1-H）：不再下发旧方案表（合作线 / 自然单 20-0-80 / 旧规则集）。
+     * 固定返回两线两张方案卡（自然单 40/50/10；联盟内单 40/50/10，自店 60），形状沿用原列表信封。
+     */
     public function ruleList()
     {
         [$page, $pageSize] = V6FinanceSupport::pageParams($this->request);
-        $params = $this->params(['mer_id', 'mode', 'keyword']);
-        $res = $this->svc->ruleList($params, $page, $pageSize);
-        return $this->respond('v6/profit/rule/list', $res, [
+        $platform = (int)ProfitAssignRules::PLATFORM_RATE;
+        $mid = (int)ProfitAssignRules::MID_POOL_RATE;
+        $merchant = (int)ProfitAssignRules::MERCHANT_RATE;
+        $bind = (int)ProfitAssignRules::ALLIANCE_BIND_RATE;
+        $deal = (int)ProfitAssignRules::ALLIANCE_DEAL_RATE;
+        $list = [
+            [
+                'rule_id' => 'natural',
+                'rule_key' => 'natural',
+                'rule_name' => '自然单',
+                'mode' => ProfitTwoLinePlan::MODE,
+                'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+                'platform_rate' => $platform,
+                'mid_rate' => $mid,
+                'merchant_rate' => $merchant,
+                'platform_max_rate' => $platform + $mid,
+                'merchant_floor_rate' => $merchant,
+                'rate' => ['platform' => $platform, 'mid' => $mid, 'merchant' => $merchant],
+                'lines' => [],
+                'line_count' => 0,
+                'stopped_line_count' => 0,
+                'legacy' => null,
+                'pending_change' => null,
+                'rate_text' => '平台 ' . $platform . '% / 中间 ' . $mid . '%（分给已生效分润对象；未设置或未分完归平台，平台最高 ' . ($platform + $mid) . '%）/ 商户 ' . $merchant . '%',
+                'note' => '中间 ' . $mid . '% 按商户已生效的分润设置分配给对象',
+            ],
+            [
+                'rule_id' => 'alliance',
+                'rule_key' => 'alliance',
+                'rule_name' => '联盟内单',
+                'mode' => ProfitTwoLinePlan::MODE,
+                'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+                'platform_rate' => $platform,
+                'bind_merchant_rate' => $bind,
+                'deal_merchant_rate' => $deal,
+                'self_store_rate' => $bind + $deal,
+                'rate' => ['platform' => $platform, 'bind_merchant' => $bind, 'deal_merchant' => $deal, 'self_store' => $bind + $deal],
+                'lines' => [],
+                'line_count' => 0,
+                'stopped_line_count' => 0,
+                'legacy' => null,
+                'pending_change' => null,
+                'rate_text' => '平台 ' . $platform . '% / 绑定商户 ' . $bind . '% / 成交商户 ' . $deal . '%（自店 ' . ($bind + $deal) . '%）',
+                'note' => '比例固定不可修改；联盟成员维护见联盟管理',
+            ],
+        ];
+        $data = V6FinanceSupport::pageEnvelope($list, 2, 1, max(2, $pageSize), [
+            'mode' => ProfitTwoLinePlan::MODE,
+            'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+            'natural' => ProfitTwoLinePlan::natural(0),
+            'alliance' => ProfitTwoLinePlan::alliance(),
+            'natural_baseline' => [
+                'platform_rate' => $platform,
+                'mid_rate' => $mid,
+                'merchant_rate' => $merchant,
+                'platform_max_rate' => $platform + $mid,
+                'merchant_floor' => $merchant,
+                'note' => '自然单固定两线口径；分润对象未设置时中间 ' . $mid . '% 归平台',
+            ],
+            'active_rule_set' => null,
+            'rule_sets' => [],
+            'summary' => ['total' => 2, 'natural' => 1, 'alliance' => 1, 'line_total' => 0, 'pending_total' => 0],
+            'caliber' => ProfitTwoLinePlan::caliber(),
+        ]);
+        return $this->respond('v6/profit/rule/list', ['ok' => true, 'data' => $data, 'degraded' => []], [
             'page' => $page,
             'pageSize' => $pageSize,
         ]);

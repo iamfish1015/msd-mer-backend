@@ -288,8 +288,17 @@ class V6ProductService
             // ext 维度排序：缺 ext 行 / 空值恒排最后（与前端「缺值恒排最后，不拿 0 冒充」口径一致）
             $q->orderRaw('CASE WHEN ' . $sortCol . ' IS NULL THEN 1 ELSE 0 END ASC');
         }
+        if ($sort === 'price') {
+            // 2026-12-27 售价排序与展示同口径（min_price>0 取 min_price，否则 price）；只按 p.price 排会和列里看到的数对不上
+            $q->orderRaw(self::SALE_PRICE_SQL . (strtolower((string)$dir) === 'asc' ? ' ASC' : ' DESC'));
+        } elseif ($sort === 'cost') {
+            // 2026-12-27 供货价排序（老板追加：金额类列给正倒序）：未录（NULL 或 <=0，页面显示「—」）恒排最后
+            $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 THEN 1 ELSE 0 END ASC');
+            $q->orderRaw('p.cost ' . (strtolower((string)$dir) === 'asc' ? 'ASC' : 'DESC'));
+        } else {
+            $q->order($sortCol, $dir);
+        }
         $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.cate_code,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
-            ->order($sortCol, $dir)
             // 稳定次序：排序字段大量并列时，缺省 ORDER 会让同一行在翻页间漂移/重复
             ->order('p.product_id', 'desc')
             ->page($page, $pageSize)
@@ -888,6 +897,17 @@ class V6ProductService
         [$page, $pageSize] = $params['page'];
         $degraded = [];
 
+        // 2026-12-27：无成本查看权限时禁止按供货价 / 商户毛利排序（否则可借排序名次反推成本）
+        $sortReq = (string)($params['sort'][0] ?? '');
+        if (!$canViewCost && in_array($sortReq, ['cost', 'gross', 'platform_fee', 'line_fee', 'gross_rate'], true)) {
+            return ['data' => null, 'degraded' => [], 'error' => [
+                'http' => 403,
+                'code' => 'PERM_DENIED',
+                'message' => '无权限按供货价或商户毛利排序（需要权限码：product.cost.view）',
+                'data' => ['missing' => 'product.cost.view'],
+            ]];
+        }
+
         // 2026-12-21：统一 LEFT JOIN ext（1:1 不放大行数）。在售口径 / 审核态筛选 / 合计都要读 ext，
         //   过去只在带审核态筛选时 INNER JOIN，导致口径无法统一。
         $q = Db::name('store_product')->alias('p')
@@ -914,6 +934,11 @@ class V6ProductService
         if ($onSale || $statusFilter === 1) {
             V6ProductCaliber::applyOnSale($q);
             $onSale = true;
+            $statusFilter = null;
+        } elseif ($statusFilter === -2) {
+            // 2026-12-27 评审修复：商户「已下架」= 审核通过且非在售（与平台商品库同口径），
+            // 不再用 is_show=0 把草稿/待审/驳回混进已下架造成页签重复计数
+            V6ProductCaliber::applyOffShelf($q);
             $statusFilter = null;
         }
         if ($statusFilter !== null) {
@@ -985,8 +1010,33 @@ class V6ProductService
             }
         }
         [$sort, $dir] = $params['sort'];
+        $dirSql = strtolower((string)$dir) === 'asc' ? 'ASC' : 'DESC';
+        if ($sort === 'price') {
+            // 2026-12-27 售价排序与展示同口径（min_price>0 取 min_price，否则 price）
+            $q->orderRaw(self::SALE_PRICE_SQL . ' ' . $dirSql);
+        } elseif ($sort === 'cost') {
+            // 2026-12-27 供货价排序（老板确认加白）：未填（NULL 或 <=0，页面显示「未填」）恒排最后
+            $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 THEN 1 ELSE 0 END ASC');
+            $q->orderRaw('p.cost ' . $dirSql);
+        } elseif ($sort === 'gross' || $sort === 'platform_fee' || $sort === 'line_fee') {
+            // 2026-12-27 商户毛利（预估）/ 平台分润 / 分润对象（中间池）排序（老板确认加白，金额类列全给正倒序）：
+            //   三项都是可分配利润（售价 − 供货价）的固定比例（自然单 40% / 50% / 10%，未设置分润对象时平台 90%），
+            //   同一商户全体同比例且向下取整单调 → 与按（售价 − 供货价）排序同序；
+            //   售价与展示同口径（min_price>0 取 min_price，否则 price）；
+            //   缺售价 / 缺供货价 / 售价 < 供货价（基数<0，页面分润列显示「—」）恒排最后
+            $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 OR p.price IS NULL OR (' . self::SALE_PRICE_SQL . ') <= 0 OR (' . self::SALE_PRICE_SQL . ' - p.cost) < 0 THEN 1 ELSE 0 END ASC');
+            $q->orderRaw('(' . self::SALE_PRICE_SQL . ' - p.cost) ' . $dirSql);
+        } elseif ($sort === 'gross_rate') {
+            // 2026-12-27 商户毛利率排序（老板追加）：页面口径 = 商户毛利（预估）÷ 售价 = (售价 − 供货价)/售价 × 商户比例
+            //   → 与按 (售价 − 供货价)/售价 排序同序；缺售价 / 售价<=0 / 缺供货价 / 售价<供货价（页面显示「—」）恒排最后
+            $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 OR p.price IS NULL OR (' . self::SALE_PRICE_SQL . ') <= 0 OR (' . self::SALE_PRICE_SQL . ' - p.cost) < 0 THEN 1 ELSE 0 END ASC');
+            $q->orderRaw('((' . self::SALE_PRICE_SQL . ' - p.cost) / NULLIF(' . self::SALE_PRICE_SQL . ', 0)) ' . $dirSql);
+        } else {
+            $q->order('p.' . $sort, $dir);
+        }
         $rows = $q->field('p.product_id,p.mer_id,p.store_name,p.bar_code,p.cate_id,p.cate_code,p.unit_name,p.price,p.min_price,p.cost,p.stock,p.status,p.is_show,p.is_price_negotiable,p.sales,p.create_time,p.image,p.slider_image,p.spec_type')
-            ->order('p.' . $sort, $dir)->page($page, $pageSize)->select()->toArray();
+            // 2026-12-27 评审修复：排序加唯一兜底键 product_id，避免同时间戳商品分页重复/漏件（全选筛选结果少 1 件）
+            ->order('p.product_id', 'desc')->page($page, $pageSize)->select()->toArray();
 
         $ids = array_map(static function ($r) {
             return (int)$r['product_id'];
@@ -2014,7 +2064,7 @@ class V6ProductService
             'product_tabs' => '商品库页签与列表筛选同源（同一方法生成，2026-12-21）：draft=0 / pending=1 / rejected=2 / approved=3 / on_sale=在售口径(审核通过+已上架+有库存) / off_shelf=已通过非在售(含缺货下架) / no_ext=无审核记录 / deleted / sold_out / sold_off',
             'tab_counts' => 'tab_counts 跟随当前筛选（只去掉页签维度 status/audit_status/is_show/on_sale）：分类/关键词/商户/价格/库存/更新时间筛选后，每个页签数字 = 点该页签进去的 total；deleted 为全站回收站数（独立列表，不受筛选影响）',
             'product_filters' => '商品库筛选项（2026-12-20）：mer_name 为商户名模糊（先查 eb_merchant 拿 mer_id 集合再 whereIn）；min_price/max_price 按「售价」= min_price>0?min_price:price（与列表展示同口径）；stock_state：out=stock<=0 / low=1–10 / in=>10（stock 为 NULL 三种都不命中）；updated_within：d1/d7/d30/old，真源 eb_meishida_product_ext.update_time（无 ext 行不命中）',
-            'product_sort' => '商品库排序白名单：create_time/price/min_price/stock/sales/sort/product_id + quality_score/audit_status/update_time（ext 维度，缺值恒排最后）；非法 sort/order 一律 400 PARAM_INVALID',
+            'product_sort' => '商品库排序白名单：create_time/price/min_price/stock/sales/sort/product_id + quality_score/audit_status/update_time（ext 维度，缺值恒排最后）；商户端（m6）另有 cost/gross/platform_fee/line_fee/gross_rate（供货价/商户毛利预估/平台分润/分润对象/商户毛利率，缺值恒排最后，需 product.cost.view）；平台端另有 cost（供货价，缺值恒排最后）；非法 sort/order 一律 400 PARAM_INVALID',
             'update_time' => '列表「最后更新时间」真源 = eb_meishida_product_ext.update_time（MySQL ON UPDATE 维护；eb_store_product 无该列）；无 ext 行 → null（显示「—」，不拿 create_time 冒充）',
             'compliance' => '合规字段来自 eb_meishida_product_ext；每行带 required（true=必填 2 项：保质期/储存温度，false=选填含包装图），missing[]/missing_count 只算 required=true 的项',
             'audit_status_dim' => '审核队列状态维度（2026-12-20）：status=1 待审（默认，保持改造前行为）/3 已通过/2 已驳回/0 草稿/all 全部；非法值 400；INNER JOIN ext：无 ext 行的商品进不了审核台',

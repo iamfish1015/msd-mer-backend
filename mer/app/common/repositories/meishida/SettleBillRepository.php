@@ -11,7 +11,7 @@
 // |   ① 取窗口内 order_profit 快照（status IN (1,2)，排除测试单）；
 // |   ② 每单按主体拆成「本店可得」行：绑定方 → bind 段、成交方 → deal 段、旧快照 → merchant_gross；
 // |   ③ 按 (mer_id, line_type) 聚合建 bill + item；同 (period,mer,line) 已存在直接复用；
-// |   ④ 冲正行（status=3）单列 reversal_amount，net = gross − reversal；
+// |   ④ 全额退款（status=3）快照整行跳过，不入正项也不入冲正桶（不重复扣减）；部分退款净额=原份额+累计冲正；
 // |   ⑤ 对账：Σitem.net = bill.net（必须 0 差异）→ 不为 0 则落 recon_diff 并告警。
 // |
 // | 提现联动（**不改既有提现逻辑**）：
@@ -104,38 +104,47 @@ class SettleBillRepository
         }
 
         // ---- ② 拆主体 → 按 (mer,line) 聚合 ----
-        $groups = [];   // key => ['mer_id'=>, 'line_type'=>, 'items'=>[], 'reversal'=>...]
-        $reversal = []; // key => ['count'=>, 'cents'=>]
+        // 部分退款（未达全额、快照 status 仍 1/2）只在 eb_meishida_profit_reversal 留冲正行：
+        // 预取窗口内各快照的累计冲减段，按主体份额净额出账（冲正只叠加一次）。
+        // S2-N1（fix wave 3）：全额退款（status=3）快照整行跳过（既不入正项也不入冲正桶）——
+        // 该快照原份额从未计入正项，若再从同月其它单净额里减一次就是重复扣减；与周批/对账单口径一致。
+        $degraded = [];
+        $detail = [];
+        $refundDeltas = $this->loadRefundDeltas($rows, $degraded, $detail);
+        $groups = [];   // key => ['mer_id'=>, 'line_type'=>, 'items'=>[]]
+        $reversal = []; // key => ['count'=>, 'cents'=>]（全额退款不再入桶，恒空；列保持 0）
         foreach ($rows as $r) {
             $lineType = $this->lineTypeOf($r);
             $status = (int)($r['status'] ?? 1);
-            $subjects = $this->subjectsOf($r, $lineType);
             if ($status === 3) {
-                // 冲正单：不计入正项，单列冲减（仅在能定位到本店时计入）
-                foreach ($subjects as $s) {
-                    $k = $s['mer_id'] . '|' . $lineType;
-                    if (!isset($reversal[$k])) {
-                        $reversal[$k] = ['count' => 0, 'cents' => 0];
-                    }
-                    $reversal[$k]['count']++;
-                    $reversal[$k]['cents'] += (int)$s['amount_cents'];
-                }
                 continue;
             }
+            $profitLine = (string)($r['profit_line'] ?? '');
+            $isTwoLine = ($profitLine === 'natural' || $profitLine === 'alliance');
+            $subjects = $this->subjectsOf($r, $lineType);
             foreach ($subjects as $s) {
                 if ((int)$s['mer_id'] <= 0) {
                     continue;
                 }
+                // 部分退款冲减：商户应结 = 原份额 + 累计冲正（负数）
+                $s['amount_cents'] = (int)$s['amount_cents'] + $this->refundDeltaOf($refundDeltas, $r, $s);
                 $k = $s['mer_id'] . '|' . $lineType;
                 if (!isset($groups[$k])) {
                     $groups[$k] = ['mer_id' => (int)$s['mer_id'], 'line_type' => $lineType, 'items' => []];
                 }
+                $snapDelta = $refundDeltas[(int)$r['id']] ?? null;
+                $pDelta = $snapDelta ? (int)($snapDelta['platform'] ?? 0) : 0;
+                $tDelta = $snapDelta ? (int)($snapDelta['total'] ?? 0) : 0;
+                // 快照级字段（实付/可分利润/平台分润佣金）只挂成交腿：两线联盟单 bind 腿置 0，
+                // 避免自店/跨店多腿单汇总翻倍（每个快照在全局只被计一次）；旧快照不分腿保持原口径。
+                // 部分退款：利润/平台按累计冲正净额（实付不变）。
+                $snapshotLeg = !$isTwoLine || (string)$s['role'] === 'deal';
                 $groups[$k]['items'][] = [
                     'order_id' => (int)$r['order_id'],
                     'order_profit_id' => (int)$r['id'],
-                    'profit_amount_cents' => (int)round((float)$r['profit_amount'] * 100),
-                    'settle_amount_cents' => (int)round((float)$r['settle_amount'] * 100),
-                    'platform_amount_cents' => (int)round((float)$r['platform_fee'] * 100),
+                    'profit_amount_cents' => $snapshotLeg ? ((int)round((float)$r['profit_amount'] * 100) + $tDelta) : 0,
+                    'settle_amount_cents' => $snapshotLeg ? (int)round((float)$r['settle_amount'] * 100) : 0,
+                    'platform_amount_cents' => $snapshotLeg ? ((int)round((float)$r['platform_fee'] * 100) + $pDelta) : 0,
                     'merchant_amount_cents' => (int)$s['amount_cents'],
                     'role' => (string)$s['role'],
                     'distributor_uid' => (int)($r['distributor_uid'] ?? 0),
@@ -177,7 +186,8 @@ class SettleBillRepository
                 'mer_name' => V6FinanceSupport::strOrNull($merNames[$merId] ?? '') ?? '',
                 'line_type' => $lineType,
                 'status' => self::ST_PENDING,
-                'order_count' => count($items),
+                // 订单数 = 去重后的来源快照数（自店联盟单同一快照有 bind/deal 两条明细，只算 1 单）
+                'order_count' => count(array_unique(array_column($items, 'order_profit_id'))),
                 'gross_amount_cents' => $sum['amount_cents'],
                 'sell_amount_cents' => $sum['settle_amount_cents'],
                 'profit_amount_cents' => $sum['profit_amount_cents'],
@@ -273,8 +283,8 @@ class SettleBillRepository
                 'dry_run' => $dryRun,
                 'note' => $dryRun ? '预演：未写任何库' : '已完成（同月同商户同线只生成一次）',
             ],
-            'degraded' => [],
-            'degraded_detail' => [],
+            'degraded' => array_values(array_unique($degraded)),
+            'degraded_detail' => $detail,
         ];
     }
 
@@ -423,7 +433,12 @@ class SettleBillRepository
         ];
         // 对账（实时复核：结算单金额 vs 明细 vs 源快照）
         $view['recon'] = $this->reconOfBill($bill);
-        return ['ok' => true, 'data' => $view, 'degraded' => [], 'degraded_detail' => []];
+        return [
+            'ok' => true,
+            'data' => $view,
+            'degraded' => (array)($view['recon']['degraded'] ?? []),
+            'degraded_detail' => (array)($view['recon']['degraded_detail'] ?? []),
+        ];
     }
 
     /**
@@ -457,19 +472,12 @@ class SettleBillRepository
         }
         $live = [];
         $liveRev = [];
+        $refundDeltas = $this->loadRefundDeltas($rows, $degraded, $detail);
         foreach ($rows as $r) {
             $lineType = $this->lineTypeOf($r);
             $status = (int)($r['status'] ?? 1);
             if ($status === 3) {
-                // 冲正单：单列冲减（与生成时口径一致），不混进正项
-                foreach ($this->subjectsOf($r, $lineType) as $s) {
-                    $k = (int)$s['mer_id'] . '|' . $lineType;
-                    if (!isset($liveRev[$k])) {
-                        $liveRev[$k] = ['count' => 0, 'amount_cents' => 0];
-                    }
-                    $liveRev[$k]['count']++;
-                    $liveRev[$k]['amount_cents'] += (int)$s['amount_cents'];
-                }
+                // S2-N1：全额退款（status=3）与 generate() 同口径——整行跳过（不计正项、也不计冲正桶），不重复扣减
                 continue;
             }
             foreach ($this->subjectsOf($r, $lineType) as $s) {
@@ -478,7 +486,8 @@ class SettleBillRepository
                     $live[$k] = ['mer_id' => (int)$s['mer_id'], 'line_type' => $lineType, 'order_count' => 0, 'amount_cents' => 0];
                 }
                 $live[$k]['order_count']++;
-                $live[$k]['amount_cents'] += (int)$s['amount_cents'];
+                // 部分退款冲减：与 generate() 同口径（原份额 + 累计冲正）
+                $live[$k]['amount_cents'] += (int)$s['amount_cents'] + $this->refundDeltaOf($refundDeltas, $r, $s);
             }
         }
         // 已生成的结算单
@@ -534,7 +543,7 @@ class SettleBillRepository
                 'mer_id' => $merId,
                 'mer_name' => (string)($merNames[$merId] ?? ''),
                 'line_type' => $lineType,
-                'line_type_text' => $lineType === 2 ? '对外合作线' : '品牌联盟线',
+                'line_type_text' => $this->lineTypeText($lineType),
                 'bill_id' => $b ? (int)$b['bill_id'] : 0,
                 'bill_no' => $b ? (string)$b['bill_no'] : null,
                 'bill_status' => $b ? (int)$b['status'] : null,
@@ -1416,11 +1425,66 @@ class SettleBillRepository
     }
 
     /**
+     * 预取窗口内快照的退款冲正段（eb_meishida_profit_reversal.items_json，status=1）。
+     * 读异常 / 冲正表不可用 → 返回 []（按快照原额继续）但记 degraded: refund_deltas_read_failed，不静默。
+     * @param array<int,string> $degraded
+     * @param array<string,string> $detail
+     * @return array<int,array{platform:int,channel:int,merchant:array<string,int>,roles:array<string,int>,total:int}>
+     */
+    private function loadRefundDeltas(array $rows, array &$degraded = [], array &$detail = []): array
+    {
+        $ids = [];
+        foreach ($rows as $r) {
+            $pid = (int)($r['id'] ?? 0);
+            if ($pid > 0) {
+                $ids[] = $pid;
+            }
+        }
+        $ids = array_values(array_unique($ids));
+        if (!$ids) {
+            return [];
+        }
+        try {
+            /** @var ProfitRefundReversalRepository $rev */
+            $rev = app()->make(ProfitRefundReversalRepository::class);
+            if (!$rev->tableReady()) {
+                $degraded[] = 'refund_deltas_read_failed';
+                $detail['refund_deltas_read_failed'] = '退款冲正表不可用：本次未扣减部分退款冲正（按快照原额出账），请人工核对';
+                return [];
+            }
+            return $rev->refundDeltas($ids);
+        } catch (\Throwable $e) {
+            // 冲正表读异常：不静默——按旧口径继续，但置 degraded 标记
+            $degraded[] = 'refund_deltas_read_failed';
+            $detail['refund_deltas_read_failed'] = '退款冲正读取失败：本次未扣减部分退款冲正（按快照原额出账），请人工核对';
+            return [];
+        }
+    }
+
+    /** 某主体份额应叠加的累计退款冲减分（负数；bind → bind_merchant 桶，deal/merchant → deal_merchant/merchant 桶） */
+    private function refundDeltaOf(array $deltas, array $row, array $subject): int
+    {
+        $pid = (int)($row['id'] ?? 0);
+        $merId = (int)($subject['mer_id'] ?? 0);
+        if ($pid <= 0 || $merId <= 0 || !isset($deltas[$pid])) {
+            return 0;
+        }
+        $bucket = ((string)($subject['role'] ?? '') === 'bind') ? 'bind' : 'deal';
+        return (int)($deltas[$pid]['merchant'][$merId . '|' . $bucket] ?? 0);
+    }
+
+    /**
      * 单行快照 → 主体份额列表 [{mer_id, role, amount_cents}]
      * role: bind 绑定方 / deal 成交方 / merchant 成交商户（旧快照）
      */
     private function subjectsOf(array $p, int $lineType): array
     {
+        // 两线新快照（W1-C）：金额一律取 distribute_json 快照分（不 round 重算），
+        // 自店联盟单同时产出 bind_merchant 50% 与 deal_merchant 10%（合计 60%）。
+        $profitLine = (string)($p['profit_line'] ?? '');
+        if ($profitLine === 'natural' || $profitLine === 'alliance') {
+            return $this->twoLineSubjects($p, $profitLine);
+        }
         $profitCents = (int)round((float)($p['profit_amount'] ?? 0) * 100);
         $splitType = (int)($p['split_type'] ?? 0);
         $bindMerId = (int)($p['bind_mer_id'] ?? 0);
@@ -1507,6 +1571,65 @@ class SettleBillRepository
         return $out;
     }
 
+    /**
+     * 两线新快照主体份额（W1-C）：直接用 distribute_json 快照整数分，不按比例重算。
+     *   alliance：items[] 中 bind_merchant（绑定商户 50%）与 deal_merchant（成交商户 10%）各成一段；
+     *             自店（bind=deal）两行同 mer_id，两段都产出（15.00 + 3.00 = 18.00）。
+     *   natural ：distribute.merchant.cents（成交商户固定 10%）归成交商户。
+     */
+    private function twoLineSubjects(array $p, string $profitLine): array
+    {
+        $dist = json_decode((string)($p['distribute_json'] ?? ''), true);
+        $dist = is_array($dist) ? $dist : [];
+        $out = [];
+        if ($profitLine === 'alliance') {
+            foreach ((array)($dist['items'] ?? []) as $it) {
+                if (!is_array($it)) {
+                    continue;
+                }
+                $rk = (string)($it['role_key'] ?? '');
+                if ($rk !== 'bind_merchant' && $rk !== 'deal_merchant') {
+                    continue;
+                }
+                $merId = (int)($it['mer_id'] ?? 0);
+                if ($merId <= 0) {
+                    continue;
+                }
+                $cents = isset($it['cents'])
+                    ? (int)$it['cents']
+                    : (int)round((float)($it['amount'] ?? 0) * 100);
+                $out[] = [
+                    'mer_id' => $merId,
+                    'role' => $rk === 'bind_merchant' ? 'bind' : 'deal',
+                    'amount_cents' => $cents,
+                ];
+            }
+            if (!$out) {
+                // 异常兜底：items 缺失时按快照列（bind_mer_id/merchant_gross）不给负数
+                $bindMerId = (int)($p['bind_mer_id'] ?? 0);
+                if ($bindMerId > 0) {
+                    $out[] = ['mer_id' => $bindMerId, 'role' => 'bind', 'amount_cents' => 0];
+                }
+            }
+            return $out;
+        }
+        // natural：成交商户 10% 段（distribute.merchant.cents 快照值）
+        $merId = (int)($p['mer_id'] ?? 0);
+        if ($merId > 0) {
+            if (isset($dist['merchant']['cents'])) {
+                $cents = (int)$dist['merchant']['cents'];
+            } elseif (isset($dist['merchant']['amount'])) {
+                $cents = (int)round((float)$dist['merchant']['amount'] * 100);
+            } else {
+                $cents = (int)round((float)($p['merchant_gross'] ?? 0) * 100);
+            }
+            if ($cents !== 0) {
+                $out[] = ['mer_id' => $merId, 'role' => 'deal', 'amount_cents' => $cents];
+            }
+        }
+        return $out;
+    }
+
     private function subjectCents(array $lines, string $roleKey, ?float $rate, int $profitCents): int
     {
         if (isset($lines[$roleKey]['amount_cents']) && $lines[$roleKey]['amount_cents'] !== null) {
@@ -1533,9 +1656,45 @@ class SettleBillRepository
         return 0;
     }
 
-    /** lines_json / distribute_json → {role_key: {rate, amount_cents}} */
+    /** lines_json / distribute_json → {role_key: {rate, amount_cents}}（两线新结构按快照分，不重算） */
     private function linesOf(array $p): array
     {
+        $profitLine = (string)($p['profit_line'] ?? '');
+        if ($profitLine === 'natural' || $profitLine === 'alliance') {
+            $d = json_decode((string)($p['distribute_json'] ?? ''), true);
+            if (is_array($d) && isset($d['items']) && is_array($d['items']) && !array_is_list($d)) {
+                $out = [];
+                foreach ($d['items'] as $row) {
+                    if (!is_array($row)) {
+                        continue;
+                    }
+                    $key = (string)($row['role_key'] ?? '');
+                    if ($key === '') {
+                        continue;
+                    }
+                    $cents = isset($row['cents']) && is_numeric($row['cents'])
+                        ? (int)$row['cents']
+                        : (isset($row['amount']) && is_numeric($row['amount']) ? (int)round((float)$row['amount'] * 100) : null);
+                    $rate = isset($row['ratio']) && is_numeric($row['ratio']) ? round((float)$row['ratio'], 2) : null;
+                    if (isset($out[$key]) && $out[$key]['amount_cents'] !== null && $cents !== null) {
+                        $out[$key]['amount_cents'] += $cents;
+                    } else {
+                        $out[$key] = ['rate' => $rate, 'amount_cents' => $cents];
+                    }
+                }
+                foreach (['platform', 'merchant'] as $seg) {
+                    if (isset($d[$seg]) && is_array($d[$seg])) {
+                        $cents = isset($d[$seg]['cents']) && is_numeric($d[$seg]['cents'])
+                            ? (int)$d[$seg]['cents']
+                            : (isset($d[$seg]['amount']) && is_numeric($d[$seg]['amount']) ? (int)round((float)$d[$seg]['amount'] * 100) : null);
+                        $out[$seg] = ['rate' => null, 'amount_cents' => $cents];
+                    }
+                }
+                if ($out) {
+                    return $out;
+                }
+            }
+        }
         $candidates = [trim((string)($p['lines_json'] ?? '')), trim((string)($p['distribute_json'] ?? ''))];
         foreach ($candidates as $raw) {
             if ($raw === '') {
@@ -1576,8 +1735,28 @@ class SettleBillRepository
 
     private function lineTypeOf(array $p): int
     {
+        // 两线新快照：自然单=3 / 联盟内单=4（旧快照 profit_line='' 保持 1/2 口径不变）
+        $pl = (string)($p['profit_line'] ?? '');
+        if ($pl === 'natural') {
+            return 3;
+        }
+        if ($pl === 'alliance') {
+            return 4;
+        }
         $v = isset($p['line_type']) && $p['line_type'] !== null ? (int)$p['line_type'] : 0;
         return $v === 2 ? 2 : 1;
+    }
+
+    /** 结算单线别文案（W1-S2-2：新两线用 自然单/联盟内单；旧快照统一「历史快照」） */
+    private function lineTypeText(int $lineType): string
+    {
+        if ($lineType === 3) {
+            return '自然单';
+        }
+        if ($lineType === 4) {
+            return '联盟内单';
+        }
+        return '历史快照';
     }
 
     private function sumItems(array $items): array
@@ -1632,17 +1811,28 @@ class SettleBillRepository
         $gross = (int)$bill['gross_amount_cents'];
         $rev = (int)$bill['reversal_amount_cents'];
         $net = (int)$bill['net_amount_cents'];
-        // 源快照重算（同一批 profit 行的本店份额）
+        // 源快照重算（同一批 profit 行的本店份额；含部分退款冲减；status=3 全额退款不再贡献份额）
         $liveCents = null;
+        $degraded = [];
+        $detail = [];
         if ($okTable && $profitIds) {
             try {
                 $liveCents = 0;
+                // 注意：refundDeltas 以 profit_id 为整数键，不能 array_merge（会重排数字键）→ 一次预取
+                $refundDeltas = $this->loadRefundDeltas(array_map(static function ($pid) {
+                    return ['id' => (int)$pid];
+                }, $profitIds), $degraded, $detail);
                 foreach (array_chunk($profitIds, 500) as $chunk) {
-                    $rows = Db::name(self::T_PROFIT)->whereIn('id', $chunk)->select()->toArray();
-                    foreach ($rows as $p) {
+                    $srcRows = Db::name(self::T_PROFIT)->whereIn('id', $chunk)->select()->toArray();
+                    foreach ($srcRows as $p) {
+                        $pStatus = (int)($p['status'] ?? 1);
+                        // S2-N1：出账后整单全额退款（status=3）→ 该快照实时净额归 0（live_diff 标红，不把原份额算回）
+                        if ($pStatus === 3) {
+                            continue;
+                        }
                         foreach ($this->subjectsOf($p, $this->lineTypeOf($p)) as $s) {
                             if ((int)$s['mer_id'] === (int)$bill['mer_id']) {
-                                $liveCents += (int)$s['amount_cents'];
+                                $liveCents += (int)$s['amount_cents'] + $this->refundDeltaOf($refundDeltas, $p, $s);
                             }
                         }
                     }
@@ -1671,6 +1861,8 @@ class SettleBillRepository
             'live_diff_cents' => $liveDiff,
             'live_diff' => $liveDiff === null ? null : V6FinanceSupport::centsToYuan($liveDiff),
             'flag' => $ok ? '' : 'red',
+            'degraded' => array_values(array_unique($degraded)),
+            'degraded_detail' => $detail,
             'note' => $ok
                 ? '结算单金额 = 明细合计 = 分润快照重算（0 差异）'
                 : '存在差异：明细合计 ' . V6FinanceSupport::centsToYuan($itemSum) . ' 元 vs 结算单 ' . V6FinanceSupport::centsToYuan($gross)
@@ -1794,7 +1986,7 @@ class SettleBillRepository
             'mer_id' => (int)($r['mer_id'] ?? 0),
             'mer_name' => (string)($r['mer_name'] ?? ''),
             'line_type' => $lineType,
-            'line_type_text' => $lineType === 2 ? '对外合作线' : '品牌联盟线',
+            'line_type_text' => $this->lineTypeText($lineType),
             'status' => $st,
             'status_text' => self::STATUS_TEXT[$st] ?? ('状态' . $st),
             'order_count' => (int)($r['order_count'] ?? 0),

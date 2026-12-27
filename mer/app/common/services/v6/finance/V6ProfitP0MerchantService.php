@@ -13,6 +13,7 @@ namespace app\common\services\v6\finance;
 
 use app\common\repositories\meishida\ProfitP0OpsRepository;
 use app\common\repositories\meishida\ProfitP0QueryRepository;
+use app\common\repositories\meishida\ProfitTwoLinePlan;
 
 class V6ProfitP0MerchantService
 {
@@ -28,30 +29,32 @@ class V6ProfitP0MerchantService
         $this->ops = $ops;
     }
 
-    /** GET /m6/api/profit/plan */
+    /**
+     * GET /m6/api/profit/plan —— 我的分润方案（2026-12-27 分润两线，Task 7）。
+     * 只下发新口径（与 /m6/api/profit/line/list 同源 = ProfitTwoLinePlan）：
+     *   natural = {platform_rate:40, mid_rate:50, merchant_rate:10, has_assign}
+     *   alliance = {platform_rate:40, bind_merchant_rate:50, deal_merchant_rate:10, self_store_rate:60}
+     *   lines = []（旧合作线不再下发）；旧 plan/rate_version/变更单/旧上限/旧申请入口不再读取与下发。
+     * 保留页面仍需要的本人身份位：is_owner / can_apply（决定是否可进「分润设置」写操作）。
+     */
     public function plan(int $merId, array $ctx): array
     {
-        $plan = $this->repo->merchantPlan($merId);
-        $degraded = [];
-        $planRow = \think\facade\Db::name('meishida_profit_plan')->where('mer_id', $merId)->find();
-        if (!$planRow) $degraded[] = 'merchant_plan_missing';
-        if ($plan['natural'] === null) $degraded[] = 'rate_version_missing';
-        if ($plan['pending_change'] !== null) $degraded[] = 'change_pending_exists';
+        $plan = [
+            'mer_id' => $merId,
+            'mode' => ProfitTwoLinePlan::MODE,
+            'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+            'natural' => ProfitTwoLinePlan::natural($merId),
+            'alliance' => ProfitTwoLinePlan::alliance(),
+            'lines' => [],
+            'limits' => ProfitTwoLinePlan::limits(),
+            'effective_mode' => 'immediate',
+            'pending_change' => null,
+        ];
         $plan['is_owner'] = !empty($ctx['is_owner']);
         $plan['can_apply'] = !empty($ctx['is_owner']);
-        $plan['effective_rule_text'] = '立即生效只影响新订单；已成交订单按比例快照结算，不追溯';
-        // 老板 2026-12-21 拍板（决策链 D-20261220-25）：平台/联盟分润比例【商户端只读】，由平台设置
-        $plan['platform_rate_readonly'] = true;
-        $plan['platform_rate_readonly_tip'] = '平台分润比例由平台设置，商户端只读；如需调整请联系平台';
-        $plan['apply_placeholder'] = [
-            'enabled' => !empty($ctx['is_owner']),
-            'reason' => 'P0 阶段品牌只可申请「加线 / 改职人比例 / 停线」；平台分润比例品牌端只读，由平台设置',
-            'api' => 'POST /m6/api/profit/plan/apply',
-            'allowed_change_types' => ['line_create', 'line_update', 'line_delete'],
-            'denied_change_types' => ['rate'],
-        ];
-        $plan['caliber'] = ProfitP0Caliber::block();
-        return $this->ok($plan, $degraded);
+        $plan['effective_rule_text'] = '只影响新订单；已成交订单按比例快照结算，不追溯';
+        $plan['caliber'] = ProfitTwoLinePlan::caliber();
+        return $this->ok($plan, [], []);
     }
 
     /**

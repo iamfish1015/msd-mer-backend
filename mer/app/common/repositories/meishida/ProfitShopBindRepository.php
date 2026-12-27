@@ -10,15 +10,20 @@
 // |      未生效（待认证）的扫码意图允许被新码覆盖（首绑优先只约束「已生效」绑定）；
 // |   4) 有效期 split.bind_expire_months（默认 12 个月），到期引擎按散客单处理；
 // |   5) 商户端不能自助解绑；平台强制解绑 = 申请（必填原因）+ 第二人复核 + 审计留痕。
+// |   6) 推广码仅平台可定向发放 / 停用 / 重新生成（issueShopCode / stopShopCode）；商户端只读，
+// |      不再自动建码、不可自助重新生成（商户端 regenerate 返回 403 SHOP_CODE_PLATFORM_ONLY）。
 // | 表：eb_meishida_profit_shop_bind / eb_meishida_invite_code / eb_meishida_profit_shop_unbind_apply
 // |      / eb_meishida_profit_alliance / eb_meishida_profit_alliance_mer
 // +----------------------------------------------------------------------
 
 namespace app\common\repositories\meishida;
 
+use app\common\services\meishida\AuditCodes;
+use app\common\services\v6write\V6WriteSupport;
 use think\exception\ValidateException;
 use think\facade\Cache;
 use think\facade\Db;
+use think\facade\Log;
 
 class ProfitShopBindRepository
 {
@@ -61,6 +66,7 @@ class ProfitShopBindRepository
 
     /**
      * 取商户店铺码；没有则生成（幂等）。一商户只保留一个启用码。
+     * 注：推广码改为平台定向发放后，商户端只读接口（merchantCodeInfo）不再调用本方法；保留方法本体兼容历史调用。
      */
     public function ensureShopCode(int $merId): array
     {
@@ -79,6 +85,7 @@ class ProfitShopBindRepository
 
     /**
      * 重新生成店铺码：旧码停用（历史绑定快照 shop_code 不变），生成新码。
+     * 注：商户端自助重新生成已下线（403 SHOP_CODE_PLATFORM_ONLY）；平台侧请用 issueShopCode()（带平台审计）。
      */
     public function regenerateShopCode(int $merId, string $operatorType = 'merchant', int $operatorId = 0): array
     {
@@ -101,26 +108,234 @@ class ProfitShopBindRepository
     }
 
     /**
-     * 商户端「我的店铺码」聚合信息（PC / 小程序商户端共用）
+     * 推广码发放（平台定向；仅平台可发码，操作者写入审计）
+     * - 无启用码 → 新建 8 位短码（首次发放）
+     * - 已有启用码 → 旧码停用 + 生成新码（重新生成；历史绑定快照 shop_code 不变）
+     * 审计：op_code=profit.shop_code.issue（V6WriteSupport::audit，best-effort）
+     */
+    public function issueShopCode(int $merId, int $operatorUid): array
+    {
+        $mer = $this->merchantRow($merId);
+        $now = date('Y-m-d H:i:s');
+        $old = null;
+        $new = null;
+        Db::transaction(function () use ($merId, $now, &$old, &$new) {
+            Db::name(self::MERCHANT)->where('mer_id', $merId)->lock(true)->find();
+            $old = Db::name(self::CODE)->where('mer_id', $merId)
+                ->where('create_type', self::CODE_CREATE_TYPE)->where('status', 1)
+                ->order('code_id desc')->find() ?: null;
+            if ($old) {
+                Db::name(self::CODE)->where('mer_id', $merId)
+                    ->where('create_type', self::CODE_CREATE_TYPE)->where('status', 1)
+                    ->update(['status' => 0, 'update_time' => $now]);
+            }
+            $new = $this->insertShopCode($merId);
+        });
+        if (!$new) throw new ValidateException('推广码发放失败，请重试');
+
+        $regen = $old !== null;
+        $out = $this->formatCode($new, $mer);
+        $out['status'] = 1;
+        $out['status_text'] = '启用中';
+        $out['issued'] = true;
+        $out['regenerated'] = $regen;
+        $out['old_code'] = $regen ? (string)$old['code'] : '';
+        $out['operator_uid'] = $operatorUid;
+
+        $text = ($regen ? '平台重新发放推广码：旧 ' . (string)$old['code'] . ' → 新 ' : '平台发放推广码 ')
+            . (string)$new['code'] . '（操作者 platform_admin#' . $operatorUid . '）';
+        $this->logAdminless($merId, $regen ? 'shop_code_regenerate' : 'shop_code_create', (int)$new['code_id'], $text);
+        $this->writeShopCodeAudit('issue', $merId, $operatorUid,
+            $regen ? $this->codeAuditSnapshot($old) : [],
+            $this->codeAuditSnapshot($new),
+            $text
+        );
+        return $out;
+    }
+
+    /**
+     * 推广码停用（平台定向；仅平台可停码，操作者写入审计）
+     * 把该商户所有启用中的店铺码置 status=0（一商户仅一个启用码）；无启用码 → ValidateException。
+     * 审计：op_code=profit.shop_code.stop（V6WriteSupport::audit，best-effort）
+     */
+    public function stopShopCode(int $merId, int $operatorUid): array
+    {
+        if ($merId <= 0) throw new ValidateException('缺少商户ID');
+        $mer = Db::name(self::MERCHANT)->where('mer_id', $merId)->where('is_del', 0)->find();
+        if (!$mer) throw new ValidateException('商户不存在或已关闭');
+        $now = date('Y-m-d H:i:s');
+        $old = null;
+        Db::transaction(function () use ($merId, $now, &$old) {
+            Db::name(self::MERCHANT)->where('mer_id', $merId)->lock(true)->find();
+            $old = Db::name(self::CODE)->where('mer_id', $merId)
+                ->where('create_type', self::CODE_CREATE_TYPE)->where('status', 1)
+                ->order('code_id desc')->find() ?: null;
+            if (!$old) throw new ValidateException('该商户当前没有启用中的推广码');
+            Db::name(self::CODE)->where('mer_id', $merId)
+                ->where('create_type', self::CODE_CREATE_TYPE)->where('status', 1)
+                ->update(['status' => 0, 'update_time' => $now]);
+        });
+
+        $before = $this->codeAuditSnapshot($old);
+        $after = $before;
+        $after['status'] = 0;
+        $after['update_time'] = $now;
+        $text = '平台停用推广码 ' . (string)$old['code'] . '（操作者 platform_admin#' . $operatorUid . '）';
+        $this->logAdminless($merId, 'shop_code_stop', (int)$old['code_id'], $text);
+        $this->writeShopCodeAudit('stop', $merId, $operatorUid, $before, $after, $text);
+        return [
+            'mer_id' => $merId,
+            'mer_name' => (string)($mer['mer_name'] ?? ''),
+            'mer_status' => (int)($mer['status'] ?? 0),
+            'code' => '',
+            'code_id' => (int)$old['code_id'],
+            'stopped_code' => (string)$old['code'],
+            'status' => 2,
+            'status_text' => '已停用',
+            'stopped' => true,
+            'operator_uid' => $operatorUid,
+        ];
+    }
+
+    /**
+     * 平台「推广码发放」列表：全部非删除商户（不区分 status/mode），keyword 匹配商户名或 mer_id。
+     * 每项：mer_id / mer_name / code / status / status_text / bound_count / pending_count + 码行信息
+     *  - status: 1=启用中（有启用码），2=已停用（发过码但当前无启用码），0=未发放（从未发码）
+     *  - bound_count: 已生效绑定数（status=1 且未过期）；pending_count: 已扫码待认证生效数
+     */
+    public function platformShopCodeList(string $keyword = ''): array
+    {
+        $keyword = trim($keyword);
+        $query = Db::name(self::MERCHANT)->where('is_del', 0);
+        if ($keyword !== '') {
+            $query->where(function ($q) use ($keyword) {
+                $q->whereLike('mer_name', '%' . $keyword . '%');
+                if (ctype_digit($keyword)) {
+                    $q->whereOr('mer_id', (int)$keyword);
+                }
+            });
+        }
+        $merchants = $query->field('mer_id,mer_name,status')->order('mer_id asc')->select()->toArray();
+        if (!$merchants) {
+            return ['count' => 0, 'list' => []];
+        }
+        $merIds = array_map(function ($m) { return (int)$m['mer_id']; }, $merchants);
+
+        $codeRows = Db::name(self::CODE)
+            ->where('create_type', self::CODE_CREATE_TYPE)
+            ->whereIn('mer_id', $merIds)
+            ->order('code_id desc')->select()->toArray();
+        $activeByMer = [];
+        $latestByMer = [];
+        foreach ($codeRows as $row) {
+            $mid = (int)$row['mer_id'];
+            if (!isset($latestByMer[$mid])) $latestByMer[$mid] = $row;
+            if ((int)$row['status'] === 1 && !isset($activeByMer[$mid])) $activeByMer[$mid] = $row;
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $boundCounts = [];
+        $rows = Db::name(self::BIND)->whereIn('bind_mer_id', $merIds)
+            ->where('status', 1)
+            ->where(function ($q) use ($now) {
+                $q->where('expired_at', '>', $now);
+            })->field('bind_mer_id, COUNT(*) AS c')->group('bind_mer_id')->select()->toArray();
+        foreach ($rows as $r) $boundCounts[(int)$r['bind_mer_id']] = (int)$r['c'];
+        $pendingCounts = [];
+        $rows = Db::name(self::BIND)->whereIn('bind_mer_id', $merIds)
+            ->where('status', 0)->whereNull('cert_passed_at')
+            ->field('bind_mer_id, COUNT(*) AS c')->group('bind_mer_id')->select()->toArray();
+        foreach ($rows as $r) $pendingCounts[(int)$r['bind_mer_id']] = (int)$r['c'];
+
+        $list = [];
+        foreach ($merchants as $m) {
+            $mid = (int)$m['mer_id'];
+            $active = $activeByMer[$mid] ?? null;
+            $latest = $latestByMer[$mid] ?? null;
+            if ($active) {
+                $status = 1;
+                $statusText = '启用中';
+            } elseif ($latest) {
+                $status = 2;
+                $statusText = '已停用';
+            } else {
+                $status = 0;
+                $statusText = '未发放';
+            }
+            $list[] = [
+                'mer_id' => $mid,
+                'mer_name' => (string)$m['mer_name'],
+                'mer_status' => (int)$m['status'],
+                'code' => $active ? (string)$active['code'] : '',
+                'code_id' => $active ? (int)$active['code_id'] : 0,
+                'status' => $status,
+                'status_text' => $statusText,
+                'create_time' => $active ? (string)($active['create_time'] ?? '') : '',
+                'update_time' => (string)($latest['update_time'] ?? ($latest['create_time'] ?? '')),
+                'last_code' => $latest ? (string)$latest['code'] : '',
+                'last_code_id' => $latest ? (int)$latest['code_id'] : 0,
+                'bound_count' => $boundCounts[$mid] ?? 0,
+                'pending_count' => $pendingCounts[$mid] ?? 0,
+            ];
+        }
+        return ['count' => count($list), 'list' => $list];
+    }
+
+    /**
+     * 商户端「我的店铺码」聚合信息（PC / 小程序商户端共用）——只读，不自动建码
+     * 推广码由平台统一发放：无启用码时返回空态（code=''、status=0、status_text='未发放'、qr=null）。
      */
     public function merchantCodeInfo(int $merId, bool $withQr = true): array
     {
-        $code = $this->ensureShopCode($merId);
+        $mer = $this->merchantRow($merId);
+        $row = Db::name(self::CODE)->where('mer_id', $merId)
+            ->where('create_type', self::CODE_CREATE_TYPE)->where('status', 1)
+            ->order('code_id desc')->find();
+        $hasHistory = false;
+        if ($row) {
+            $code = $this->formatCode($row, $mer);
+            $code['issued'] = true;
+            $code['status_text'] = '启用中';
+            $code['note'] = '推广码由平台统一发放';
+        } else {
+            $hasHistory = (bool)Db::name(self::CODE)->where('mer_id', $merId)
+                ->where('create_type', self::CODE_CREATE_TYPE)->order('code_id desc')->find();
+            $code = [
+                'code' => '',
+                'code_id' => 0,
+                'mer_id' => $merId,
+                'mer_name' => (string)($mer['mer_name'] ?? ''),
+                'status' => 0,
+                'status_text' => '未发放',
+                'create_time' => '',
+                'scan_path' => '',
+                'issued' => false,
+                'stopped' => $hasHistory,
+                'note' => $hasHistory
+                    ? '推广码已停用，由平台统一发放，请联系平台重新发放'
+                    : '推广码由平台统一发放，请联系平台发放',
+            ];
+        }
+        $code['readonly'] = true;
+        $code['platform_only'] = true;
         $now = date('Y-m-d H:i:s');
         $pending = (int)Db::name(self::BIND)->where('bind_mer_id', $merId)
             ->where('status', 0)->whereNull('cert_passed_at')->count();
         $active = (int)Db::name(self::BIND)->where('bind_mer_id', $merId)
             ->where('status', 1)
             ->where(function ($q) use ($now) {
-                $q->whereNull('expired_at')->whereOr('expired_at', '>', $now);
+                $q->where('expired_at', '>', $now);
             })->count();
         $expired = (int)Db::name(self::BIND)->where('bind_mer_id', $merId)
-            ->where('status', 1)->whereNotNull('expired_at')->where('expired_at', '<=', $now)->count();
+            ->where('status', 1)->where(function ($q) use ($now) {
+                // fix wave 3：与 bindState() 同口径——expired_at 为空/无效视为已过期，统计不再漏计 NULL
+                $q->whereNull('expired_at')->whereOr('expired_at', '<=', $now);
+            })->count();
         $revoked = (int)Db::name(self::BIND)->where('bind_mer_id', $merId)
             ->where('status', 0)->whereNotNull('cert_passed_at')->count();
         $code['expire_months'] = $this->expireMonths();
         $code['qr_page'] = self::QR_PAGE;
-        $code['qr'] = $withQr ? $this->shopCodeQr($merId, (string)$code['code']) : null;
+        $code['qr'] = ($withQr && (string)$code['code'] !== '') ? $this->shopCodeQr($merId, (string)$code['code']) : null;
         $code['counts'] = [
             'pending' => $pending,
             'active' => $active,
@@ -465,12 +680,15 @@ class ProfitShopBindRepository
         $state = (string)($where['state'] ?? '');
         if ($state === 'active') {
             $query->where('b.status', 1)->where(function ($q) use ($now) {
-                $q->whereNull('b.expired_at')->whereOr('b.expired_at', '>', $now);
+                $q->where('b.expired_at', '>', $now);
             });
         } elseif ($state === 'pending') {
             $query->where('b.status', 0)->whereNull('b.cert_passed_at');
         } elseif ($state === 'expired') {
-            $query->where('b.status', 1)->whereNotNull('b.expired_at')->where('b.expired_at', '<=', $now);
+            // fix wave 3：expired_at 为空/无效视为已过期（与 bindState() 同口径），不再漏计 NULL
+            $query->where('b.status', 1)->where(function ($q) use ($now) {
+                $q->whereNull('b.expired_at')->whereOr('b.expired_at', '<=', $now);
+            });
         } elseif ($state === 'revoked') {
             $query->where('b.status', 0)->whereNotNull('b.cert_passed_at');
         }
@@ -511,12 +729,15 @@ class ProfitShopBindRepository
         $state = (string)($where['state'] ?? '');
         if ($state === 'active') {
             $query->where('b.status', 1)->where(function ($q) use ($now) {
-                $q->whereNull('b.expired_at')->whereOr('b.expired_at', '>', $now);
+                $q->where('b.expired_at', '>', $now);
             });
         } elseif ($state === 'pending') {
             $query->where('b.status', 0)->whereNull('b.cert_passed_at');
         } elseif ($state === 'expired') {
-            $query->where('b.status', 1)->whereNotNull('b.expired_at')->where('b.expired_at', '<=', $now);
+            // fix wave 3：expired_at 为空/无效视为已过期（与 bindState() 同口径），不再漏计 NULL
+            $query->where('b.status', 1)->where(function ($q) use ($now) {
+                $q->whereNull('b.expired_at')->whereOr('b.expired_at', '<=', $now);
+            });
         } elseif ($state === 'revoked') {
             $query->where('b.status', 0)->whereNotNull('b.cert_passed_at');
         }
@@ -554,7 +775,7 @@ class ProfitShopBindRepository
             'stats' => [
                 'pending' => (int)Db::name(self::BIND)->where('status', 0)->whereNull('cert_passed_at')->count(),
                 'active' => (int)Db::name(self::BIND)->where('status', 1)->where(function ($q) use ($now) {
-                    $q->whereNull('expired_at')->whereOr('expired_at', '>', $now);
+                    $q->where('expired_at', '>', $now);
                 })->count(),
                 'apply_waiting' => (int)Db::name(self::APPLY)->where('status', 0)->count(),
             ],
@@ -701,7 +922,10 @@ class ProfitShopBindRepository
         if ($status === 1) {
             if ($certAt === null || $certAt === '') return self::STATE_PENDING;
             $expired = $row['expired_at'] ?? null;
-            if ($expired !== null && $expired !== '' && strtotime((string)$expired) <= time()) {
+            // S3-4（fix wave 2 · E1）：绑定有效期沿用 12 个月（激活时写 expired_at=+12 个月）；
+            // expired_at 为空/无效视为已过期（不再当作永久有效），与列表 bound_count 口径一致。
+            if ($expired === null || $expired === '' || strtotime((string)$expired) === false
+                || strtotime((string)$expired) <= time()) {
                 return self::STATE_EXPIRED;
             }
             return self::STATE_ACTIVE;
@@ -842,7 +1066,7 @@ class ProfitShopBindRepository
         if ($merId <= 0) throw new ValidateException('缺少品牌ID');
         $mer = Db::name(self::MERCHANT)->where('mer_id', $merId)->where('is_del', 0)->find();
         if (!$mer) throw new ValidateException('品牌不存在或已关闭');
-        if ((int)$mer['status'] !== 1) throw new ValidateException('品牌已停用');
+        if ((int)$mer['status'] !== 1) throw new ValidateException('品牌已停用，不能发放或变更推广码');
         return $mer;
     }
 
@@ -872,6 +1096,85 @@ class ProfitShopBindRepository
     {
         if (strlen($phone) < 7) return $phone;
         return substr($phone, 0, 3) . '****' . substr($phone, -4);
+    }
+
+    /** 推广码审计快照（issue / stop 的 before / after） */
+    private function codeAuditSnapshot(array $row): array
+    {
+        return [
+            'code_id' => (int)($row['code_id'] ?? 0),
+            'code' => (string)($row['code'] ?? ''),
+            'mer_id' => (int)($row['mer_id'] ?? 0),
+            'status' => (int)($row['status'] ?? 0),
+            'create_type' => (string)($row['create_type'] ?? self::CODE_CREATE_TYPE),
+            'create_time' => (string)($row['create_time'] ?? ''),
+            'update_time' => (string)($row['update_time'] ?? ''),
+        ];
+    }
+
+    /**
+     * 推广码操作审计：V6WriteSupport::audit('profit.shop_code.' . $action, ...)
+     * best-effort（失败只记日志，不影响业务）；操作人 = 平台管理员（operatorUid 来自 token 上下文）。
+     */
+    private function writeShopCodeAudit(
+        string $action,
+        int $merId,
+        int $operatorUid,
+        array $before,
+        array $after,
+        string $text
+    ): void {
+        try {
+            $admin = [];
+            try {
+                $admin = (array)app('request')->adminInfo();
+            } catch (\Throwable $e) {
+                $admin = [];
+            }
+            $account = (string)($admin['account'] ?? '');
+            $name = (string)($admin['real_name'] ?? '');
+            if ($name === '') $name = $account;
+            $opt = [
+                'source' => AuditCodes::SRC_PLATFORM,
+                'operator' => [
+                    'type' => AuditCodes::OP_PLATFORM_ADMIN,
+                    'id' => $operatorUid,
+                    'account' => $account,
+                    'name' => $name,
+                    'role' => '',
+                    'merchant_id' => 0,
+                ],
+                'result' => AuditCodes::RESULT_OK,
+            ];
+            try {
+                $request = app('request');
+                $opt['ip'] = (string)$request->ip();
+                $opt['ua'] = substr((string)$request->header('user-agent', ''), 0, 255);
+            } catch (\Throwable $e) {
+                // 无请求上下文（CLI）
+            }
+            $targetId = (int)($after['code_id'] ?? ($before['code_id'] ?? 0));
+            $targetSn = (string)($after['code'] ?? ($before['code'] ?? ''));
+            V6WriteSupport::audit(
+                'profit.shop_code.' . $action,
+                [
+                    'target' => ['type' => 'profit_shop_code', 'id' => $targetId, 'sn' => $targetSn],
+                    'before' => $before,
+                    'after' => $after,
+                    'merchant_id' => $merId,
+                    'module' => 'shop_code',
+                    'action' => $action,
+                    'remark' => mb_substr(trim($text), 0, 255),
+                ],
+                $opt,
+                ['domain' => 'profit', 'module' => 'shop_code', 'action' => $action]
+            );
+        } catch (\Throwable $e) {
+            try {
+                Log::error('[profit.shop_code] audit fail op=' . $action . ': ' . $e->getMessage());
+            } catch (\Throwable $ignore) {
+            }
+        }
     }
 
     /** 非后台操作留痕（扫码/生效/生成码）：写 op log 的 module=profit_shop_bind，operator=system */

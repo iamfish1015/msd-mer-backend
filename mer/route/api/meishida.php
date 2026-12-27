@@ -693,11 +693,14 @@ Route::group('meishida/role-apply', function () {
     Route::post('submit', [app\controller\api\meishida\RoleApplyController::class, 'submit']);
 })->middleware(UserTokenMiddleware::class);
 
-// 阶段2 分润（小程序商户端：利润流水/汇总/规则只读）
+// 阶段2 分润（小程序商户端）· 2026-12-27 fix wave 1（W1-H）：
+//   旧引擎口径读接口 summary / orders / rule（20-80 等旧规则）→ HTTP 410 + code=RULE_RETIRED；
+//   保留 live 读接口：mine（角色收益流水）/ settle-summary（我的页摘要，统一口径）。
+//   两线固定方案读 /m6/api/profit/line/list。
 Route::group('meishida/profit', function () {
-    Route::get('summary', [app\controller\api\meishida\ProfitController::class, 'summary']);
-    Route::get('orders', [app\controller\api\meishida\ProfitController::class, 'orders']);
-    Route::get('rule', [app\controller\api\meishida\ProfitController::class, 'rule']);
+    Route::get('summary', function () { return \app\common\services\v6\V6RuleRetired::resp('merchant'); });
+    Route::get('orders', function () { return \app\common\services\v6\V6RuleRetired::resp('merchant'); });
+    Route::get('rule', function () { return \app\common\services\v6\V6RuleRetired::resp('merchant'); });
     Route::get('mine', [app\controller\api\meishida\ProfitController::class, 'mine']);
     // 2026-12-25：我的页「待结算/分润」摘要（统一口径，只读本人；分销员+供货方）
     Route::get('settle-summary', [app\controller\api\meishida\ProfitController::class, 'settleSummary']);

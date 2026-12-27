@@ -299,7 +299,7 @@ class V6MerchantProductPublishService
                 ? 'audit_disabled'
                 : (!$pendingSupportedNow ? 'pending_not_supported' : 'no_effective_version');
         }
-        $out = Db::transaction(function () use ($uid, $repo, $repoPayload, $merId, $adminId, $productId, $operator, $payload, $identity, $costPendingFull, $costPendingReason, $buildMeta) {
+        $out = Db::transaction(function () use ($uid, $repo, $repoPayload, $merId, $adminId, $productId, $operator, $payload, $identity, $costPendingFull, $costPendingReason, $buildMeta, $before) {
             try {
                 $res = $repo->updateProduct($uid, $productId, $repoPayload);
             } catch (ValidateException $e) {
@@ -346,7 +346,13 @@ class V6MerchantProductPublishService
                 'product.merchant.update',
                 [
                     'target' => ['type' => 'product', 'id' => $productId, 'sn' => (string)($read['product']['bar_code'] ?? '')],
-                    'before' => (array)($GLOBALS['__noop'] ?? []),
+                    'before' => [
+                        'store_name' => (string)($before['product']['store_name'] ?? ''),
+                        'cate_id' => (int)($before['product']['cate_id'] ?? 0),
+                        'cate_code' => (string)($before['product']['cate_code'] ?? ''),
+                        'sku_count' => (int)($before['sku_count'] ?? 0),
+                        'tier_count' => (int)($before['tier_count'] ?? 0),
+                    ],
                     'after' => [
                         'store_name' => (string)($read['product']['store_name'] ?? ''),
                         'cate_id' => (int)($read['product']['cate_id'] ?? 0),
@@ -1094,7 +1100,8 @@ class V6MerchantProductPublishService
                 $costChanged = true;
                 if ($useCostPending) {
                     $pendingSkuCosts[$r['name']] = $r['cost_new'];
-                    $r['cost_db'] = $fallbackOldCost > 0 ? $fallbackOldCost : $r['cost_new'];
+                    // 2026-12-27 评审修复：审核期间新规格沿用旧供货价；旧供货价为 0 时写 0，不得把新供货价直接落库生效
+                    $r['cost_db'] = $fallbackOldCost > 0 ? $fallbackOldCost : 0.0;
                 }
             } elseif (abs((float)$r['cost_new'] - (float)$r['cost_old']) > 0.0001) {
                 $costChanged = true;
@@ -1239,10 +1246,30 @@ class V6MerchantProductPublishService
             foreach ($rows as $r) {
                 if ((string)$r['name'] !== '') $keepNames[(string)$r['name']] = true;
             }
+            // 2026-12-27 评审修复：规格改名时待审供货价随 value_id 迁移到新规格名，不再被静默丢弃
+            $renamePending = [];
+            foreach ($rows as $r) {
+                $vid = (int)$r['value_id'];
+                if ($vid <= 0) continue;
+                foreach ($skuRows as $sr) {
+                    if ((int)$sr['value_id'] !== $vid) continue;
+                    $oldName = (string)($sr['sku'] ?? '');
+                    $newName = (string)$r['name'];
+                    if ($oldName !== '' && $oldName !== $newName && !isset($keepNames[$oldName]) && $newName !== '') {
+                        $renamePending[$oldName] = $newName;
+                    }
+                    break;
+                }
+            }
             if (!empty($pendingCur[ProductMaterialPendingService::SKU_COST_KEY]) && is_array($pendingCur[ProductMaterialPendingService::SKU_COST_KEY])) {
                 $cleanPendingCost = [];
                 foreach ($pendingCur[ProductMaterialPendingService::SKU_COST_KEY] as $pk => $pv) {
-                    if (isset($keepNames[(string)$pk])) $cleanPendingCost[(string)$pk] = $pv;
+                    $pk = (string)$pk;
+                    if (isset($keepNames[$pk])) {
+                        $cleanPendingCost[$pk] = $pv;
+                    } elseif (isset($renamePending[$pk]) && !isset($cleanPendingCost[$renamePending[$pk]])) {
+                        $cleanPendingCost[$renamePending[$pk]] = $pv;
+                    }
                 }
                 if ($cleanPendingCost) $pendingCur[ProductMaterialPendingService::SKU_COST_KEY] = $cleanPendingCost;
                 else unset($pendingCur[ProductMaterialPendingService::SKU_COST_KEY]);
@@ -1270,6 +1297,20 @@ class V6MerchantProductPublishService
                 if ($pendingOnlyCost && (int)($extRow['audit_status'] ?? 0) === self::AUDIT_PENDING) {
                     $extPatch['audit_status'] = self::AUDIT_APPROVED;
                     $extPatch['reject_reason'] = '';
+                    // 2026-12-27 评审修复：待审被清空并自动恢复「已通过」必须留审计可追溯
+                    V6WriteSupport::audit(
+                        'product.cost_pending.withdraw',
+                        [
+                            'target' => ['type' => 'product', 'id' => $pid, 'sn' => ''],
+                            'before' => ['audit_status' => self::AUDIT_PENDING, 'pending_payload' => (string)($extRow['pending_payload'] ?? '')],
+                            'after' => ['audit_status' => self::AUDIT_APPROVED, 'pending_payload' => ''],
+                            'merchant_id' => $merId,
+                            'remark' => '规格删减导致供货价待审项清空，撤回待审并恢复已通过',
+                        ],
+                        array_merge(V6WriteSupport::requestMeta(), ['operator' => $operator, 'source' => 'merchant']),
+                        ['domain' => 'product', 'module' => 'product', 'action' => 'cost_withdraw'],
+                        true
+                    );
                 }
                 Db::name('meishida_product_ext')->where('product_id', $pid)->update($extPatch);
             }
@@ -2294,6 +2335,13 @@ class V6MerchantProductPublishService
             } elseif (SkuUnitService::tooLong($singleIn['box_spec'], SkuUnitService::BOX_SPEC_MAX)) {
                 $errors[] = ['field' => 'skus[0].box_spec', 'name' => '包装规格不能超过 ' . SkuUnitService::BOX_SPEC_MAX . ' 个字符'];
             }
+            // 单规格图与多规格同口径：接受调用方显式传入，校验后落库；空串保持历史兼容
+            $singleImage = ProductPublishGuardService::normalizeImageValue($singleIn['image'] ?? '');
+            if (mb_strlen($singleImage) > 128) {
+                $errors[] = ['field' => 'skus[0].image', 'name' => '规格图片地址不能超过 128 个字符'];
+            } elseif ($singleImage !== '' && !preg_match('#^(https?://|/)#i', $singleImage)) {
+                $errors[] = ['field' => 'skus[0].image', 'name' => '规格图片地址必须是 http(s) 或站内路径'];
+            }
             $skuRow = [
                 'detail' => [],
                 'price' => (float)$price,
@@ -2302,7 +2350,7 @@ class V6MerchantProductPublishService
                 'stock' => (int)$stock,
                 'is_show' => 1,
                 'is_default_select' => 1,
-                'image' => '',
+                'image' => $singleImage,
                 'bar_code' => trim((string)($payload['bar_code'] ?? '')),
                 'value_id' => (int)($singleIn['value_id'] ?? 0),
             ];

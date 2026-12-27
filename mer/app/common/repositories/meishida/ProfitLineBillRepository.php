@@ -23,7 +23,7 @@ class ProfitLineBillRepository
     }
 
     public const STATUS_TEXT = [1 => '待结算', 2 => '已结算', 3 => '已冲正'];
-    public const RULE_MODE_TEXT = ['new' => '合作线', 'legacy' => '旧规则'];
+    public const RULE_MODE_TEXT = ['lines' => '两线', 'new' => '历史快照', 'legacy' => '历史快照'];
 
     // ==================================================================
     // 基础查询（快照）
@@ -36,7 +36,7 @@ class ProfitLineBillRepository
     private function baseQuery(array $filters, array $scope)
     {
         $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')
-            ->whereIn('p.rule_mode', ['legacy', 'new']);
+            ->whereIn('p.rule_mode', ['legacy', 'new', 'lines']);
         $merchantScope = !empty($scope['merchant_scope']);
         if ($merchantScope) {
             $q->where('p.mer_id', (int)$scope['mer_id']);
@@ -82,9 +82,18 @@ class ProfitLineBillRepository
         }
         $source = (string)($filters['source'] ?? 'all');
         if ($source === 'line') {
-            $q->where('p.rule_mode', 'new')->where('p.line_status', ProfitLineRules::LINE_STATUS_MATCHED);
+            $q->where(function ($w) {
+                $w->where('p.rule_mode', 'new')->where('p.line_status', ProfitLineRules::LINE_STATUS_MATCHED);
+            });
         } elseif ($source === 'natural') {
-            $q->where('p.rule_mode', 'new')->where('p.line_status', ProfitLineRules::LINE_STATUS_NATURAL);
+            $q->where(function ($w) {
+                $w->where('p.rule_mode', 'lines')->where('p.line_status', ProfitLineRules::LINE_STATUS_NATURAL)
+                    ->whereOr(function ($w2) {
+                        $w2->where('p.rule_mode', 'new')->where('p.line_status', ProfitLineRules::LINE_STATUS_NATURAL);
+                    });
+            });
+        } elseif ($source === 'alliance') {
+            $q->where('p.profit_line', 'alliance');
         } elseif ($source === 'legacy') {
             $q->where('p.rule_mode', 'legacy')->where('p.line_status', ProfitLineRules::LINE_STATUS_LEGACY_SALESMAN);
         } elseif ($source === 'legacy_natural') {
@@ -216,7 +225,10 @@ class ProfitLineBillRepository
             'merchant_rate' => ProfitLineRules::rateNum($p['merchant_rate'] ?? 0),
             'merchant_gross' => $mGross,
             'rule_mode' => (string)($p['rule_mode'] ?? ''),
-            'rule_mode_text' => self::RULE_MODE_TEXT[$p['rule_mode'] ?? ''] ?? '',
+            'rule_mode_text' => ((string)($p['rule_mode'] ?? '') === 'lines')
+                ? (((string)($p['profit_line'] ?? '') === 'alliance') ? '联盟内单' : '自然单')
+                : (self::RULE_MODE_TEXT[$p['rule_mode'] ?? ''] ?? '历史快照'),
+            'profit_line' => (string)($p['profit_line'] ?? ''),
             'distributor_uid' => (int)($p['distributor_uid'] ?? 0),
             'distributor_name' => (string)($p['distributor_name'] ?? ''),
             'status' => $status,
@@ -269,7 +281,7 @@ class ProfitLineBillRepository
         $testHidden = false;
         if (!$includeTest) {
             try {
-                $tq = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')->whereIn('p.rule_mode', ['legacy', 'new'])->where('p.is_test', 1);
+                $tq = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')->whereIn('p.rule_mode', ['legacy', 'new', 'lines'])->where('p.is_test', 1);
                 if (!empty($scope['merchant_scope'])) {
                     $tq->where('p.mer_id', (int)$scope['mer_id']);
                 } elseif (!empty($filters['mer_id'])) {
@@ -410,7 +422,7 @@ class ProfitLineBillRepository
         if ($orderId <= 0) {
             throw ProfitLineException::fail('V4_PARAM_INVALID', '缺少 order_id', 400, [], 'order_id');
         }
-        $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->where('order_id', $orderId)->whereIn('rule_mode', ['legacy', 'new']);
+        $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->where('order_id', $orderId)->whereIn('rule_mode', ['legacy', 'new', 'lines']);
         if (!empty($scope['merchant_scope'])) {
             $q->where('mer_id', (int)$scope['mer_id']);
         }
@@ -549,7 +561,7 @@ class ProfitLineBillRepository
         ProfitLineAuth::assertAdmin($admin, 'pendingLst');
         $page = max(1, $page);
         $limit = max(1, min(100, $limit));
-        $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')->whereIn('p.rule_mode', ['legacy', 'new'])
+        $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')->whereIn('p.rule_mode', ['legacy', 'new', 'lines'])
             ->where('p.pending_verify', 1)->where('p.is_test', 0);
         if (!empty($filters['mer_id'])) {
             $q->where('p.mer_id', (int)$filters['mer_id']);
@@ -623,7 +635,7 @@ class ProfitLineBillRepository
         }
         $counts = ['line_missing' => 0, 'distributor_not_bound' => 0, 'negative_profit' => 0];
         try {
-            $cq = Db::name(ProfitLineRepository::ORDER_PROFIT)->whereIn('rule_mode', ['legacy', 'new'])
+            $cq = Db::name(ProfitLineRepository::ORDER_PROFIT)->whereIn('rule_mode', ['legacy', 'new', 'lines'])
                 ->where('pending_verify', 1)->where('pending_verify_handled', 0)->where('is_test', 0);
             if (!empty($filters['mer_id'])) {
                 $cq->where('mer_id', (int)$filters['mer_id']);
@@ -653,7 +665,7 @@ class ProfitLineBillRepository
         if (!in_array($action, ['confirm', 'ignore'], true)) {
             throw ProfitLineException::fail('V4_PARAM_INVALID', 'action 只能为 confirm（确认按自然单）或 ignore（忽略）', 400, [], 'action');
         }
-        $row = Db::name(ProfitLineRepository::ORDER_PROFIT)->where('order_id', $orderId)->whereIn('rule_mode', ['legacy', 'new'])->find();
+        $row = Db::name(ProfitLineRepository::ORDER_PROFIT)->where('order_id', $orderId)->whereIn('rule_mode', ['legacy', 'new', 'lines'])->find();
         if (!$row) {
             throw ProfitLineException::fail('V4_PENDING_NOT_FOUND', '待核对订单不存在', 404, ['order_id' => $orderId]);
         }
@@ -762,7 +774,7 @@ class ProfitLineBillRepository
             throw ProfitLineException::fail('V4_APPEAL_INVALID', '请填写申诉内容', 400, [], 'content');
         }
         $snap = Db::name(ProfitLineRepository::ORDER_PROFIT)->where('order_id', $orderId)->where('mer_id', $merId)
-            ->whereIn('rule_mode', ['legacy', 'new'])->find();
+            ->whereIn('rule_mode', ['legacy', 'new', 'lines'])->find();
         if (!$snap) {
             throw ProfitLineException::fail('V4_APPEAL_INVALID', '订单不存在或不属于本店', 400, [], 'order_id');
         }
@@ -959,7 +971,7 @@ class ProfitLineBillRepository
         $page = max(1, $page);
         $limit = max(1, min(100, $limit));
         $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')
-            ->whereIn('p.rule_mode', ['legacy', 'new'])->where('p.distributor_uid', $uid)->where('p.is_test', 0);
+            ->whereIn('p.rule_mode', ['legacy', 'new', 'lines'])->where('p.distributor_uid', $uid)->where('p.is_test', 0);
         $this->applyDateFilters($q, $filters);
         $count = (int)(clone $q)->count();
         $rows = $q->order('p.order_id desc')->page($page, $limit)->select()->toArray();
@@ -1004,7 +1016,7 @@ class ProfitLineBillRepository
             throw ProfitLineException::fail('V4_FORBIDDEN', '请先登录', 403);
         }
         $q = Db::name(ProfitLineRepository::ORDER_PROFIT)->alias('p')
-            ->whereIn('p.rule_mode', ['legacy', 'new'])->where('p.distributor_uid', $uid)->where('p.is_test', 0);
+            ->whereIn('p.rule_mode', ['legacy', 'new', 'lines'])->where('p.distributor_uid', $uid)->where('p.is_test', 0);
         $this->applyDateFilters($q, $filters);
         $rows = $q->order('p.order_id desc')->select()->toArray();
         $sum = ['month' => (string)($filters['month'] ?? date('Y-m')), 'order_count' => 0, 'distributor_fee_total' => 0.0, 'profit_total' => 0.0, 'pending_count' => 0];

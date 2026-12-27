@@ -28,6 +28,7 @@ namespace app\common\services\pay;
 
 use app\common\repositories\meishida\MeishidaPayAlertRepository;
 use app\common\repositories\meishida\ProfitCalcRepository;
+use app\common\repositories\meishida\ProfitRefundReversalRepository;
 use think\facade\Db;
 use think\facade\Log;
 use think\exception\ValidateException;
@@ -641,7 +642,18 @@ class B2bRefundService
     {
         /** @var ProfitCalcRepository $repo */
         $repo = app()->make(ProfitCalcRepository::class);
-        return $repo->reverse(20);
+        $out = $repo->reverse(20);
+        // 两线快照（calc_version='lines'）：旧整单冲正已跳过，这里补跑按 distribute_json.items 的逐行等比例回冲（幂等）
+        try {
+            /** @var ProfitRefundReversalRepository $rev */
+            $rev = app()->make(ProfitRefundReversalRepository::class);
+            if ($rev->enabled()) {
+                $out['lines'] = $rev->scan(20, ProfitRefundReversalRepository::SRC_CRON);
+            }
+        } catch (\Throwable $e) {
+            Log::error('[msd:b2b refund] 两线快照回冲失败 err=' . $e->getMessage());
+        }
+        return $out;
     }
 
     // =====================================================================

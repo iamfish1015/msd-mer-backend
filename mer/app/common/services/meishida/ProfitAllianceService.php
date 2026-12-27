@@ -26,8 +26,8 @@ use think\facade\Db;
 
 class ProfitAllianceService
 {
-    /** 口径版本（改公式/边界必须升版本） */
-    public const RULE_VERSION = 'alliance_v2.1';
+    /** 口径版本（2026-12-27 分润两线：固定比例，不再可改） */
+    public const RULE_VERSION = 'two_line.20261227';
 
     /** 平台基准比例（散客平台比例 90%）：平台 = 90 − 绑定比例 */
     public const BASE_PLATFORM_RATE = 90.0;
@@ -444,56 +444,37 @@ class ProfitAllianceService
     // 比例配置（平台可改；商户只读）
     // ==================================================================
 
-    /** 当前生效比例 + 公式 + 边界 + 配置回读（漂移检测） */
+    /**
+     * 当前生效比例（2026-12-27 分润两线 · fix wave 1 W1-H）：
+     * 固定口径：平台 40% / 绑定商户 50% / 成交商户 10%（自店 = 50% + 10% = 60%）；
+     * 唯一来源 ProfitAssignRules 常量；不再读取 split.alliance_* 可改配置，
+     * 不再下发旧公式「平台 = 90 − 绑定比例」/ suggest_range / hard_range / stored 回读。
+     * 保留旧键名（bind_rate / platform_rate / deal_rate / sum / formula / rule_version）
+     * 以兼容既有读接口消费方（v5 Alliance.vue 等）；editable_by 恒为 nobody。
+     */
     public function rate(): array
     {
-        $keys = [self::CFG_BIND, self::CFG_PLATFORM, self::CFG_DEAL];
-        $rows = $this->repo->configRows($keys);
-        $degraded = [];
-        foreach ($keys as $k) {
-            if (!isset($rows[$k]) || trim((string)$rows[$k]['value']) === '') {
-                $degraded[] = 'config.missing:' . $k;
-            }
-        }
-        $bindRaw = isset($rows[self::CFG_BIND]) ? (float)$rows[self::CFG_BIND]['value'] : self::ratePlan(50.0)['bind_rate'];
-        if ($bindRaw < self::HARD_MIN) {
-            $bindRaw = self::HARD_MIN;
-            $degraded[] = 'config.clamped:bind_rate';
-        }
-        if ($bindRaw > self::HARD_MAX) {
-            $bindRaw = self::HARD_MAX;
-            $degraded[] = 'config.clamped:bind_rate';
-        }
-        $plan = self::ratePlan($bindRaw);
-
-        // 配置里另外两个键若与公式不一致 → 显式降级（写接口会同步三键，历史漂移不静默）
-        $storedPlatform = isset($rows[self::CFG_PLATFORM]) ? round((float)$rows[self::CFG_PLATFORM]['value'], 2) : null;
-        $storedDeal = isset($rows[self::CFG_DEAL]) ? round((float)$rows[self::CFG_DEAL]['value'], 2) : null;
-        if ($storedPlatform !== null && abs($storedPlatform - $plan['platform_rate']) > 0.0001) {
-            $degraded[] = 'config.drift:platform_rate(' . number_format($storedPlatform, 2, '.', '') . '<>'
-                . number_format($plan['platform_rate'], 2, '.', '') . ')';
-        }
-        if ($storedDeal !== null && abs($storedDeal - $plan['deal_rate']) > 0.0001) {
-            $degraded[] = 'config.drift:deal_rate';
-        }
-
-        return array_merge($plan, [
-            'suggest_range' => [self::SUGGEST_MIN, self::SUGGEST_MAX],
-            'hard_range' => [self::HARD_MIN, self::HARD_MAX],
-            'in_suggest_range' => self::inSuggestRange($plan['bind_rate']),
-            'stored' => [
-                'bind_rate' => isset($rows[self::CFG_BIND]) ? (float)$rows[self::CFG_BIND]['value'] : null,
-                'platform_rate' => $storedPlatform,
-                'deal_rate' => $storedDeal,
-                'update_time' => (string)($rows[self::CFG_BIND]['update_time'] ?? ''),
-                'operator_id' => (int)($rows[self::CFG_BIND]['operator_id'] ?? 0),
-            ],
-            'editable_by' => 'platform_only',
+        $platform = (float)\app\common\repositories\meishida\ProfitAssignRules::PLATFORM_RATE;
+        $bind = (float)\app\common\repositories\meishida\ProfitAssignRules::ALLIANCE_BIND_RATE;
+        $deal = (float)\app\common\repositories\meishida\ProfitAssignRules::ALLIANCE_DEAL_RATE;
+        return [
+            'bind_rate' => $bind,
+            'platform_rate' => $platform,
+            'deal_rate' => $deal,
+            'self_store_rate' => round($bind + $deal, 2),
+            'sum' => round($bind + $platform + $deal, 2),
+            'formula' => '固定两线：平台 40% / 绑定商户 50% / 成交商户 10%（自店 60%）；不可修改',
+            'rule_version' => self::RULE_VERSION,
+            'suggest_range' => null,
+            'hard_range' => null,
+            'in_suggest_range' => null,
+            'stored' => null,
+            'editable_by' => 'nobody',
             'merchant_editable' => false,
             'effective_scope' => 'new_orders_only',
-            'note' => '新单按新比例；已成交订单按 rate_snapshot 结算，不追溯',
-            'degraded' => $degraded,
-        ]);
+            'note' => '联盟内单固定比例（平台 40 / 绑定商户 50 / 成交商户 10；自店 60），不再读取可改配置',
+            'degraded' => [],
+        ];
     }
 
     /**

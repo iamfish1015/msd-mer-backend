@@ -22,6 +22,7 @@
 
 namespace app\common\services\v6\finance;
 
+use app\common\repositories\meishida\ProfitTwoLinePlan;
 use app\common\services\v6write\V6WriteException;
 use app\common\services\v6write\V6WriteSupport;
 use think\facade\Db;
@@ -695,85 +696,35 @@ class V6ProfitChangeService
     // 八、合作线总览（商户端页面真数据：方案 + 生效线 + 进行中变更单）
     // ==================================================================
 
+    /**
+     * 商户端「我的分润方案」（GET /m6/api/profit/line/list）—— 2026-12-27 分润两线（Task 7）。
+     * 只下发新口径：plan.natural = {platform_rate:40, mid_rate:50, merchant_rate:10, has_assign}
+     * + plan.alliance（40/50/10、自店 60）；lines 恒为 []（旧合作线不再下发/展示）；
+     * pending_change 恒为 null；limits 只保留分润设置合计上限 50%。
+     */
     public function lineList(int $merId): array
     {
         if ($merId <= 0) {
             throw new V6WriteException(401, 'UNAUTHORIZED', '未登录或登录已过期');
         }
-        $degraded = [];
-        $detail = [];
-        $plan = null;
-        $lines = [];
-        try {
-            $p = Db::name(self::T_PLAN)->where('mer_id', $merId)->find();
-            if ($p) {
-                $plan = [
-                    'mer_id' => (int)$p['mer_id'],
-                    'mode' => (string)$p['mode'],
-                    'mode_text' => (string)$p['mode'] === 'legacy' ? '旧规则' : '合作线模型',
-                    'base_platform_rate' => V6FinanceSupport::pct($p['base_platform_rate']),
-                    // 自然单：平台=base_platform_rate，职人 0，商户=剩余
-                    'natural' => [
-                        'platform_rate' => V6FinanceSupport::pct($p['base_platform_rate']),
-                        'distributor_rate' => '0.00',
-                        'merchant_rate' => V6FinanceSupport::pct(100.0 - (float)$p['base_platform_rate']),
-                    ],
-                    'confirmed_at' => V6FinanceSupport::ts($p['confirmed_at'] ?? null),
-                    'update_time' => V6FinanceSupport::ts($p['update_time'] ?? null),
-                ];
-            }
-        } catch (\Throwable $e) {
-            $degraded[] = 'profit.line.plan_unavailable';
-            $detail['profit.line.plan_unavailable'] = '分润方案表（eb_meishida_profit_plan）不可用';
-        }
-        try {
-            $rows = Db::name(self::T_LINE)->where('mer_id', $merId)->where('status', 1)
-                ->order('line_id asc')->select()->toArray();
-            foreach ((array)$rows as $r) {
-                $lines[] = [
-                    'line_id' => (int)$r['line_id'],
-                    'distributor_uid' => (int)$r['distributor_uid'],
-                    'distributor_name' => V6FinanceSupport::strOrNull($r['distributor_name'] ?? ''),
-                    'platform_rate' => V6FinanceSupport::pct($r['platform_rate']),
-                    'distributor_rate' => V6FinanceSupport::pct($r['distributor_rate']),
-                    'merchant_rate' => V6FinanceSupport::pct($r['merchant_rate']),
-                    'status' => (int)$r['status'],
-                    'effective_time' => V6FinanceSupport::ts($r['effective_time'] ?? null),
-                    'update_time' => V6FinanceSupport::ts($r['update_time'] ?? null),
-                ];
-            }
-        } catch (\Throwable $e) {
-            $degraded[] = 'profit.line.unavailable';
-            $detail['profit.line.unavailable'] = '合作线表（eb_meishida_profit_line）不可用';
-        }
-        $pending = null;
-        try {
-            $c = Db::name(self::T_CHANGE)->where('mer_id', $merId)->whereIn('status', [self::ST_DRAFT, self::ST_PENDING])
-                ->order('change_id', 'desc')->find();
-            if ($c) {
-                $pending = $this->changeView($c);
-            }
-        } catch (\Throwable $e) {
-            $degraded[] = 'profit.change.v6_unavailable';
-            $detail['profit.change.v6_unavailable'] = 'V6 变更单表（eb_meishida_profit_change）不可用，请先执行 01 DDL';
-        }
         $data = [
             'mer_id' => $merId,
-            'plan' => $plan,
-            'lines' => $lines,
-            'line_count' => count($lines),
-            'pending_change' => $pending,
-            'limits' => [
-                'platform_rate_max' => $this->fmtRate(self::RATE_PLATFORM_MAX),
-                'distributor_rate_max' => $this->fmtRate(self::RATE_DISTRIBUTOR_MAX),
-                'merchant_rate_min' => $this->fmtRate(self::RATE_MERCHANT_MIN),
-                'total_rate_max' => $this->fmtRate(self::RATE_TOTAL_MAX),
+            'plan' => [
+                'mer_id' => $merId,
+                'mode' => ProfitTwoLinePlan::MODE,
+                'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+                'natural' => ProfitTwoLinePlan::natural($merId),
+                'alliance' => ProfitTwoLinePlan::alliance(),
+                'confirmed_at' => null,
+                'update_time' => null,
             ],
-            'caliber' => V6FinanceSupport::profitCaliber([
-                'profit_line' => 'eb_meishida_profit_line（生效态，status=1）',
-            ]),
+            'lines' => [],
+            'line_count' => 0,
+            'pending_change' => null,
+            'limits' => ProfitTwoLinePlan::limits(),
+            'caliber' => ProfitTwoLinePlan::caliber(),
         ];
-        return $this->ok($data, $degraded, $detail);
+        return $this->ok($data, [], []);
     }
 
     // ==================================================================

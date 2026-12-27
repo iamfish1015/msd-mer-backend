@@ -8,6 +8,11 @@
 // |   3) 平台角色属于内部账，不入个人收益账户；
 // |   4) 省/市合伙人按 region_partner 绑定的 uid；分销员按 invite_bind.staff_uid；
 // |      服务商/团长暂无绑定表，先记 uid=0 待归属，不丢账。
+// |   5) 2026-12-27 Task 5（分润两线）：calc_version=lines 快照的 distribute_json.items[] 已带
+// |      role_key + uid + cents/amount → 直接按 uid + role_key 入账（不走 resolveUidDetail / 旧兼身份守卫）；
+// |      alliance 的 bind_merchant/deal_merchant 是商户段（无 uid）不入个人账户；无 uid 行跳过；
+// |      幂等 = biz_scope + role_key + uid（eb_meishida_role_income_log.uk_biz_role_uid）。
+// |      旧快照（行列表 / v4 汇总）保持原逻辑不变。
 // +----------------------------------------------------------------------
 
 namespace app\common\repositories\meishida;
@@ -167,6 +172,10 @@ class RoleIncomeRepository
                 $result['skipped']++;
                 continue;
             }
+            // Task 5（2026-12-27）：两线快照（calc_version=lines）→ distribute_json 为对象结构
+            // {calc_version, profit_line, items[]{role_key,uid,name,ratio,cents,amount,bind_mode}, platform, merchant, degraded}
+            // 旧快照（行列表 / v4 汇总）保持走下方原逻辑，完全不变。
+            $linesShape = (($dist['calc_version'] ?? '') === 'lines') && isset($dist['items']) && is_array($dist['items']);
             $result['orders']++;
             $orderId = (int)$row['order_id'];
             // 业务单号：订单分润的正常业务键是 order:{订单ID}；
@@ -179,6 +188,60 @@ class RoleIncomeRepository
             // B 方案（2026-12-12）：先解析本单全部候选收益（角色 -> 收益人 uid），
             // 同一 uid 命中多角色时按优先级取一；入账前统一过 IdentityConflictGuard 判重。
             $candidates = [];
+            if ($linesShape) {
+                // 两线新快照：items[] 每行 = 一个分润设置/自动归因段，收益人 uid 已在快照内确定 → 直接按 uid + role_key 入账，
+                // 不再走 resolveUidDetail 反查；逐行独立入账（同 role_key 多对象不同 uid、同 uid 多角色均可），
+                // 幂等键 = biz_scope + role_key + uid（uk_biz_role_uid）。
+                // · alliance（联盟内单）items 为 bind_merchant / deal_merchant 商户段（带 mer_id、无 uid），不是个人收益 → 不入个人账户；
+                // · 平台段在 platform 汇总字段里（不在 items）；无 uid / uid<=0 的行一律跳过，不记 uid=0 待归属；
+                // · 不走 IdentityConflictGuard：快照 uid 是分润设置/归因的直接结果（不是反查猜测），
+                //   旧「一单一条」守卫会误吞同 uid 多角色 / 同角色多对象的合法分润行。
+                $profitLine = (string)($dist['profit_line'] ?? 'natural');
+                if ($profitLine === 'alliance') {
+                    $result['skipped']++;
+                    continue;
+                }
+                $roleNameMap = [];
+                try {
+                    $roleNameMap = (array)Db::name('meishida_profit_role_type')->column('role_name', 'role_key');
+                } catch (\Throwable $e) {
+                    $roleNameMap = [];
+                }
+                // W1-B 兜底：即使历史/异常快照里出现同 role_key+uid 多行，先按 role_key+uid 聚合金额再入账
+                // （与结算聚合、退款 linesLegs 合并口径一致，避免唯一键吞行/冲正倒挂）。
+                $agg = [];
+                foreach ($dist['items'] as $item) {
+                    if (!is_array($item)) continue;
+                    $roleKey = (string)($item['role_key'] ?? '');
+                    if ($roleKey === '' || $roleKey === self::PLATFORM) continue;
+                    if (in_array($roleKey, ['merchant', 'bind_merchant', 'deal_merchant'], true)) continue;
+                    $uid = (int)($item['uid'] ?? 0);
+                    if ($uid <= 0) continue;
+                    $cents = isset($item['cents'])
+                        ? (int)$item['cents']
+                        : (int)round(((float)($item['amount'] ?? 0)) * 100);
+                    if ($cents <= 0) continue;
+                    $k = $roleKey . '|' . $uid;
+                    if (!isset($agg[$k])) {
+                        $agg[$k] = ['role_key' => $roleKey, 'uid' => $uid, 'cents' => 0];
+                    }
+                    $agg[$k]['cents'] += $cents;
+                }
+                foreach ($agg as $a) {
+                    $roleKey = (string)$a['role_key'];
+                    $uid = (int)$a['uid'];
+                    $candidates[] = [
+                        'role_key' => $roleKey,
+                        'role_name' => (string)($roleNameMap[$roleKey]
+                            ?? (ProfitRuleRepository::ROLE_NAMES[$roleKey] ?? $roleKey)),
+                        'amount' => round(((int)$a['cents']) / 100, 2),
+                        'uid' => $uid,
+                        'assign_source' => 'lines_snapshot',
+                        'assign_reason' => '两线快照指定收益人',
+                        'lines_shape' => true,
+                    ];
+                }
+            } else {
             foreach ($dist as $item) {
                 if (!is_array($item)) continue;
                 $roleKey = (string)($item['role_key'] ?? '');
@@ -201,6 +264,7 @@ class RoleIncomeRepository
                     'assign_reason' => (string)$resolved['reason'],
                 ];
             }
+            }
             // 同一 uid 在本单命中的平台角色（同批候选 + 订单归因潜在角色），用于优先级取一
             $uidRoles = [];
             foreach ($candidates as $candidate) {
@@ -217,9 +281,16 @@ class RoleIncomeRepository
                 $roleName = (string)$candidate['role_name'];
                 $amount = (float)$candidate['amount'];
                 $uid = (int)$candidate['uid'];
+                $isLinesCandidate = !empty($candidate['lines_shape']);
                 $assignReason = (string)($candidate['assign_reason'] ?? '未绑定');
-                $exists = Db::name(self::LOG)->where('biz_scope', $bizScope)
-                    ->where('role_key', $roleKey)->where('source_type', 'profit')->find();
+                // 幂等：旧快照沿用 biz_scope + role_key（历史口径不变）；
+                // 两线快照按 biz_scope + role_key + uid（同单同角色可指向不同 uid，唯一键 uk_biz_role_uid 同步含 uid）
+                $existsQuery = Db::name(self::LOG)->where('biz_scope', $bizScope)
+                    ->where('role_key', $roleKey)->where('source_type', 'profit');
+                if ($isLinesCandidate) {
+                    $existsQuery->where('uid', $uid);
+                }
+                $exists = $existsQuery->find();
                 if ($exists) {
                     $result['skipped']++;
                     continue;
@@ -227,7 +298,8 @@ class RoleIncomeRepository
 
                 // 兼身份单笔禁双拿：商户侧自拿 / 提成优先 / 同单多角色优先级 / 一单一条
                 // uid=0（待归属）保持原逻辑不做判定；守卫异常自动降级放行。
-                if ($uid > 0) {
+                // 两线快照（lines_shape）不走旧守卫：收益人由分润设置/归因直接写入快照，逐行都是应发。
+                if ($uid > 0 && !$isLinesCandidate) {
                     $decision = $guard->judge($uid, (int)$row['order_id'], (int)$row['mer_id'],
                         IdentityConflictGuard::T_PLATFORM . ':' . $roleKey, [
                             'siblings' => array_values(array_unique($uidRoles[$uid] ?? [])),
@@ -241,7 +313,7 @@ class RoleIncomeRepository
                 }
                 $now = date('Y-m-d H:i:s');
                 try {
-                    Db::transaction(function () use ($row, $bizScope, $roleKey, $roleName, $amount, $uid, $assignReason, $now) {
+                    Db::transaction(function () use ($row, $bizScope, $roleKey, $roleName, $amount, $uid, $assignReason, $now, $isLinesCandidate) {
                         Db::name(self::LOG)->insert([
                             'uid' => $uid,
                             'role_key' => $roleKey,
@@ -255,10 +327,12 @@ class RoleIncomeRepository
                             'batch_no' => (string)$row['batch_no'],
                             'mer_id' => (int)$row['mer_id'],
                             'status' => self::STATUS_AVAILABLE,
-                            'remark' => $uid > 0
-                                ? ('订单分润入账（归属：' . $assignReason . '）')
-                                : ('待归属：' . mb_substr($assignReason, 0, 60)
-                                    . '（订单商户#' . (int)$row['mer_id'] . '，需人工归属）'),
+                            'remark' => $isLinesCandidate
+                                ? '订单分润入账（两线快照指定收益人）'
+                                : ($uid > 0
+                                    ? ('订单分润入账（归属：' . $assignReason . '）')
+                                    : ('待归属：' . mb_substr($assignReason, 0, 60)
+                                        . '（订单商户#' . (int)$row['mer_id'] . '，需人工归属）')),
                             'create_time' => $now,
                             'update_time' => $now,
                         ]);

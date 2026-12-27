@@ -18,16 +18,22 @@ use think\facade\Route;
 
 Route::group('m6/api', function () {
 
-    // ---------------- 我的分润方案（只读 + 申请入口） ----------------
+    // ---------------- 我的分润方案（只读） ----------------
+    // 2026-12-27 分润两线（Task 8）：旧「申请比例变更」写接口下线（HTTP 410 + code=RULE_RETIRED），
+    // 商户设置分润对象改走 /m6/api/profit/assign/*；读接口保留。
     Route::get('profit/plan', [app\controller\m6\ProfitP0::class, 'plan'])
         ->option(['_auth' => true, '_perm' => 'profit.view']);
-    Route::post('profit/plan/apply', [app\controller\m6\ProfitP0::class, 'planApply'])
+    Route::post('profit/plan/apply', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('merchant');
+    })
         ->option(['_auth' => true, '_perm' => 'profit.line.edit']);
 
-    // ---------------- 平台变更确认 ----------------
+    // ---------------- 平台变更确认（读保留；确认写接口下线） ----------------
     Route::get('profit/change/pending', [app\controller\m6\ProfitP0::class, 'changePending'])
         ->option(['_auth' => true, '_perm' => 'profit.view']);
-    Route::post('profit/change/confirm', [app\controller\m6\ProfitP0::class, 'changeConfirm'])
+    Route::post('profit/change/confirm', function () {
+        return \app\common\services\v6\V6RuleRetired::resp('merchant');
+    })
         ->option(['_auth' => true, '_perm' => 'profit.line.edit']);
 
     // ---------------- 月账单（本店） ----------------

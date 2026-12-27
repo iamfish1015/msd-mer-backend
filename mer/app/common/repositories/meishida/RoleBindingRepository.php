@@ -43,6 +43,9 @@ class RoleBindingRepository
         'salesman' => '分销员',
         'province' => '省合伙人',
         'city' => '城市合伙人',
+        // 2026-12-27 Task 5：分润两线新增收益角色（RoleApply 审核通过自动写 role_binding 需要）
+        'factory' => '工厂',
+        'dealer' => '经销商',
     ];
 
     public function lst(array $where): array
@@ -105,7 +108,7 @@ class RoleBindingRepository
     public function save(array $data): array
     {
         $roleKey = (string)($data['role_key'] ?? '');
-        if (!isset(self::BINDABLE_ROLES[$roleKey])) throw new ValidateException('角色仅支持服务商/团长/分销员/区域合伙人');
+        if (!isset(self::BINDABLE_ROLES[$roleKey])) throw new ValidateException('角色仅支持服务商/团长/分销员/区域合伙人/工厂/经销商');
         $uid = (int)($data['uid'] ?? 0);
         $phone = trim((string)($data['phone'] ?? ''));
         if ($uid <= 0 && $phone !== '') {

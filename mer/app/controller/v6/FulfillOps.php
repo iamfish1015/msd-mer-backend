@@ -23,6 +23,8 @@
 
 namespace app\controller\v6;
 
+use app\common\repositories\meishida\LogisticsExceptionRepository;
+use app\common\services\meishida\AuditCodes;
 use app\common\services\v6\V6FulfillConfigReadService;
 use app\common\services\v6\V6FulfillCourierService;
 use app\common\services\v6\V6FulfillExceptionService;
@@ -34,9 +36,12 @@ use app\common\services\v6\V6Support;
 use app\common\services\v6write\V6WriteSupport;
 use crmeb\basic\BaseController;
 use think\App;
+use think\facade\Db;
 
 class FulfillOps extends BaseController
 {
+    private const BATCH_MAX = 50;
+
     public function __construct(App $app)
     {
         parent::__construct($app);
@@ -338,6 +343,241 @@ class FulfillOps extends BaseController
             $svc = app()->make(V6FulfillExceptionService::class);
             return $svc->handle($params, $admin, $adminId);
         });
+        $body = (array)($res['body'] ?? []);
+        if (!empty($res['replayed'])) {
+            $body['replayed'] = true;
+        }
+        return json($body, (int)($res['http'] ?? 200));
+    }
+
+    // ==================================================================
+    // 11) GET fulfill/exception/list —— 配送异常分页列表（真实异常表）
+    // ==================================================================
+
+    public function exceptionList()
+    {
+        $page = max(1, (int)$this->request->param('page', 1));
+        $pageSize = min(100, max(1, (int)$this->request->param('pageSize', 20)));
+        $where = [
+            'status' => (string)$this->request->param('status', ''),
+            'keyword' => trim((string)$this->request->param('keyword', '')),
+            'order_sn' => trim((string)$this->request->param('order_sn', '')),
+            'type' => trim((string)$this->request->param('type', '')),
+        ];
+        try {
+            /** @var LogisticsExceptionRepository $repo */
+            $repo = app()->make(LogisticsExceptionRepository::class);
+            $res = $repo->list($where, $page, $pageSize, ['role' => 'platform']);
+            $list = [];
+            foreach ((array)($res['list'] ?? []) as $r) {
+                $list[] = [
+                    'id' => (int)($r['exceptionId'] ?? 0),
+                    'no' => (string)($r['exceptionNo'] ?? ''),
+                    'orderSn' => (string)($r['orderSn'] ?? ''),
+                    'batchNo' => (string)($r['batchNo'] ?? ''),
+                    'type' => (string)($r['type'] ?? ''),
+                    'typeText' => (string)($r['typeText'] ?? ''),
+                    'status' => (int)($r['status'] ?? 0),
+                    'statusText' => (string)($r['statusText'] ?? ''),
+                    'responsible' => (string)($r['responsible'] ?? ''),
+                    'responsibleText' => (string)($r['responsibleText'] ?? ''),
+                    'description' => (string)($r['description'] ?? ''),
+                    'reportedAt' => (string)($r['reportedAt'] ?? ''),
+                    'handledAt' => $r['handledAt'] ?? null,
+                    'closedAt' => $r['closedAt'] ?? null,
+                    'resolutionRemark' => (string)($r['resolutionRemark'] ?? ''),
+                    'compensationAmount' => $r['compensationAmount'] ?? null,
+                ];
+            }
+            return V6Support::ok([
+                'list' => $list,
+                'total' => (int)($res['count'] ?? count($list)),
+                'page' => $page,
+                'pageSize' => $pageSize,
+            ]);
+        } catch (\Throwable $e) {
+            return $this->internalError('fulfill/exception/list', $e);
+        }
+    }
+
+    // ==================================================================
+    // 12) POST fulfill/exception/handle/batch —— 批量处置异常（逐条）
+    // ==================================================================
+
+    public function exceptionHandleBatch()
+    {
+        $admin = (array)$this->request->adminInfo();
+        $adminId = (int)$this->request->adminId();
+
+        $raw = $this->request->param('ids', []);
+        if (!is_array($raw)) {
+            $raw = preg_split('/[\s,]+/', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
+        }
+        $nos = [];
+        foreach ((array)$raw as $v) {
+            $s = trim((string)$v);
+            if ($s !== '' && !in_array($s, $nos, true)) $nos[] = $s;
+        }
+        if (!$nos) {
+            return V6Support::err(400, 'PARAM_INVALID', '请选择要处置的异常单', ['field' => 'ids']);
+        }
+        if (count($nos) > self::BATCH_MAX) {
+            return V6Support::err(400, 'BATCH_TOO_LARGE', '单次最多处理 ' . self::BATCH_MAX . ' 条异常，请分批处理', [
+                'limit' => self::BATCH_MAX, 'count' => count($nos),
+            ]);
+        }
+        $action = trim((string)$this->request->param('action', 'handle'));
+        if (!in_array($action, ['assign', 'handle', 'close'], true)) {
+            return V6Support::err(400, 'PARAM_INVALID', 'action 只支持 assign / handle / close', ['field' => 'action']);
+        }
+        $base = [
+            'action' => $action,
+            'resolution' => trim((string)$this->request->param('resolution', '')),
+            'responsible' => trim((string)$this->request->param('responsible', '')),
+            'remark' => trim((string)$this->request->param('remark', '')),
+            'compensation_amount' => $this->request->param('compensation_amount', null),
+            'assignee_courier_id' => (int)$this->request->param('assignee_courier_id', 0),
+        ];
+        if ($action === 'assign' && $base['assignee_courier_id'] <= 0) {
+            return V6Support::err(400, 'PARAM_INVALID', '指派必须选择配送员', ['field' => 'assignee_courier_id']);
+        }
+        if (in_array($action, ['handle', 'close'], true) && mb_strlen($base['resolution'], 'UTF-8') < 4) {
+            return V6Support::err(400, 'PARAM_INVALID', '处置说明至少 4 个字', ['field' => 'resolution', 'min_length' => 4]);
+        }
+
+        $clientKey = trim((string)$this->request->header('x-idempotency-key', ''));
+        if ($clientKey === '') $clientKey = trim((string)$this->request->param('request_id', ''));
+        $batchKey = 'eh-' . substr(md5($clientKey !== '' ? $clientKey : uniqid('', true)), 0, 14);
+        $origHeaders = $this->request->header();
+        if (!is_array($origHeaders)) $origHeaders = [];
+
+        $meta = ['operator_type' => 'platform_admin', 'operator_id' => $adminId, 'mer_id' => 0];
+        $idemParams = array_merge($base, ['ids' => $nos]);
+        $res = V6WriteSupport::run('fulfill.exception.handle.batch', 'platform', $idemParams, $meta, function () use ($nos, $base, $admin, $adminId, $batchKey, $origHeaders) {
+            /** @var V6FulfillExceptionService $svc */
+            $svc = app()->make(V6FulfillExceptionService::class);
+            $results = [];
+            $success = 0;
+            $failed = 0;
+            try {
+                foreach ($nos as $no) {
+                    // 每条独立幂等键：同批重试同一异常单不会重复处置
+                    $this->request->withHeader(array_merge($origHeaders, ['x-idempotency-key' => $batchKey . '-' . $no]));
+                    try {
+                        $r = $svc->handle(array_merge($base, ['exception_no' => $no]), $admin, $adminId);
+                        $success++;
+                        $results[] = [
+                            'no' => $no, 'ok' => true, 'code' => 'OK',
+                            'message' => $base['action'] === 'close' ? '已关闭' : ($base['action'] === 'assign' ? '已指派' : '已处理'),
+                            'order_sn' => (string)($r['data']['order_sn'] ?? ''),
+                        ];
+                    } catch (\app\common\services\v6write\V6WriteException $e) {
+                        $failed++;
+                        $results[] = ['no' => $no, 'ok' => false, 'code' => $e->getErrorCode(), 'message' => $e->getMessage()];
+                    } catch (\Throwable $e) {
+                        $failed++;
+                        $results[] = ['no' => $no, 'ok' => false, 'code' => 'INTERNAL_ERROR', 'message' => '处理失败，请稍后重试'];
+                    }
+                }
+            } finally {
+                $this->request->withHeader($origHeaders);
+            }
+            return ['data' => [
+                'total' => count($nos),
+                'success' => $success,
+                'failed' => $failed,
+                'action' => $base['action'],
+                'results' => $results,
+                'message' => '已处理 ' . $success . ' 条' . ($failed > 0 ? '，' . $failed . ' 条未处理' : ''),
+            ]];
+        });
+
+        $body = (array)($res['body'] ?? []);
+        if (!empty($res['replayed'])) {
+            $body['replayed'] = true;
+        }
+        return json($body, (int)($res['http'] ?? 200));
+    }
+
+    // ==================================================================
+    // 13) POST fulfill/urge/batch —— 批量催单（留痕 + 审计）
+    // ==================================================================
+
+    public function urgeBatch()
+    {
+        $admin = (array)$this->request->adminInfo();
+        $adminId = (int)$this->request->adminId();
+        $raw = $this->request->param('order_sns', $this->request->param('ids', []));
+        if (!is_array($raw)) {
+            $raw = preg_split('/[\s,]+/', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
+        }
+        $sns = [];
+        foreach ((array)$raw as $v) {
+            $s = trim((string)$v);
+            if ($s !== '' && !in_array($s, $sns, true)) $sns[] = $s;
+        }
+        if (!$sns) {
+            return V6Support::err(400, 'PARAM_INVALID', '请选择要催单的订单', ['field' => 'order_sns']);
+        }
+        if (count($sns) > self::BATCH_MAX) {
+            return V6Support::err(400, 'BATCH_TOO_LARGE', '单次最多催办 ' . self::BATCH_MAX . ' 单，请分批处理', [
+                'limit' => self::BATCH_MAX, 'count' => count($sns),
+            ]);
+        }
+        $remark = V6WriteSupport::cut(trim((string)$this->request->param('remark', '')), 200);
+        $operator = V6WriteSupport::platformOperator($admin, $adminId);
+        $reqMeta = V6WriteSupport::requestMeta();
+        $meta = ['operator_type' => 'platform_admin', 'operator_id' => $adminId, 'mer_id' => 0];
+
+        $res = V6WriteSupport::run('fulfill.urge.batch', 'platform', ['order_sns' => $sns, 'remark' => $remark], $meta, function () use ($sns, $remark, $operator, $reqMeta, $adminId) {
+            $results = [];
+            $success = 0;
+            $failed = 0;
+            foreach ($sns as $sn) {
+                try {
+                    $o = Db::name('store_order')->where('order_sn', $sn)->where('is_del', 0)
+                        ->field('order_id,order_sn,status,paid')->find();
+                    if (!$o) {
+                        $failed++;
+                        $results[] = ['order_sn' => $sn, 'ok' => false, 'code' => 'ORDER_NOT_FOUND', 'message' => '订单不存在或已删除'];
+                        continue;
+                    }
+                    if ((int)($o['paid'] ?? 0) !== 1 || !in_array((int)($o['status'] ?? 0), [1, 2], true)) {
+                        $failed++;
+                        $results[] = ['order_sn' => $sn, 'ok' => false, 'code' => 'ORDER_NOT_URGEABLE', 'message' => '该订单不在配送流程中，无需催单'];
+                        continue;
+                    }
+                    V6WriteSupport::audit(
+                        'fulfill.urge',
+                        [
+                            'target' => ['type' => 'order', 'id' => (int)$o['order_id'], 'sn' => $sn],
+                            'before' => [],
+                            'after' => ['urged_by' => $adminId, 'urged_at' => V6WriteSupport::now(), 'remark' => $remark],
+                            'merchant_id' => 0,
+                            'remark' => '催单留痕' . ($remark !== '' ? '：' . $remark : ''),
+                        ],
+                        array_merge($reqMeta, ['operator' => $operator, 'source' => AuditCodes::SRC_PLATFORM]),
+                        ['domain' => 'fulfill', 'module' => 'fulfill', 'action' => 'urge'],
+                        true // 2026-12-27 评审修复：催单唯一留痕必须写成功，失败则该单按失败返回
+                    );
+                    $success++;
+                    $results[] = ['order_sn' => $sn, 'ok' => true, 'code' => 'OK', 'message' => '已记录催单'];
+                } catch (\Throwable $e) {
+                    $failed++;
+                    $results[] = ['order_sn' => $sn, 'ok' => false, 'code' => 'INTERNAL_ERROR', 'message' => '处理失败，请稍后重试'];
+                }
+            }
+            return ['data' => [
+                'total' => count($sns),
+                'success' => $success,
+                'failed' => $failed,
+                'results' => $results,
+                'push_available' => false,
+                'notice' => '当前系统未接入骑手端消息推送：催单只做系统内留痕，紧急情况请电话联系配送站',
+                'message' => '已记录催单 ' . $success . ' 单' . ($failed > 0 ? '，' . $failed . ' 单未成功' : ''),
+            ]];
+        });
+
         $body = (array)($res['body'] ?? []);
         if (!empty($res['replayed'])) {
             $body['replayed'] = true;

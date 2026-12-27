@@ -145,7 +145,13 @@ class V6WriteSupport
             $key = '';
         }
         if ($key !== '') {
-            return substr($scope . ':' . $action . ':k:' . $key, 0, 128);
+            // W1-S3：客户端显式幂等键按路由 + 操作人（类型/ID）+ 商户隔离，同键不能重放他人的响应
+            $actor = (string)($meta['operator_type'] ?? '') . ':' . (int)($meta['operator_id'] ?? 0) . ':' . (int)($meta['mer_id'] ?? 0);
+            $full = $scope . ':' . $action . ':k:' . $actor . ':' . $key;
+            if (strlen($full) > 128) {
+                $full = $scope . ':' . $action . ':k:' . $actor . ':h:' . md5($key);
+            }
+            return substr($full, 0, 128);
         }
         return substr($scope . ':' . $action . ':a:' . md5(
             $scope . '|' . $action . '|' . (string)($meta['operator_type'] ?? '') . '|'

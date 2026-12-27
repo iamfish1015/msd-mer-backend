@@ -12,6 +12,7 @@ namespace app\command;
 
 use app\common\repositories\meishida\MeishidaProfitV2CalcRepository;
 use app\common\repositories\meishida\ProfitCalcRepository;
+use app\common\repositories\meishida\ProfitLineRules;
 use app\common\repositories\meishida\ProfitRefundReversalRepository;
 use think\console\Command;
 use think\console\Input;
@@ -45,6 +46,22 @@ class MeishidaProfitRefund extends Command
                     ->scan($limit, ProfitRefundReversalRepository::SRC_CRON);
             } catch (\Throwable $e) {
                 $out['v2_error'] = $e->getMessage();
+            }
+        } else {
+            // 两线快照（calc_version='lines'）：profit.v4_enabled=1 时同样由退款回冲类按 distribute_json.items 逐行等比例回冲
+            $linesEnabled = false;
+            try {
+                $linesEnabled = (bool)ProfitLineRules::cfg('v4_enabled', false);
+            } catch (\Throwable $e) {
+                $linesEnabled = false;
+            }
+            if ($linesEnabled) {
+                try {
+                    $out['lines'] = app()->make(ProfitRefundReversalRepository::class)
+                        ->scan($limit, ProfitRefundReversalRepository::SRC_CRON);
+                } catch (\Throwable $e) {
+                    $out['lines_error'] = $e->getMessage();
+                }
             }
         }
 

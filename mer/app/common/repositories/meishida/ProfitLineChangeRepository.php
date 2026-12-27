@@ -1764,6 +1764,51 @@ class ProfitLineChangeRepository
         ];
     }
 
+    /**
+     * GET plan 两线新口径（2026-12-27 分润两线 · fix wave 1 W1-H）。
+     * 旧合作线 / 职人 / 20-0-80 / 90−绑定 等旧口径一律不再下发：
+     *   mode=two_line，natural={platform_rate:40,mid_rate:50,merchant_rate:10,has_assign}，
+     *   alliance={platform_rate:40,bind_merchant_rate:50,deal_merchant_rate:10,self_store_rate:60}，lines=[]。
+     * 保留旧顶层键（is_owner / mer / base_platform_rate / natural / lines / legacy / pending / revise / can /
+     * change_records / distributor_candidates）以兼容现有读端（/mer、/api 小程序、admin plan）。
+     */
+    public function merchantPlanTwoLine(array $merchant): array
+    {
+        ProfitLineAuth::assertMerchant($merchant, 'view');
+        $merId = (int)($merchant['mer_id'] ?? 0);
+        $mer = $this->repo->merchantRow($merId);
+        if (!$mer) {
+            throw ProfitLineException::fail('V4_MERCHANT_NOT_FOUND', '商户不存在或已关闭', 404);
+        }
+        $brief = $this->repo->merchantBrief($mer);
+        $owner = ProfitLineAuth::merchantIsOwner($merchant);
+        $natural = ProfitTwoLinePlan::natural($merId);
+        $alliance = ProfitTwoLinePlan::alliance();
+        return [
+            'is_owner' => $owner,
+            'mer' => ['mer_id' => $merId, 'mer_name' => (string)($brief['mer_name'] ?? '')],
+            'mode' => ProfitTwoLinePlan::MODE,
+            'mode_text' => ProfitTwoLinePlan::MODE_TEXT,
+            'base_platform_rate' => $natural['platform_rate'],
+            'natural' => [
+                'platform_rate' => $natural['platform_rate'],
+                'mid_rate' => $natural['mid_rate'],
+                'merchant_rate' => $natural['merchant_rate'],
+                'has_assign' => $natural['has_assign'],
+            ],
+            'alliance' => $alliance,
+            'lines' => [],
+            'line_count' => 0,
+            'legacy' => null,
+            'pending' => null,
+            'revise' => null,
+            'can' => ['edit' => false, 'delete_line' => false, 'confirm' => false, 'appeal' => false],
+            'change_records' => [],
+            'distributor_candidates' => [],
+            'caliber' => ProfitTwoLinePlan::caliber(),
+        ];
+    }
+
     /** GET plan（商户我的分润 / 小程序） */
     public function merchantPlan(array $merchant): array
     {

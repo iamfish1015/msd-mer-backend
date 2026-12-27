@@ -37,6 +37,7 @@ class Product extends BaseController
     private const SORT_MAP = [
         'create_time' => 'create_time', 'createdAt' => 'create_time', 'created_at' => 'create_time',
         'price' => 'price',
+        'cost' => 'cost', // 2026-12-27：平台商品库供货价排序（缺值恒排最后）
         'min_price' => 'min_price', 'salePrice' => 'min_price',
         'stock' => 'stock',
         'sales' => 'sales',

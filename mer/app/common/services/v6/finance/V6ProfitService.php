@@ -6,7 +6,7 @@
 // |   ① GET /v6/api/profit/overview      分润总览（本期平台佣金/职人佣金/商户毛利/单量）
 // |   ② GET /v6/api/profit/rule/list     分润方案/规则列表（合作线 + 自然单 + 旧规则 + 规则集）
 // |   ③ GET /v6/api/profit/settle/list   结算单列表（周结批次 + 待结算快照）
-// |   ④ GET /v6/api/profit/bill/list     分润账单（订单级：平台/职人/商户三段拆分，含 legacy/new 标记）
+// |   ④ GET /v6/api/profit/bill/list     分润账单（订单级：平台分润佣金/角色分润/商户毛利拆分，含 自然单/联盟内单/历史快照 线别）
 // |   ⑤ GET /v6/api/profit/todo/list     待办（规则变更待审/待确认 + 快照待核对 + 提现/结算待审）
 // |   ⑥ GET /v6/api/profit/change/list   规则变更记录（合作线变更单 + 规则变更单）
 // +----------------------------------------------------------------------
@@ -43,10 +43,10 @@ class V6ProfitService
 
     /** 后台待办桶（顺序 = 展示顺序；severity 供前端排序） */
     public const TODO_BUCKETS = [
-        'rule_change.pending_audit' => ['title' => '规则变更待平台审核', 'severity' => 'high', 'action' => '去审核合作线变更单'],
-        'rule_change.pending_confirm' => ['title' => '规则变更待品牌确认', 'severity' => 'medium', 'action' => '催办/等待商户确认'],
+        'rule_change.pending_audit' => ['title' => '分润变更待平台审核', 'severity' => 'high', 'action' => '去审核分润变更单'],
+        'rule_change.pending_confirm' => ['title' => '分润变更待品牌确认', 'severity' => 'medium', 'action' => '催办/等待商户确认'],
         'rule_set.pending_audit' => ['title' => '分润规则集待审核', 'severity' => 'medium', 'action' => '去审核规则集'],
-        'snapshot.pending_verify' => ['title' => '分润快照待核对', 'severity' => 'high', 'action' => '核对合作线未设/非本店职人'],
+        'snapshot.pending_verify' => ['title' => '分润快照待核对', 'severity' => 'high', 'action' => '核对分润快照异常（待核对）'],
         'withdraw.pending_audit' => ['title' => '品牌提现待审核', 'severity' => 'high', 'action' => '去财务审核提现'],
         'withdraw.pending_pay' => ['title' => '分润提现待打款', 'severity' => 'medium', 'action' => '去登记打款'],
     ];
@@ -202,17 +202,23 @@ class V6ProfitService
 
         // 3) 规则模式分桶（new=合作线 / legacy=旧规则 / 空=V4 前快照）
         try {
-            $sql = 'SELECT COALESCE(p.rule_mode, \'\') AS rm, COUNT(*) AS c,'
+            $sql = 'SELECT COALESCE(p.rule_mode, \'\') AS rm, COALESCE(p.profit_line, \'\') AS pl, COUNT(*) AS c,'
                 . ' ' . V6FinanceSupport::centsExpr('p.platform_fee') . ' AS plat_cents,'
                 . ' ' . V6FinanceSupport::centsExpr('p.merchant_gross') . ' AS mer_cents'
                 . ' FROM ' . self::P . V6FinanceSupport::T_ORDER_PROFIT . ' p ' . $whereActive
-                . ' GROUP BY COALESCE(p.rule_mode, \'\')';
+                . ' GROUP BY COALESCE(p.rule_mode, \'\'), COALESCE(p.profit_line, \'\')';
             $rows = Db::query($sql, $bind);
-            $map = ['new' => null, 'legacy' => null, 'unmarked' => null];
-            foreach (['new', 'legacy', 'unmarked'] as $k) {
-                $map[$k] = [
-                    'rule_mode' => $k === 'unmarked' ? null : $k,
-                    'rule_mode_text' => V6FinanceSupport::RULE_MODE_TEXT[$k === 'unmarked' ? '' : $k] ?? $k,
+            // 桶：两线自然单 / 两线联盟内单 / 历史快照（旧 new / legacy / 空合并为「历史快照」口径分桶但保留原键）
+            $defs = [
+                'lines_natural' => ['rule_mode' => 'lines', 'profit_line' => 'natural', 'rule_mode_text' => '自然单'],
+                'lines_alliance' => ['rule_mode' => 'lines', 'profit_line' => 'alliance', 'rule_mode_text' => '联盟内单'],
+                'new' => ['rule_mode' => 'new', 'profit_line' => '', 'rule_mode_text' => '历史快照'],
+                'legacy' => ['rule_mode' => 'legacy', 'profit_line' => '', 'rule_mode_text' => '历史快照'],
+                'unmarked' => ['rule_mode' => null, 'profit_line' => '', 'rule_mode_text' => '历史快照'],
+            ];
+            $map = [];
+            foreach ($defs as $k => $def) {
+                $map[$k] = $def + [
                     'count' => 0,
                     'platform_fee_cents' => 0,
                     'platform_fee' => '0.00',
@@ -222,13 +228,25 @@ class V6ProfitService
             }
             foreach ((array)$rows as $r) {
                 $rm = (string)$r['rm'];
-                $k = $rm === 'new' ? 'new' : ($rm === 'legacy' ? 'legacy' : 'unmarked');
-                $map[$k]['count'] = (int)$r['c'];
-                $map[$k]['platform_fee_cents'] = (int)$r['plat_cents'];
-                $map[$k]['platform_fee'] = V6FinanceSupport::centsToYuan((int)$r['plat_cents']);
-                $map[$k]['merchant_gross_cents'] = (int)$r['mer_cents'];
-                $map[$k]['merchant_gross'] = V6FinanceSupport::centsToYuan((int)$r['mer_cents']);
+                $pl = (string)$r['pl'];
+                if ($rm === 'lines') {
+                    $k = $pl === 'alliance' ? 'lines_alliance' : 'lines_natural';
+                } elseif ($rm === 'new') {
+                    $k = 'new';
+                } elseif ($rm === 'legacy') {
+                    $k = 'legacy';
+                } else {
+                    $k = 'unmarked';
+                }
+                $map[$k]['count'] += (int)$r['c'];
+                $map[$k]['platform_fee_cents'] += (int)$r['plat_cents'];
+                $map[$k]['merchant_gross_cents'] += (int)$r['mer_cents'];
             }
+            foreach ($map as &$bucket) {
+                $bucket['platform_fee'] = V6FinanceSupport::centsToYuan($bucket['platform_fee_cents']);
+                $bucket['merchant_gross'] = V6FinanceSupport::centsToYuan($bucket['merchant_gross_cents']);
+            }
+            unset($bucket);
             $data['rule_mode_breakdown'] = $map;
         } catch (\Throwable $e) {
             $degraded[] = 'profit.overview.rule_mode_breakdown';
@@ -372,7 +390,7 @@ class V6ProfitService
                 }
             } catch (\Throwable $e) {
                 $degraded[] = 'profit.rule.line_unavailable';
-                $detail['profit.rule.line_unavailable'] = '合作线表（eb_meishida_profit_line）不可用，lines 为空态';
+                $detail['profit.rule.line_unavailable'] = '分润线配置表（历史）不可用，lines 为空态';
             }
 
             // 进行中的合作线变更单（0 待平台审核 / 1 待商户确认）
@@ -399,7 +417,7 @@ class V6ProfitService
                 }
             } catch (\Throwable $e) {
                 $degraded[] = 'profit.rule.pending_change_unavailable';
-                $detail['profit.rule.pending_change_unavailable'] = '合作线变更单表不可用，pending_change 为空态';
+                $detail['profit.rule.pending_change_unavailable'] = '分润变更单表不可用，pending_change 为空态';
             }
 
             // 旧规则（legacy）：每商户取版本最高的一条 + 明细
@@ -720,8 +738,8 @@ class V6ProfitService
         }
         $status = $statusMap[$statusRaw];
         $ruleMode = strtolower(trim((string)($params['rule_mode'] ?? '')));
-        if ($ruleMode !== '' && !in_array($ruleMode, ['new', 'legacy', 'unmarked'], true)) {
-            return $this->paramError('rule_mode', 'rule_mode 仅支持 new / legacy / unmarked');
+        if ($ruleMode !== '' && !in_array($ruleMode, ['new', 'legacy', 'unmarked', 'lines'], true)) {
+            return $this->paramError('rule_mode', 'rule_mode 仅支持 lines / new / legacy / unmarked');
         }
         $keyword = trim((string)($params['keyword'] ?? ''));
         if (mb_strlen($keyword) > 64) {
@@ -834,7 +852,7 @@ class V6ProfitService
             }
             $rows = Db::query('SELECT p.id AS profit_id, p.order_id, p.mer_id, p.settle_amount, p.cost_amount, p.profit_amount,'
                 . ' p.platform_rate, p.platform_fee, p.distributor_rate, p.distributor_fee, p.merchant_rate, p.merchant_gross,'
-                . ' p.rule_mode, p.line_status, p.status, p.is_test, p.pending_verify, p.pending_verify_reason,'
+                . ' p.rule_mode, p.profit_line, p.line_status, p.status, p.is_test, p.pending_verify, p.pending_verify_reason,'
                 . ' p.batch_no, p.distributor_uid, p.distributor_name, p.create_time, p.available_at,'
                 . ' o.order_sn, o.pay_time, o.pay_price, o.status AS order_status, m.mer_name'
                 . $base . $where . ' ORDER BY p.' . $this->safeSortField($orderBy) . ' ' . $this->safeSortDir($orderBy)
@@ -854,6 +872,8 @@ class V6ProfitService
             $mg = V6FinanceSupport::toCents($r['merchant_gross']);
             $rm = (string)($r['rule_mode'] ?? '');
             $ls = (string)($r['line_status'] ?? '');
+            $pl = (string)($r['profit_line'] ?? '');
+            $isTwoLine = ($pl === 'natural' || $pl === 'alliance');
             $list[] = [
                 'profit_id' => (int)$r['profit_id'],
                 'order_id' => (int)$r['order_id'],
@@ -887,10 +907,16 @@ class V6ProfitService
                     'gross' => V6FinanceSupport::centsToYuan($mg),
                 ],
                 'rule_mode' => $rm === '' ? null : $rm,
-                'rule_mode_text' => V6FinanceSupport::RULE_MODE_TEXT[$rm] ?? ($rm === '' ? V6FinanceSupport::RULE_MODE_TEXT[''] : $rm),
-                'rule_source' => $this->ruleSourceOf($rm),
-                'line_status' => $ls === '' ? null : $ls,
-                'line_status_text' => V6FinanceSupport::LINE_STATUS_TEXT[$ls] ?? ($ls === '' ? null : $ls),
+                'rule_mode_text' => V6FinanceSupport::ruleModeText($rm, $pl),
+                'profit_line' => $pl === '' ? null : $pl,
+                // fix wave 3 · S3-N6：rule_source 统一为两线线别 / 历史快照（不再输出旧词「合作线 / 旧规则」）
+                'rule_source' => $this->ruleSourceOf($rm, $pl),
+                // line_status：仅两线新快照输出 natural / alliance；旧快照统一 history（不再透传旧值 natural）
+                'line_status' => $isTwoLine ? ($ls === '' ? $pl : $ls) : 'history',
+                // 两线口径（fix wave 2 · E1）：旧快照 profit_line=''（历史 20/80 行 line_status 仍为 natural）不得标成「自然单」
+                'line_status_text' => $isTwoLine
+                    ? (V6FinanceSupport::LINE_STATUS_TEXT[$ls] ?? (V6FinanceSupport::LINE_STATUS_TEXT[$pl] ?? $pl))
+                    : '历史快照',
                 'status' => (int)$r['status'],
                 'status_text' => V6FinanceSupport::PROFIT_STATUS_TEXT[(int)$r['status']] ?? (string)$r['status'],
                 'batch_no' => V6FinanceSupport::strOrNull($r['batch_no']),
@@ -924,8 +950,8 @@ class V6ProfitService
             'totals' => $totals,
             'caliber' => V6FinanceSupport::profitCaliber([
                 'bill_source' => 'eb_meishida_order_profit（逐单快照）+ eb_store_order（订单号/支付时间）',
-                'rule_mode' => 'new=合作线 / legacy=旧规则 / 空=V4 前历史快照（unmarked）',
-                'keep_identity' => '平台分润佣金 + 分销职人佣金 + 商户毛利（+ 成本 = 可分配利润，逐单可复算）',
+                'rule_mode' => 'lines=两线（按 profit_line 区分 自然单/联盟内单）/ new / legacy / 空=历史快照（unmarked）',
+                'keep_identity' => '平台分润佣金 + 角色分润 + 商户毛利（+ 成本 = 可分配利润，逐单可复算）',
             ]),
         ]);
         return $this->ok($data, $degraded, $detail);
@@ -955,7 +981,7 @@ class V6ProfitService
             $items[] = $this->todoItem('rule_change.pending_confirm', $map[1]['c'] ?? 0, null, $map[1]['oldest'] ?? null);
         } catch (\Throwable $e) {
             $degraded[] = 'profit.todo.rule_change_unavailable';
-            $detail['profit.todo.rule_change_unavailable'] = '合作线变更单表不可用（认为 0 条不等于"无待办"，此项不参与 total）';
+            $detail['profit.todo.rule_change_unavailable'] = '分润变更单表不可用（认为 0 条不等于"无待办"，此项不参与 total）';
             $items[] = $this->todoUnavailable('rule_change.pending_audit');
             $items[] = $this->todoUnavailable('rule_change.pending_confirm');
         }
@@ -1030,7 +1056,7 @@ class V6ProfitService
             'total_count' => $total,
             'generated_at' => V6FinanceSupport::now(),
             'caliber' => V6FinanceSupport::profitCaliber([
-                'todo_source' => '合作线变更单 / 规则集旧规则审核状态 / 分润快照待核对 / 商户提现待审 / 分润提现待打款',
+                'todo_source' => '分润变更单 / 规则集旧规则审核状态 / 分润快照待核对 / 商户提现待审 / 分润提现待打款',
                 'todo_note' => '单项数据不可读时返回 unavailable=true，不计入 total（不把"读不到"当成 0）',
             ]),
         ];
@@ -1289,15 +1315,13 @@ class V6ProfitService
         ][$type] ?? $type;
     }
 
-    private function ruleSourceOf(string $ruleMode): string
+    private function ruleSourceOf(string $ruleMode, string $profitLine = ''): string
     {
-        if ($ruleMode === 'new') {
-            return '合作线';
+        // fix wave 3 · S3-N6：两线新快照 → 自然单/联盟内单；旧快照（new/legacy/v1/空）统一「历史快照」，不再用旧词
+        if ($ruleMode === 'lines' || $profitLine === 'natural' || $profitLine === 'alliance') {
+            return $profitLine === 'alliance' ? '联盟内单' : '自然单';
         }
-        if ($ruleMode === 'legacy' || $ruleMode === 'v1') {
-            return '旧规则';
-        }
-        return '未标记';
+        return '历史快照';
     }
 
     private function merchantStatusText(?int $status, ?int $isDel): ?string

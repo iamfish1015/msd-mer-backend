@@ -295,6 +295,15 @@ Route::get('sys/serve/account', 'v6.System/serveAccount')->option([
     Route::get('order/detail', 'v6.OrderDetail/detail')->option(['_auth' => true, '_perm' => 'order.view']);
     Route::get('refund/detail', 'v6.RefundDetail/detail')->option(['_auth' => true, '_perm' => 'order.refund.audit|order.view']);
     Route::post('refund/decide', 'v6.RefundDecide/decide')->option(['_auth' => true, '_perm' => 'order.refund.audit']);
+    // 2026-12-27 批量能力：售后批量处置（≤50 条/次，逐条结果；dry_run=1 只预检）
+    Route::post('refund/decide/batch', 'v6.RefundDecide/batch')->option(['_auth' => true, '_perm' => 'order.refund.audit']);
+    // 2026-12-27 批量能力：订单批量备注（追加到平台备注）
+    Route::post('order/remark/batch', 'v6.OrderRemark/batch')->option(['_auth' => true, '_perm' => 'order.remark.edit']);
+    // 2026-12-27 批量能力：配送异常真实列表 + 批量处置（逐条）+ 批量催单（留痕）
+    Route::get('fulfill/exception/list', 'v6.FulfillOps/exceptionList')->option(['_auth' => true, '_perm' => 'fulfill.board.view|fulfill.exception.handle']);
+    Route::post('fulfill/exception/handle/batch', 'v6.FulfillOps/exceptionHandleBatch')->option(['_auth' => true, '_perm' => 'fulfill.exception.handle']);
+    Route::post('fulfill/urge/batch', 'v6.FulfillOps/urgeBatch')->option(['_auth' => true, '_perm' => 'fulfill.track.write|fulfill.board.view']);
+    Route::get('fulfill/couriers', 'v6.FulfillOps/courierList')->option(['_auth' => true, '_perm' => 'fulfill.delivery.config|fulfill.board.view|fulfill.exception.handle']);
     // W2-3 退款登记（2026-12-19）：线下/人工退款的一手凭证；refund_status 0→1→2 回写
     Route::post('refund/register', 'v6.RefundRegister/register')->option(['_auth' => true, '_perm' => 'order.refund.audit']);
     Route::post('refund/register/confirm', 'v6.RefundRegister/confirm')->option(['_auth' => true, '_perm' => 'order.refund.audit']);
@@ -317,32 +326,47 @@ Route::get('profit/change/detail', 'v6.Profit/changeDetail')->option([
     '_perm' => 'profit.rule.view|profit.snapshot.view|profit.view',
 ]);
 
-Route::post('profit/change/create', 'v6.Profit/changeCreate')->option([
+// ===== 2026-12-27 分润两线（Task 8）：旧规则写接口下线（HTTP 410 + code=RULE_RETIRED）=====
+// 旧「职人合作线 / 自然单 base 比例 / 变更单」写接口一律停用；新的分润设置审核走 /v6/api/profit/assign/*。
+// 读接口（change/list、change/detail、rule/list、todo/list）保留给历史只读页。
+Route::post('profit/change/create', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.view',
 ]);
 
-Route::post('profit/change/submit', 'v6.Profit/changeSubmit')->option([
+Route::post('profit/change/submit', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.view',
 ]);
 
-Route::post('profit/change/decide', 'v6.Profit/changeDecide')->option([
+Route::post('profit/change/decide', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.rule.edit|profit.change.audit',
 ]);
 
-Route::post('profit/change/cancel', 'v6.Profit/changeCancel')->option([
+Route::post('profit/change/cancel', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.view',
 ]);
 
-Route::post('profit/line/save', 'v6.Profit/lineSave')->option([
+Route::post('profit/line/save', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.rule.edit',
 ]);
 
-Route::post('profit/line/delete', 'v6.Profit/lineDelete')->option([
+Route::post('profit/line/delete', function () {
+    return \app\common\services\v6\V6RuleRetired::resp('platform');
+})->option([
     '_auth' => true,
     '_perm' => 'profit.rule.edit',
 ]);

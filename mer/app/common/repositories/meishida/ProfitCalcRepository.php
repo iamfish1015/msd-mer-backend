@@ -489,8 +489,9 @@ class ProfitCalcRepository
             ->where('biz_key', 'not like', 'r:%');
         // P1 T7：已有 v2 快照的订单由 ProfitRefundReversalRepository 按「退款比例重算毛利池 + 逐主体冲正行」处理，
         // 旧整单冲正逻辑不得再碰（否则同一退款被整单冲一次 + v2 比例冲一次 = 双冲）。
+        // 两线快照（calc_version='lines'）同理：由 ProfitRefundReversalRepository 按 distribute_json.items 逐行等比例回冲。
         // 生产未执行 T1（无 calc_version 列）时该分支不生效，SQL 与改造前完全一致（开关关闭逐字节回归）。
-        if ($this->hasV2Column()) $query->where('calc_version', '<>', MeishidaProfitV2CalcRepository::CALC_VERSION);
+        if ($this->hasV2Column()) $query->whereNotIn('calc_version', [MeishidaProfitV2CalcRepository::CALC_VERSION, 'lines']);
         $rows = $query->order('order_id asc')->select()->toArray();
         if (!$rows) return $empty;
 

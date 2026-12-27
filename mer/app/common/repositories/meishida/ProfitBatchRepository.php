@@ -34,23 +34,39 @@ class ProfitBatchRepository
     {
         [$weekNo, $start, $end] = $this->period($weekNo);
 
+        // 两线口径（fix wave 1 W1-C）：周批包含「成交商户腿」与「联盟绑定商户 50% 腿」。
+        //   规则（写入文档）：每张快照按主体拆腿——
+        //     · 自然单 / 历史快照：成交商户得 merchant_amount（主腿，未入批 status=1&&batch_id=0 才处理，保持旧口径）；
+        //     · 联盟内单：成交商户得 deal_merchant 10%（主腿，负责把快照置 status=2/batch_id）；
+        //                 绑定商户得 bind_merchant 50%（绑定腿，进 bind_mer_id 商户自己的周批，
+        //                 batch_order.share_role='bind'，不抢快照归属；自店 bind=deal 时两腿合并入同一商户批）。
+        //   口径与 SettleBillRepository::subjectsOf() 的主体份额一致（按快照 cents 取分）。
         $query = Db::name(self::PROFIT)
-            ->where('status', 1)
-            ->where('batch_id', 0)
+            ->whereIn('status', [1, 2])
             ->where('create_time', '>=', $start . ' 00:00:00')
             ->where('create_time', '<=', $end . ' 23:59:59');
         // P0-3：测试单不进入周结算批次（商户结算单）
         TestDataIsolationService::excludeTestOrders($query, 'order_id', self::PROFIT);
-        if ($merId > 0) $query->where('mer_id', $merId);
+        if ($merId > 0) {
+            $query->where(function ($q) use ($merId) {
+                $q->where('mer_id', $merId)->whereOr('bind_mer_id', $merId);
+            });
+        }
         $rows = $query->order('id asc')->select()->toArray();
 
-        if (!$rows) {
-            return ['week_no' => $weekNo, 'period_start' => $start, 'period_end' => $end,
-                'created' => 0, 'skipped' => 0, 'orders' => 0, 'batches' => [], 'reason' => 'no_profit'];
-        }
-
+        // 部分退款（未达全额、快照 status 仍 1/2）冲正段：按对象段计入周批商户/平台/角色净额
+        // 冲正读异常/表不可用 → 记 degraded: refund_deltas_read_failed（不静默）
+        $batchDegraded = [];
+        $refundDeltas = $this->loadRefundDeltas($rows, $batchDegraded);
         $byMer = [];
-        foreach ($rows as $row) $byMer[(int)$row['mer_id']][] = $row;
+        foreach ($rows as $row) {
+            $this->collectLegs($row, $byMer, $merId, $refundDeltas);
+        }
+        if (!$byMer) {
+            return ['week_no' => $weekNo, 'period_start' => $start, 'period_end' => $end,
+                'created' => 0, 'skipped' => 0, 'orders' => 0, 'batches' => [], 'reason' => 'no_profit',
+                'degraded' => array_values(array_unique($batchDegraded))];
+        }
 
         $created = 0;
         $skipped = 0;
@@ -58,7 +74,7 @@ class ProfitBatchRepository
         $batches = [];
         $now = date('Y-m-d H:i:s');
 
-        foreach ($byMer as $mid => $items) {
+        foreach ($byMer as $mid => $legMap) {
             $exists = Db::name(self::BATCH)->where('week_no', $weekNo)->where('mer_id', $mid)->find();
             if ($exists) {
                 $skipped++;
@@ -66,7 +82,7 @@ class ProfitBatchRepository
                     'batch_no' => $exists['batch_no'], 'status' => 'exists'];
                 continue;
             }
-
+            $items = array_values($legMap);
             $merName = (string)(Db::name('merchant')->where('mer_id', $mid)->value('mer_name') ?: '');
             $summary = $this->aggregate($items);
             // 商户销售员提成扣减（available_date 归属本批周期；已提现(status=2)同样由商户留存承担）
@@ -123,40 +139,40 @@ class ProfitBatchRepository
                 }
 
                 $profitIds = [];
-                foreach ($items as $item) {
-                    $profitIds[] = (int)$item['id'];
-                    $dist = json_decode((string)$item['distribute_json'], true);
-                    $dist = is_array($dist) ? $dist : [];
-                    $roleAmount = 0.0;
-                    $platformAmount = 0.0;
-                    foreach ($dist as $d) {
-                        $amount = round((float)($d['amount'] ?? 0), 2);
-                        $roleAmount += $amount;
-                        if ((string)($d['role_key'] ?? '') === 'platform') $platformAmount += $amount;
+                foreach ($items as $leg) {
+                    $item = $leg['row'];
+                    if (!empty($leg['claim'])) {
+                        $profitIds[] = (int)$item['id'];
                     }
-                    Db::name(self::BATCH_ORDER)->insert([
+                    $insert = [
                         'batch_id' => $batchId,
                         'profit_id' => (int)$item['id'],
                         'order_id' => (int)$item['order_id'],
                         'group_order_id' => (int)$item['group_order_id'],
                         'mer_id' => $mid,
                         'buyer_uid' => (int)$item['buyer_uid'],
-                        'settle_amount' => (float)$item['settle_amount'],
-                        'profit_amount' => (float)$item['profit_amount'],
-                        'merchant_amount' => (float)$item['merchant_amount'],
-                        'platform_amount' => round($platformAmount, 2),
-                        'role_amount' => round($roleAmount, 2),
+                        'settle_amount' => (float)$leg['settle_amount'],
+                        'profit_amount' => (float)$leg['profit_amount'],
+                        'merchant_amount' => round((int)$leg['cents'] / 100, 2),
+                        'platform_amount' => round((float)$leg['platform_amount'], 2),
+                        'role_amount' => round((float)$leg['role_amount'], 2),
                         'distribute_json' => (string)$item['distribute_json'],
                         'create_time' => $now,
-                    ]);
+                    ];
+                    if ($this->hasShareRoleColumn()) {
+                        $insert['share_role'] = (string)$leg['share_role'];
+                    }
+                    Db::name(self::BATCH_ORDER)->insert($insert);
                 }
 
-                Db::name(self::PROFIT)->whereIn('id', $profitIds)->update([
-                    'status' => 2,
-                    'batch_id' => $batchId,
-                    'batch_no' => $batchNo,
-                    'update_time' => $now,
-                ]);
+                if ($profitIds) {
+                    Db::name(self::PROFIT)->whereIn('id', array_values(array_unique($profitIds)))->update([
+                        'status' => 2,
+                        'batch_id' => $batchId,
+                        'batch_no' => $batchNo,
+                        'update_time' => $now,
+                    ]);
+                }
 
                 return $batchId;
             });
@@ -169,7 +185,219 @@ class ProfitBatchRepository
 
         return ['week_no' => $weekNo, 'period_start' => $start, 'period_end' => $end,
             'created' => $created, 'skipped' => $skipped, 'orders' => $orderCount,
-            'batches' => $batches, 'dry_run' => $dryRun];
+            'batches' => $batches, 'dry_run' => $dryRun,
+            'degraded' => array_values(array_unique($batchDegraded))];
+    }
+
+    /**
+     * 快照 → 分腿（写入 $byMer[mid][profitId|share_role]）。
+     * 金额取 distribute_json 快照分（联盟单 bind_merchant/deal_merchant cents）；旧结构按 merchant_amount 列。
+     */
+    private function collectLegs(array $row, array &$byMer, int $filterMer, array $refundDeltas = []): void
+    {
+        $dealMerId = (int)($row['mer_id'] ?? 0);
+        $profitId = (int)($row['id'] ?? 0);
+        if ($dealMerId <= 0 || $profitId <= 0) {
+            return;
+        }
+        $rowStatus = (int)($row['status'] ?? 0);
+        $rowBatch = (int)($row['batch_id'] ?? 0);
+        $unbatched = ($rowStatus === 1 && $rowBatch === 0);
+        $dist = json_decode((string)($row['distribute_json'] ?? ''), true);
+        $dist = is_array($dist) ? $dist : [];
+        $amt = $this->distributeAmounts($dist);
+        $pl = (string)($row['profit_line'] ?? '');
+
+        // 部分退款冲正段（负数分；无冲正 → 0）：平台 / 个人角色 / 商户段分别按冲正净额
+        $rd = $refundDeltas[$profitId] ?? null;
+        $platformDelta = $rd ? ((int)($rd['platform'] ?? 0)) / 100 : 0.0;
+        $channelDelta = $rd ? ((int)($rd['channel'] ?? 0)) / 100 : 0.0;
+        $merDelta = static function (int $mid, string $bucket) use ($rd): int {
+            if (!$rd || $mid <= 0) {
+                return 0;
+            }
+            return (int)($rd['merchant'][$mid . '|' . $bucket] ?? 0);
+        };
+        $netPlatform = round((float)$amt['platform'] + $platformDelta, 2);
+        $netRole = round((float)$amt['role'] + $channelDelta, 2);
+
+        if ($pl !== 'alliance') {
+            // 自然单 / 历史快照：主腿（成交商户），仅未入批行进入周批（保持旧口径）
+            if (!$unbatched) {
+                return;
+            }
+            if ($filterMer > 0 && $filterMer !== $dealMerId) {
+                return;
+            }
+            $cents = (int)round((float)($row['merchant_amount'] ?? 0) * 100) + $merDelta($dealMerId, 'deal');
+            if ($rd) {
+                // 部分退款后：profit_amount = 平台 + 角色 + 商户三段净额（闭合）
+                $profitAmount = round($netPlatform + $netRole + $cents / 100, 2);
+                $platformAmount = $netPlatform;
+                $roleAmount = $netRole;
+            } else {
+                $profitAmount = (float)$row['profit_amount'];
+                $platformAmount = (float)$amt['platform'];
+                $roleAmount = (float)$amt['role'];
+            }
+            $byMer[$dealMerId][$profitId . '|deal'] = [
+                'row' => $row,
+                'share_role' => 'deal',
+                'cents' => $cents,
+                'settle_amount' => (float)$row['settle_amount'],
+                'profit_amount' => $profitAmount,
+                'platform_amount' => $platformAmount,
+                'role_amount' => $roleAmount,
+                'claim' => true,
+            ];
+            return;
+        }
+
+        // 联盟内单：从 items 取 bind_merchant / deal_merchant 快照分
+        $bindMerId = (int)($row['bind_mer_id'] ?? 0);
+        $bindCents = null;
+        $dealCents = null;
+        foreach ((array)($dist['items'] ?? []) as $it) {
+            if (!is_array($it)) {
+                continue;
+            }
+            $rk = (string)($it['role_key'] ?? '');
+            $cents = isset($it['cents'])
+                ? (int)$it['cents']
+                : (int)round((float)($it['amount'] ?? 0) * 100);
+            if ($rk === 'bind_merchant') {
+                $bindCents = $cents;
+                if ((int)($it['mer_id'] ?? 0) > 0) {
+                    $bindMerId = (int)$it['mer_id'];
+                }
+            } elseif ($rk === 'deal_merchant') {
+                $dealCents = $cents;
+            }
+        }
+        if ($dealCents === null) {
+            $dealCents = (int)round((float)($row['merchant_amount'] ?? 0) * 100);
+        }
+        if ($bindCents === null && $bindMerId > 0) {
+            // 异常快照无 bind item：按 bind_rate 列向下取整兜底（不产生负值）
+            $profitCents = (int)round((float)($row['profit_amount'] ?? 0) * 100);
+            $bindRate = (float)($row['bind_rate'] ?? 0);
+            $bindCents = $bindRate > 0 ? intdiv($profitCents * (int)round($bindRate * 100), 10000) : 0;
+        }
+        // 部分退款净额（无冲正时等于原快照分）
+        $dealNet = (int)$dealCents + $merDelta($dealMerId, 'deal');
+        $bindNet = (int)$bindCents + $merDelta($bindMerId, 'bind');
+
+        if ($filterMer <= 0 || $filterMer === $dealMerId) {
+            if ($bindMerId > 0 && $bindMerId === $dealMerId) {
+                // 自店：绑定商户 = 成交商户 → 两腿合并为一条（成交商户净额 = bind + deal）；
+                // 快照级字段只计一次：profit_amount = 平台 + 角色 + 商户段（闭合）
+                $legCents = $bindNet + $dealNet;
+                $byMer[$dealMerId][$profitId . '|deal'] = [
+                    'row' => $row,
+                    'share_role' => 'deal',
+                    'cents' => $legCents,
+                    'settle_amount' => (float)$row['settle_amount'],
+                    'profit_amount' => round($netPlatform + $netRole + $legCents / 100, 2),
+                    'platform_amount' => $netPlatform,
+                    'role_amount' => $netRole,
+                    'claim' => $unbatched,
+                ];
+            } else {
+                // 跨店成交腿：快照级 settle 只挂成交腿；profit_amount = 平台 + 角色 + 成交商户段
+                $byMer[$dealMerId][$profitId . '|deal'] = [
+                    'row' => $row,
+                    'share_role' => 'deal',
+                    'cents' => $dealNet,
+                    'settle_amount' => (float)$row['settle_amount'],
+                    'profit_amount' => round($netPlatform + $netRole + $dealNet / 100, 2),
+                    'platform_amount' => $netPlatform,
+                    'role_amount' => $netRole,
+                    'claim' => $unbatched,
+                ];
+            }
+        }
+        if ($bindMerId > 0 && $bindMerId !== $dealMerId && ($filterMer <= 0 || $filterMer === $bindMerId)) {
+            // 联盟跨店绑定商户腿：不复制整单平台/角色/实付；profit_amount 只计本腿份额（= 绑定商户段净额）
+            $byMer[$bindMerId][$profitId . '|bind'] = [
+                'row' => $row,
+                'share_role' => 'bind',
+                'cents' => $bindNet,
+                'settle_amount' => 0.0,
+                'profit_amount' => round($bindNet / 100, 2),
+                'platform_amount' => 0.0,
+                'role_amount' => 0.0,
+                'claim' => false,
+            ];
+        }
+    }
+
+    /**
+     * 预取窗口内快照的退款冲正段（同 SettleBillRepository 口径）。
+     * 无表/异常 → 返回空但记 degraded: refund_deltas_read_failed（不静默）。
+     * @param array<int,string> $degraded
+     */
+    private function loadRefundDeltas(array $rows, array &$degraded = []): array
+    {
+        $ids = [];
+        foreach ($rows as $r) {
+            $pid = (int)($r['id'] ?? 0);
+            if ($pid > 0) {
+                $ids[] = $pid;
+            }
+        }
+        $ids = array_values(array_unique($ids));
+        if (!$ids) {
+            return [];
+        }
+        try {
+            /** @var ProfitRefundReversalRepository $rev */
+            $rev = app()->make(ProfitRefundReversalRepository::class);
+            if (!$rev->tableReady()) {
+                $degraded[] = 'refund_deltas_read_failed';
+                return [];
+            }
+            return $rev->refundDeltas($ids);
+        } catch (\Throwable $e) {
+            $degraded[] = 'refund_deltas_read_failed';
+            return [];
+        }
+    }
+
+    /** distribute_json → 平台 / 角色（个人）/ 商户段金额（元）；两线新结构走 distributeLegs 口径 */
+    private function distributeAmounts(array $dist): array
+    {
+        $out = ['platform' => 0.0, 'role' => 0.0, 'bind' => 0.0, 'deal' => 0.0, 'merchant' => 0.0];
+        foreach (ProfitLineRules::distributeLegs($dist) as $d) {
+            $rk = (string)($d['role_key'] ?? '');
+            $amount = round((float)($d['amount'] ?? 0), 2);
+            if ($rk === 'platform') {
+                $out['platform'] += $amount;
+            } elseif ($rk === 'merchant') {
+                $out['merchant'] += $amount;
+            } elseif ($rk === 'bind_merchant') {
+                $out['bind'] += $amount;
+            } elseif ($rk === 'deal_merchant') {
+                $out['deal'] += $amount;
+            } elseif ($rk !== '') {
+                $out['role'] += $amount;
+            }
+        }
+        return $out;
+    }
+
+    /** batch_order.share_role 列是否已迁移（未迁移时兼容不写该列） */
+    private function hasShareRoleColumn(): bool
+    {
+        static $cache = null;
+        if ($cache !== null) return $cache;
+        try {
+            $conn = Db::connect();
+            $fields = $conn->getTableFields($conn->getConfig('prefix') . self::BATCH_ORDER);
+            $cache = is_array($fields) && in_array('share_role', $fields, true);
+        } catch (\Throwable $e) {
+            $cache = false;
+        }
+        return $cache;
     }
 
     public function batches(int $merId, int $page, int $limit, string $weekNo = ''): array
@@ -235,27 +463,22 @@ class ProfitBatchRepository
         return true;
     }
 
-    private function aggregate(array $items): array
+    private function aggregate(array $legs): array
     {
         $settle = 0.0;
         $profit = 0.0;
         $merchant = 0.0;
         $platform = 0.0;
         $role = 0.0;
-        foreach ($items as $item) {
-            $settle += (float)$item['settle_amount'];
-            $profit += (float)$item['profit_amount'];
-            $merchant += (float)$item['merchant_amount'];
-            $dist = json_decode((string)$item['distribute_json'], true);
-            $dist = is_array($dist) ? $dist : [];
-            foreach ($dist as $d) {
-                $amount = (float)($d['amount'] ?? 0);
-                $role += $amount;
-                if ((string)($d['role_key'] ?? '') === 'platform') $platform += $amount;
-            }
+        foreach ($legs as $leg) {
+            $settle += (float)($leg['settle_amount'] ?? 0);
+            $profit += (float)($leg['profit_amount'] ?? 0);
+            $merchant += round((int)($leg['cents'] ?? 0) / 100, 2);
+            $platform += (float)($leg['platform_amount'] ?? 0);
+            $role += (float)($leg['role_amount'] ?? 0);
         }
         return [
-            'order_count' => count($items),
+            'order_count' => count($legs),
             'settle_amount' => round($settle, 2),
             'profit_amount' => round($profit, 2),
             'merchant_amount' => round($merchant, 2),

@@ -67,6 +67,7 @@ class ProfitLineRules
 
     public const LINE_STATUS_MATCHED = 'matched';
     public const LINE_STATUS_NATURAL = 'natural';
+    public const LINE_STATUS_ALLIANCE = 'alliance'; // 两线：联盟内单（profit_line=alliance）
     public const LINE_STATUS_LINE_MISSING = 'line_missing';
     public const LINE_STATUS_NOT_BOUND = 'distributor_not_bound';
     public const LINE_STATUS_LEGACY_SALESMAN = 'legacy_salesman';
@@ -75,6 +76,7 @@ class ProfitLineRules
     public const LINE_STATUS_TEXT = [
         self::LINE_STATUS_MATCHED => '按合作线',
         self::LINE_STATUS_NATURAL => '自然单',
+        self::LINE_STATUS_ALLIANCE => '联盟内单',
         self::LINE_STATUS_LINE_MISSING => '未设合作线·待核对',
         self::LINE_STATUS_NOT_BOUND => '非本店职人·待核对',
         self::LINE_STATUS_LEGACY_SALESMAN => '旧规则-分销员',
@@ -643,34 +645,82 @@ class ProfitLineRules
      */
     public static function sourceInfo(array $row): array
     {
-        $mode = (string)($row['rule_mode'] ?? '');
-        $ls = (string)($row['line_status'] ?? '');
-        $name = (string)($row['distributor_name'] ?? '');
-        $rate = self::rateText($row['distributor_rate'] ?? 0);
-        // 对外合作线（line_type=2）：来源文案单独标识，避免与品牌联盟线内部合作线混淆
-        if ((int)($row['line_type'] ?? 0) === ProfitExternalRules::LINE_EXTERNAL) {
-            return ['type' => 'external', 'text' => '对外合作线·' . ($name !== '' ? $name : '外部职人') . ' ' . $rate . '%'];
+        $profitLine = (string)($row['profit_line'] ?? '');
+        // 两线口径（fix wave 2 · E1）：profit_line=alliance → 联盟内单；natural → 自然单；
+        // 旧快照 profit_line=''（含历史 20/80 / V4 / legacy）统一定为「历史快照」（不再出现旧线别词）。
+        if ($profitLine === 'alliance') {
+            return ['type' => 'alliance', 'text' => '联盟内单'];
         }
-        if ($mode === 'new') {
-            switch ($ls) {
-                case self::LINE_STATUS_MATCHED:
-                    return ['type' => 'line', 'text' => '分销职人·' . ($name !== '' ? $name : '职人') . ' ' . $rate . '%'];
-                case self::LINE_STATUS_NATURAL:
-                    return ['type' => 'natural', 'text' => '自然单（不扣佣）'];
-                case self::LINE_STATUS_LINE_MISSING:
-                    return ['type' => 'line_missing', 'text' => '未设合作线·待核对'];
-                case self::LINE_STATUS_NOT_BOUND:
-                    return ['type' => 'distributor_not_bound', 'text' => '非本品牌职人·待核对'];
+        if ($profitLine === 'natural') {
+            return ['type' => 'natural', 'text' => '自然单'];
+        }
+        return ['type' => 'legacy', 'text' => '历史快照'];
+    }
+
+    /**
+     * 统一读取快照 distribute_json 的分配行（兼容两种结构）：
+     *   - 两线新结构 {calc_version, profit_line, items:[...], platform:{rate,cents,amount}, merchant:{...}, ...}
+     *     → platform 行 + items 行 + merchant 行（联盟单 items 已含 deal_merchant=成交商户段，不再重复计 merchant）；
+     *   - 旧结构（行列表 / {lines:[...]}）→ 原样逐行读取。
+     * @return array<int,array{role_key:string,role_name:string,amount:float,cents:int}>
+     */
+    public static function distributeLegs($dist): array
+    {
+        if (!is_array($dist)) {
+            return [];
+        }
+        $names = [
+            'platform' => '平台', 'merchant' => '商户',
+            'bind_merchant' => '绑定商户', 'deal_merchant' => '成交商户',
+        ];
+        $isLines = !array_is_list($dist) && array_key_exists('items', $dist) && is_array($dist['items']);
+        if ($isLines) {
+            $legs = [];
+            if (isset($dist['platform']) && is_array($dist['platform'])) {
+                $cents = isset($dist['platform']['cents'])
+                    ? (int)$dist['platform']['cents'] : self::toCents($dist['platform']['amount'] ?? 0);
+                $legs[] = ['role_key' => 'platform', 'role_name' => '平台', 'amount' => self::fromCents($cents), 'cents' => $cents];
             }
-            return ['type' => 'natural', 'text' => '自然单（不扣佣）'];
+            $dealCovered = false;
+            foreach ($dist['items'] as $it) {
+                if (!is_array($it)) continue;
+                $rk = (string)($it['role_key'] ?? '');
+                if ($rk === '') continue;
+                $cents = isset($it['cents']) ? (int)$it['cents'] : self::toCents($it['amount'] ?? 0);
+                if ($rk === 'deal_merchant') {
+                    $dealCovered = true;
+                }
+                $legs[] = [
+                    'role_key' => $rk,
+                    'role_name' => $names[$rk] ?? (ProfitRuleRepository::ROLE_NAMES[$rk] ?? $rk),
+                    'amount' => self::fromCents($cents),
+                    'cents' => $cents,
+                ];
+            }
+            if (!$dealCovered && isset($dist['merchant']) && is_array($dist['merchant'])) {
+                $cents = isset($dist['merchant']['cents'])
+                    ? (int)$dist['merchant']['cents'] : self::toCents($dist['merchant']['amount'] ?? 0);
+                $legs[] = ['role_key' => 'merchant', 'role_name' => '商户', 'amount' => self::fromCents($cents), 'cents' => $cents];
+            }
+            return $legs;
         }
-        // legacy 或 V4 之前的旧快照
-        $isSalesman = $ls === self::LINE_STATUS_LEGACY_SALESMAN
-            || ($ls === '' && ((float)($row['distributor_fee'] ?? 0) > 0 || ((float)($row['distributor_rate'] ?? 0) > 0 && $name !== '')));
-        if ($isSalesman) {
-            return ['type' => 'legacy_salesman', 'text' => '分销职人（原分销员） ' . ($rate !== '0' ? $rate . '%' : '')];
+        // 旧结构：行列表（或 {lines:[...]}）
+        $list = isset($dist['lines']) && is_array($dist['lines']) ? $dist['lines'] : $dist;
+        $legs = [];
+        foreach ((array)$list as $row) {
+            if (!is_array($row)) continue;
+            $rk = (string)($row['role_key'] ?? $row['key'] ?? '');
+            if ($rk === '') continue;
+            $cents = (isset($row['cents']) && is_numeric($row['cents']))
+                ? (int)round((float)$row['cents']) : self::toCents($row['amount'] ?? 0);
+            $legs[] = [
+                'role_key' => $rk,
+                'role_name' => (string)($row['role_name'] ?? $rk),
+                'amount' => self::fromCents($cents),
+                'cents' => $cents,
+            ];
         }
-        return ['type' => 'legacy_natural', 'text' => '自然单（旧规则·不扣佣）'];
+        return $legs;
     }
 
     /** 结算/单笔公式中文 */

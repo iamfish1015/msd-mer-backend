@@ -21,7 +21,7 @@
 // |      UNIX_TIMESTAMP() 参与业务窗口。
 // |   4) 测试单/测试商户：复用已上线 TestDataIsolationService（配置
 // |      profit.test_order_ids / test.merchant_ids，默认 [547,990927] / [13,46]）。
-// |   5) 术语（严格）：平台分润佣金 / 分销职人佣金 / 商户毛利；
+// |   5) 术语（严格）：平台分润佣金 / 分润对象佣金 / 商户毛利；
 // |      禁止「平台抽成 / 平台服务费 / 毛利池 / 留存」。
 // +----------------------------------------------------------------------
 
@@ -77,24 +77,35 @@ final class V6FinanceSupport
     /** 分润快照状态：1 待结算 / 2 已结算 / 3 已冲正 */
     public const PROFIT_STATUS_TEXT = [1 => '待结算', 2 => '已结算', 3 => '已冲正'];
 
-    /** 规则模式：new=合作线 / legacy=旧规则 / 空=V4 之前的历史快照 */
+    /** 规则模式（W1-S2-2：新两线 lines 按 profit_line 展示 自然单/联盟内单；旧 new/legacy/空 统一「历史快照」） */
     public const RULE_MODE_TEXT = [
-        'new' => '合作线',
-        'legacy' => '旧规则',
-        'v1' => 'V4 引擎',
-        '' => '历史快照（V4 前，未标记）',
+        'lines' => '两线',
+        'new' => '历史快照',
+        'legacy' => '历史快照',
+        'v1' => '历史快照',
+        '' => '历史快照',
     ];
 
     /** 归属线状态（line_status） */
     public const LINE_STATUS_TEXT = [
-        'matched' => '合作线',
+        'matched' => '历史快照',
         'natural' => '自然单',
-        'line_missing' => '合作线未设·待核对',
-        'distributor_not_bound' => '非本店职人·待核对',
-        'legacy_salesman' => '旧规则·分销职人',
-        'legacy_natural' => '旧规则·自然单',
+        'alliance' => '联盟内单',
+        'line_missing' => '历史快照·待核对',
+        'distributor_not_bound' => '历史快照·待核对',
+        'legacy_salesman' => '历史快照',
+        'legacy_natural' => '历史快照',
         '' => '未标记',
     ];
+
+    /** 按 rule_mode + profit_line 取展示文案（唯一入口） */
+    public static function ruleModeText(string $ruleMode, string $profitLine = ''): string
+    {
+        if ($ruleMode === 'lines') {
+            return $profitLine === 'alliance' ? '联盟内单' : '自然单';
+        }
+        return self::RULE_MODE_TEXT[$ruleMode] ?? '历史快照';
+    }
 
     /** 商户提现单（eb_financial.status）：0 待审核 / 1 通过 / -1 未通过 */
     public const FINANCIAL_STATUS_TEXT = [
@@ -649,10 +660,10 @@ final class V6FinanceSupport
             'timezone' => self::TZ,
             'amount_unit' => '出参 *_cents 为整数分；不带 _cents 的为两位小数字符串（仅展示）',
             'amount_rule' => '含运费不含税；金额一律两位小数；千分位由前端处理',
-            'profit_source' => '以 eb_meishida_order_profit 分润快照为真源（calc_version / rule_mode 标记 legacy|new）',
+            'profit_source' => '以 eb_meishida_order_profit 分润快照为真源（两线 calc_version/rule_mode=lines，按 profit_line 区分自然单/联盟内单；旧快照为历史快照）',
             'period_field' => 'order_profit.create_time（快照生成时间，与既有 /mer/meishida/profit-line/bill/lst 同源）',
             'test_orders' => '排除：配置测试单(profit.test_order_ids) + 测试商户(test.merchant_ids=13/46) + is_test=1',
-            'terms' => '平台分润佣金 / 分销职人佣金 / 商户毛利（禁用"抽成/服务费/毛利池/留存"）',
+            'terms' => '平台分润佣金 / 角色分润 / 商户毛利（禁用"抽成/服务费/毛利池/留存"）',
             'missing' => 'null + degraded[]，禁止 0 兜底（表存在且确实 0 行时返真实 0）',
         ], $extra);
     }
@@ -668,7 +679,7 @@ final class V6FinanceSupport
             'balance_source' => 'eb_merchant.mer_money（商户余额；提现申请即扣减，与线上 /mer 提现页同一语义）',
             'ledger_source' => 'eb_shopping_credits_merchant_money_record（余额变动流水）+ eb_financial（提现单）；两者皆空时按分润快照派生并标 derived',
             'test_orders' => '排除：配置测试单 + 测试商户 + is_test=1',
-            'terms' => '平台分润佣金 / 分销职人佣金 / 商户毛利（禁用"抽成/服务费/毛利池/留存"）',
+            'terms' => '平台分润佣金 / 分润对象佣金 / 商户毛利（禁用"抽成/服务费/毛利池/留存"）',
             'missing' => 'null + degraded[]，禁止 0 兜底',
         ], $extra);
     }
