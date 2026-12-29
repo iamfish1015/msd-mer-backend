@@ -282,7 +282,15 @@ class B2bPayService
             throw new ValidateException('支付参数序列化失败');
         }
 
-        $sessionKey = $this->sessionKeyByUid($uid);
+        // 2026-12-29 用户态签名 702002：支付前小程序带 wx.login 新 code，优先用当次 code2session 的
+        // session_key 计算 signature（账号密码登录/多端登录/长时间停留都可能让库里的 session_key 过期）；
+        // code 缺失或换取失败时回落库里绑定的 session_key。
+        $wxCodeRaw = $order['wx_code'] ?? '';
+        $wxCode = is_string($wxCodeRaw) ? trim($wxCodeRaw) : '';
+        $sessionKey = $wxCode !== '' ? $this->sessionKeyByWxCode($wxCode, $uid) : '';
+        if ($sessionKey === '') {
+            $sessionKey = $this->sessionKeyByUid($uid);
+        }
         $paySig = hash_hmac('sha256', 'requestCommonPayment&' . $signData, $c['appkey']);
         $signature = hash_hmac('sha256', $signData, $sessionKey);
 
@@ -842,6 +850,43 @@ class B2bPayService
     // =====================================================================
     // 内部：用户 session_key / 消息推送加解密
     // =====================================================================
+
+    /**
+     * 2026-12-29：用小程序支付前 wx.login 的 code 换取最新 session_key（用户态签名 702002 修复）。
+     * 当前微信 openid 与账号绑定的 routine_openid 一致时顺带回写库，便于其他链路复用；
+     * 换取失败返回空串，由调用方回落 sessionKeyByUid()。
+     */
+    private function sessionKeyByWxCode(string $code, int $uid): string
+    {
+        // 换取与回写分开 try：回写失败绝不能丢弃已换到的新 session_key（微信侧旧 key 可能已作废）
+        $sessionKey = '';
+        $openid = '';
+        try {
+            $make = app()->make(WechatUserRepository::class);
+            $info = $make->getUserInfoByCode($code);
+            $sessionKey = (string)($info['session_key'] ?? '');
+            $openid = (string)($info['openid'] ?? '');
+        } catch (\Throwable $e) {
+            Log::warning('[msd:b2b wx_code refresh fail] ' . $e->getMessage());
+            return '';
+        }
+        if ($sessionKey === '') return '';
+        if ($uid > 0 && $openid !== '') {
+            try {
+                $user = app()->make(\app\common\repositories\user\UserRepository::class)->get($uid);
+                $wid = (int)($user['wechat_user_id'] ?? 0);
+                if ($wid > 0) {
+                    $row = Db::name('wechat_user')->where('wechat_user_id', $wid)->field('wechat_user_id,routine_openid')->find();
+                    if ($row && (string)($row['routine_openid'] ?? '') === $openid) {
+                        Db::name('wechat_user')->where('wechat_user_id', $wid)->update(['session_key' => $sessionKey]);
+                    }
+                }
+            } catch (\Throwable $e) {
+                Log::warning('[msd:b2b session_key writeback fail] ' . $e->getMessage());
+            }
+        }
+        return $sessionKey;
+    }
 
     /**
      * 取当前用户小程序 session_key（用户态签名 signature 用；不得下发给前端）

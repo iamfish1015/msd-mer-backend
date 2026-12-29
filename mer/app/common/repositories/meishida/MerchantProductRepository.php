@@ -1001,6 +1001,21 @@ class MerchantProductRepository
             // 三个键都为空（旧分类链路/降级）视为「未提交分类编码」，保留库中原值，避免误清
             if ($cateCode !== null) $params['cate_code'] = $cateCode;
         }
+        // 2026-12-29 分类树重建兼容（小程序「存草稿」报「平台分类不存在或不可用」）：
+        //   小程序 cate-v3.js 把 v3 码回填成旧 cate_id 时取的是映射表里 id 最小的旧行（如 1302 → 29「鸭肉」，
+        //   12-27 重建后已 is_show=0；当前启用的是 143「鸭分割件」）→ checkParams 判 cate_id 不可用整单失败。
+        //   以 v3 cate_code 为真源：提交的 cate_id 为空或不是启用中的平台类目时，改用 cateMap() 映射到的启用旧类目。
+        $fixCode = trim((string)($params['cate_code'] ?? ''));
+        if ($fixCode !== '') {
+            $fixOld = (int)($params['cate_id'] ?? 0);
+            $agentCls = \app\common\services\meishida\ProductAgentService::class;
+            if ($fixOld <= 0 || $agentCls::platformCategoryRow($fixOld) === null) {
+                $fixMap = $agentCls::cateMap();
+                if (!empty($fixMap[$fixCode])) {
+                    $params['cate_id'] = (int)$fixMap[$fixCode];
+                }
+            }
+        }
         if (isset($params['delivery_way']) && is_array($params['delivery_way'])) {
             $params['delivery_way'] = implode(',', array_values(array_unique(array_map('intval', $params['delivery_way']))));
         }

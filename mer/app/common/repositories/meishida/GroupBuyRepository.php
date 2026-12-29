@@ -879,6 +879,8 @@ class GroupBuyRepository
                             'description' => '社区团购-' . $sn,
                             'attach' => 'groupbuy',
                             'uid' => $uid,
+                            // 2026-12-29 支付前 wx.login code：后端用它换最新 session_key 算用户态签名（非字符串按空处理）
+                            'wx_code' => is_string($wxCodeRaw = request()->param('wx_code', '')) ? trim($wxCodeRaw) : '',
                         ]);
                         return [
                             'payable' => true,
@@ -901,13 +903,28 @@ class GroupBuyRepository
                         $degrade['degrade'] = 'b2b_error';
                         $degrade['channel'] = 'b2b';
                         $degrade['pay_channel'] = 'b2b';
-                        $degrade['message'] = '门店支付参数生成失败，请重新进入小程序后重试，或联系客服（订单号 ' . $sn . '）';
+                        $degrade['message'] = '支付登录态获取失败，请返回重试；如仍失败请重新登录或联系客服（订单号 ' . $sn . '）';
                         return $degrade;
                     }
                 }
+                // 已启用 B2b（switch=1）但渠道判定非 b2b（插件未就绪/探测异常/商户缺失）：
+                // 明确降级说明，绝不静默回退旧 v3（v3 在小程序 B2b 类目会被微信 banned）
+                Log::warning('[msd:group-buy pay channel] b2b enabled but channel=' . ($channel['channel'] ?? '')
+                    . ' reason=' . ($channel['reason'] ?? '') . ' sn=' . $sn);
+                $degrade['degrade'] = 'b2b_error';
+                $degrade['channel'] = 'b2b';
+                $degrade['pay_channel'] = 'b2b';
+                $degrade['message'] = '支付通道暂不可用，请稍后重试或联系客服（订单号 ' . $sn . '）';
+                return $degrade;
             }
         } catch (\Throwable $e) {
             Log::warning('[msd:group-buy pay channel] sn=' . $sn . ' ' . $e->getMessage());
+            // B2b 分支内异常：明确降级说明，不静默回退旧 v3
+            $degrade['degrade'] = 'b2b_error';
+            $degrade['channel'] = 'b2b';
+            $degrade['pay_channel'] = 'b2b';
+            $degrade['message'] = '支付通道暂不可用，请稍后重试或联系客服（订单号 ' . $sn . '）';
+            return $degrade;
         }
         try {
             if (!systemConfig('pay_weixin_open')) return $degrade;

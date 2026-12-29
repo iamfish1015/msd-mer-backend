@@ -386,6 +386,8 @@ class ProductTierPriceRepository extends BaseRepository
      * D-401 列表取价：spu/lst、recommend、商户商品、搜索共用一处注入。
      * 2026-12-23：价格 = 商品价（各 SKU 售价最低值）；tier_next_qty/tier_next_price 恒为 0；
      * 非普通商品/议价商品维持 CRMEB 原生价；cost 一律不下发（D-006）。
+     * 2026-12-29：多规格商品补 SKU 级价格区间 price_min/price_max（同价退化为单值）；
+     *   登录用户另下发划线价区间 ot_price_min/ot_price_max（游客不下发，D-660）。
      * 兼容两种行结构：spu 行（嵌套 product 数组）与商品行（顶层 cost/product_type）。
      */
     public function applyListPrices(array &$list, $userInfo): void
@@ -393,29 +395,63 @@ class ProductTierPriceRepository extends BaseRepository
         $isGuest = empty($userInfo);
         $customerType = $isGuest ? '' : (string)($userInfo['customer_type'] ?? '');
 
-        // 大客户专属价（商品级）：批量一次查，覆盖列表展示价
+        // 普通商品判定：顶层优先、嵌套 product 兜底（spu 行可能只在嵌套里带 product_type）
+        $isNormalItem = function (array $it): bool {
+            $ptype = $it['product_type'] ?? ($it['product']['product_type'] ?? 0);
+            return (int)$ptype === 0
+                && empty($it['product']['is_price_negotiable'])
+                && empty($it['is_price_negotiable']);
+        };
+
+        // 大客户专属价（商品级 + SKU 级）：与详情/下单 resolveUnitPrice 同口径——
+        // 仅已认证（customer_type 非空）生效；同商品/同 SKU 多分组命中取 cp_id 最小的一条（先到先得）
         $cpMap = [];
+        $cpSkuMap = [];
         $uid = $isGuest ? 0 : (int)($userInfo['uid'] ?? 0);
+        $hasCustomer = $uid > 0 && $customerType !== '';
         $ids = [];
+        $normalIds = [];
         foreach ($list as $item) {
             $pid = (int)($item['product_id'] ?? 0);
-            if ($pid > 0) $ids[$pid] = true;
+            if ($pid <= 0) continue;
+            $ids[$pid] = true;
+            if ($isNormalItem($item)) $normalIds[$pid] = true;
         }
-        if ($uid > 0 && $ids) {
+        if ($hasCustomer && $ids) {
             $gids = $this->groupIdsOf($uid);
             if ($gids) {
+                // 商品级 + SKU 级专属价一次取回；先到先得不覆盖，与 customerPriceRow() 的 find() 一致
                 $cpList = Db::name('meishida_customer_price')
                     ->whereIn('product_id', array_keys($ids))->where('status', 1)
-                    ->whereIn('group_id', $gids)->where('sku_unique', '')->select()->toArray();
-                foreach ($cpList as $cpRow) $cpMap[(int)$cpRow['product_id']] = $cpRow;
+                    ->whereIn('group_id', $gids)->order('cp_id', 'asc')->select()->toArray();
+                foreach ($cpList as $cpRow) {
+                    $cpPid = (int)$cpRow['product_id'];
+                    $cpSku = (string)($cpRow['sku_unique'] ?? '');
+                    if ($cpSku === '') {
+                        if (!isset($cpMap[$cpPid])) $cpMap[$cpPid] = $cpRow;
+                    }
+                    if (!isset($cpSkuMap[$cpPid][$cpSku])) $cpSkuMap[$cpPid][$cpSku] = $cpRow;
+                }
+            }
+        }
+
+        // 多规格区间：一次批量取回本页商品的可售 SKU 售价/划线价（隐藏 SKU 不进区间），避免 N+1
+        $skuRowsMap = [];
+        if ($normalIds) {
+            $skuRows = Db::name('store_product_attr_value')
+                ->whereIn('product_id', array_keys($normalIds))
+                ->where('is_show', 1)
+                ->field('product_id,`unique`,price,ot_price,is_default_select')
+                ->order('value_id', 'asc')
+                ->select()->toArray();
+            foreach ($skuRows as $skuRow) {
+                $skuRowsMap[(int)$skuRow['product_id']][] = $skuRow;
             }
         }
 
         foreach ($list as &$item) {
             $pid = (int)($item['product_id'] ?? 0);
-            $normal = (int)($item['product_type'] ?? 0) === 0
-                && empty($item['product']['is_price_negotiable'])
-                && empty($item['is_price_negotiable']);
+            $normal = $isNormalItem($item);
             $price = (float)($item['price'] ?? 0);
             if ($price <= 0 && !empty($item['product']) && is_array($item['product'])) {
                 $price = (float)($item['product']['price'] ?? 0);
@@ -423,14 +459,33 @@ class ProductTierPriceRepository extends BaseRepository
             if ($price <= 0 && $pid > 0) {
                 $price = $this->productUnitPrice($pid);
             }
+            $skuRows = $normal ? ($skuRowsMap[$pid] ?? []) : [];
             if ($normal) {
-                if (isset($cpMap[$pid])) {
-                    $price = $this->applyCustomerPrice($cpMap[$pid], $price);
+                // 我的价：已认证且命中专属价时，以「默认 SKU」的专属价（SKU 级优先、否则商品级）覆盖
+                // price/base_price，与详情/下单 resolveUnitPrice 同口径；无默认 SKU 行时回退商品级专属价
+                if ($hasCustomer) {
+                    $priced = false;
+                    foreach ($skuRows as $sr) {
+                        if ((int)($sr['is_default_select'] ?? 0) === 1 && (float)($sr['price'] ?? 0) > 0) {
+                            $srUnique = (string)($sr['unique'] ?? '');
+                            $cpRow = $cpSkuMap[$pid][$srUnique] ?? ($cpSkuMap[$pid][''] ?? null);
+                            if ($cpRow) {
+                                $price = $this->applyCustomerPrice($cpRow, (float)$sr['price']);
+                                $priced = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!$priced) {
+                        $fallbackCp = $cpMap[$pid] ?? ($cpSkuMap[$pid][''] ?? null);
+                        if ($fallbackCp) $price = $this->applyCustomerPrice($fallbackCp, $price);
+                    }
                 }
                 $ot = 0;
                 $visible = $price > 0 ? self::VISIBLE_OK : self::VISIBLE_NO_PRICE;
             } else {
-                $ot = (float)($item['ot_price'] ?? 0);
+                // D-660：游客不下发划线价
+                $ot = $isGuest ? 0 : (float)($item['ot_price'] ?? 0);
                 $visible = self::VISIBLE_OK;
             }
             $item['price'] = $price;
@@ -445,6 +500,44 @@ class ProductTierPriceRepository extends BaseRepository
             $tierLabel = $isMine ? $this->tierLabel($customerType) : '';
             $item['is_mine'] = $isMine;
             $item['tier_label'] = $tierLabel;
+
+            // 2026-12-29 多规格价格区间：SKU 售价最低~最高（同价退化为单值）；划线价仅登录可见
+            $priceMin = $normal ? 0.0 : $price;
+            $priceMax = $normal ? 0.0 : $price;
+            $otPriceMin = 0.0;
+            $otPriceMax = 0.0;
+            if ($normal && !empty($skuRows)) {
+                foreach ($skuRows as $skuRow) {
+                    $baseSkuPrice = (float)($skuRow['price'] ?? 0);
+                    if ($baseSkuPrice <= 0) continue;
+                    $skuFinal = $baseSkuPrice;
+                    if ($hasCustomer && isset($cpSkuMap[$pid])) {
+                        $skuUnique = (string)($skuRow['unique'] ?? '');
+                        $cpRow = $cpSkuMap[$pid][$skuUnique] ?? ($cpSkuMap[$pid][''] ?? null);
+                        if ($cpRow) $skuFinal = $this->applyCustomerPrice($cpRow, $baseSkuPrice);
+                    }
+                    if ($skuFinal <= 0) continue;
+                    if ($priceMin <= 0 || $skuFinal < $priceMin) $priceMin = $skuFinal;
+                    if ($skuFinal > $priceMax) $priceMax = $skuFinal;
+                    if (!$isGuest) {
+                        $otRaw = (float)($skuRow['ot_price'] ?? 0);
+                        if ($otRaw > $skuFinal + 0.0001) {
+                            if ($otPriceMin <= 0 || $otRaw < $otPriceMin) $otPriceMin = $otRaw;
+                            if ($otRaw > $otPriceMax) $otPriceMax = $otRaw;
+                        }
+                    }
+                }
+            }
+            if ($normal && $priceMin <= 0) {
+                // 无 SKU 行/无有效 SKU 价：沿用商品价
+                $priceMin = $price;
+                $priceMax = $price;
+            }
+            $item['price_min'] = round((float)$priceMin, 2);
+            $item['price_max'] = round((float)$priceMax, 2);
+            $item['ot_price_min'] = round((float)$otPriceMin, 2);
+            $item['ot_price_max'] = round((float)$otPriceMax, 2);
+
             if (!empty($item['product']) && is_array($item['product'])) {
                 unset($item['product']['cost']);
                 $item['product']['price'] = $price;
@@ -453,6 +546,10 @@ class ProductTierPriceRepository extends BaseRepository
                 $item['product']['base_price'] = $item['base_price'];
                 $item['product']['is_mine'] = $isMine;
                 $item['product']['tier_label'] = $tierLabel;
+                $item['product']['price_min'] = $item['price_min'];
+                $item['product']['price_max'] = $item['price_max'];
+                $item['product']['ot_price_min'] = $item['ot_price_min'];
+                $item['product']['ot_price_max'] = $item['ot_price_max'];
             }
             unset($item['cost']);
         }

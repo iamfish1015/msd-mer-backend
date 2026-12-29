@@ -152,6 +152,19 @@ class MeishidaBalanceRepository
         if ($switches['recharge_switch'] !== 1 || $switches['balance_func_status'] !== 1) {
             throw new ValidateException('余额充值功能已关闭');
         }
+        // 2026-12-29：B2b 启用期间关闭在线充值 —— 旧 v3 JSAPI 会被微信 banned，B2b 充值入账/退款链路暂未打通
+        try {
+            /** @var \app\common\services\pay\B2bPayService $b2bChk */
+            $b2bChk = app()->make(\app\common\services\pay\B2bPayService::class);
+            if ($b2bChk->isEnabled()) {
+                throw new ValidateException('余额充值暂未开放在线支付，请联系平台客服');
+            }
+        } catch (ValidateException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            Log::warning('[预存A线] 充值通道探测失败: ' . $e->getMessage());
+            throw new ValidateException('余额充值暂不可用，请稍后重试或联系客服');
+        }
         $payType = trim((string)($input['pay_type'] ?? 'routine'));
         if (!in_array($payType, self::PAY_TYPES, true)) throw new ValidateException('请选择正确的支付方式');
         $packageId = (int)($input['package_id'] ?? 0);

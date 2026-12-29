@@ -628,6 +628,34 @@ class StoreOrder extends BaseController
             return app('json')->status('success', '线下支付，请告知收银员', ['order_id' => $groupOrder['group_order_id']]);
         }
 
+        // 2026-12-29：旧版小程序（1.0.324 商品确认传 type=weixin）在 B2b 启用时禁止回落旧 v3（v3 会被微信 banned）
+        // 仅针对小程序来源的 type=weixin；H5/公众号（无小程序来源特征）与 offline/余额支付不受影响
+        if ($type === 'weixin') {
+            try {
+                $isMpClient = $this->request->header('Form-type') === 'routine'
+                    || $this->request->header('X-Source') === '9ed24b559c4b4c3c'
+                    || stripos((string)$this->request->header('referer'), 'servicewechat.com') !== false
+                    || stripos((string)$this->request->header('user-agent'), 'miniProgram') !== false;
+                if ($isMpClient) {
+                    /** @var \app\common\services\pay\B2bPayService $b2bGuard */
+                    $b2bGuard = app()->make(\app\common\services\pay\B2bPayService::class);
+                    if ($b2bGuard->isEnabled()) {
+                        \think\facade\Log::warning('[msd:order pay type guard] legacy type=weixin blocked sn=' . $groupOrder['group_order_sn']);
+                        return app('json')->status('error', '请更新小程序至最新版本后重试', [
+                            'channel' => 'b2b',
+                            'order_id' => $groupOrder['group_order_id'],
+                        ]);
+                    }
+                }
+            } catch (\Throwable $e) {
+                \think\facade\Log::warning('[msd:order pay type guard] ' . $e->getMessage());
+                return app('json')->status('error', '支付通道暂不可用，请稍后重试或联系客服', [
+                    'channel' => 'b2b',
+                    'order_id' => $groupOrder['group_order_id'],
+                ]);
+            }
+        }
+
         // B2b 门店助手支付（方案 A，2026-12-13 老板拍板）：
         // ① 自营直供订单（订单内全部商户 ∈ pay_self_merchants）→ B2b 线上收款（4493）
         // ② 撮合交易订单（含第三方商户，跨店组单一律按撮合）→ 不做线上代收，转线下对公/月结
@@ -667,6 +695,8 @@ class StoreOrder extends BaseController
                                 'description' => '每食达订单-' . $groupOrder['group_order_sn'],
                                 'attach' => 'order',
                                 'uid' => (int)$this->request->uid(),
+                                // 2026-12-29 支付前 wx.login code：后端用它换最新 session_key 算用户态签名（非字符串按空处理）
+                                'wx_code' => is_string($wxCodeRaw = $this->request->param('wx_code', '')) ? trim($wxCodeRaw) : '',
                             ]);
                             return app('json')->status('routine', '请完成支付', $params + [
                                 'channel' => 'b2b',
@@ -678,15 +708,28 @@ class StoreOrder extends BaseController
                         } catch (\Throwable $e) {
                             // 已判定走 B2b 但参数生成失败：明确报错，不回退 v3（v3 必被 banned）
                             \think\facade\Log::warning('[msd:order b2b prepay fail] sn=' . $groupOrder['group_order_sn'] . ' ' . $e->getMessage());
-                            return app('json')->status('error', '门店支付参数生成失败，请重新进入小程序后重试，或联系客服', [
+                            return app('json')->status('error', '支付登录态获取失败，请返回重试；如仍失败请重新登录或联系客服', [
                                 'channel' => 'b2b',
                                 'order_id' => $groupOrder['group_order_id'],
                             ]);
                         }
                     }
+                    // 已启用 B2b（switch=1）但渠道判定非 b2b（插件未就绪/探测异常/商户缺失）：
+                    // 明确报错，绝不静默回退旧 v3（v3 在小程序 B2b 类目会被微信 banned）
+                    \think\facade\Log::warning('[msd:order pay channel] b2b enabled but channel=' . ($channel['channel'] ?? '')
+                        . ' reason=' . ($channel['reason'] ?? '') . ' sn=' . $groupOrder['group_order_sn']);
+                    return app('json')->status('error', '支付通道暂不可用，请稍后重试或联系客服', [
+                        'channel' => 'b2b',
+                        'order_id' => $groupOrder['group_order_id'],
+                    ]);
                 }
             } catch (\Throwable $e) {
                 \think\facade\Log::warning('[msd:order pay channel] sn=' . ($groupOrder['group_order_sn'] ?? '') . ' ' . $e->getMessage());
+                // B2b 分支内异常：明确报错，不静默回退旧 v3
+                return app('json')->status('error', '支付通道暂不可用，请稍后重试或联系客服', [
+                    'channel' => 'b2b',
+                    'order_id' => $groupOrder['group_order_id'],
+                ]);
             }
         }
 
