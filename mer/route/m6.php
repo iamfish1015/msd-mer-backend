@@ -166,6 +166,7 @@ Route::post('profit/line/delete', function () {
     Route::post('product/create', 'm6.ProductPublish/create')->option(['_auth' => true, '_perm' => 'product.edit']);
     Route::post('product/update/:id', 'm6.ProductPublish/update')->option(['_auth' => true, '_perm' => 'product.edit']);
     Route::post('product/submit/:id', 'm6.ProductPublish/submit')->option(['_auth' => true, '_perm' => 'product.publish']);
+    Route::post('product/delete/batch', 'm6.ProductPublish/delBatch')->option(['_auth' => true, '_perm' => 'product.edit']);
     Route::post('product/delete/:id', 'm6.ProductPublish/del')->option(['_auth' => true, '_perm' => 'product.edit']);
     Route::get('product/detail/:id', 'm6.ProductPublish/detail')->option(['_auth' => true, '_perm' => 'product.edit']);
     Route::get('product/draft/list', 'm6.ProductPublish/draftLst')->option(['_auth' => true, '_perm' => 'product.edit']);

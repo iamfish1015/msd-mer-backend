@@ -417,10 +417,15 @@ class DeliveryStationRepository extends BaseRepository
     {
         $lat = 0;
         $lng = 0;
+        $platformShared = false;
+        $cityMerId = 0;
         if($params['switch_city']) {
+            $cityMerId = (int)($params['mer_id'] ?? 0);
             $merDeliveryType = (array)merchantConfig($params['mer_id'], 'mer_delivery_type');
             if ((int)systemConfig('platform_delivery_status') === 1) {
                 $merDeliveryType[] = DeliveryStation::TYPE_PLATFORM;
+                // 2026-12-30 平台同城站（type=3）对所有商户共享：同城下单统一走邮政同城
+                $platformShared = true;
             } else {
                 $merDeliveryType = array_diff($merDeliveryType, [DeliveryStation::TYPE_PLATFORM]);
             }
@@ -441,7 +446,19 @@ class DeliveryStationRepository extends BaseRepository
         unset($params['switch_city'], $params['latitude'], $params['longitude']);
 
         // 获取提货点列表
-        $list = $this->dao->search($params)->order('station_id DESC,create_time DESC')->select()->toArray();
+        $query = $this->dao->search($platformShared ? array_merge($params, ['mer_id' => '']) : $params);
+        if ($platformShared) {
+            // 同城：商户自有站点 + 平台同城站（type=3，不限归属商户，启用且未删除）
+            $query->where(function ($q) use ($cityMerId) {
+                $q->where('mer_id', $cityMerId)
+                    ->whereOr(function ($q2) {
+                        $q2->where('type', DeliveryStation::TYPE_PLATFORM)
+                            ->where('status', 1)
+                            ->where('is_del', 0);
+                    });
+            });
+        }
+        $list = $query->order('station_id DESC,create_time DESC')->select()->toArray();
         if ($lat && $lng) {
             // 计算距离
             foreach($list as &$item){
@@ -484,8 +501,17 @@ class DeliveryStationRepository extends BaseRepository
      */
     public function deliveryStationInfo(int $stationId, int $merId)
     {
-        $where = ['station_id' => $stationId, 'mer_id' => $merId, 'status' => 1];
-        $station = $this->getWhere($where);
+        // 2026-12-30 平台同城站（type=3）对所有商户共享：任意商户下单/平台派单均可读取；
+        // 商户自配送站/自提点（type!=3）仍要求 mer_id 归属一致。
+        $station = $this->dao->getSearch(['station_id' => $stationId, 'status' => 1])
+            ->where(function ($query) use ($merId) {
+                $query->where('mer_id', $merId)
+                    ->whereOr(function ($q) {
+                        $q->where('type', DeliveryStation::TYPE_PLATFORM)
+                            ->where('is_del', 0);
+                    });
+            })
+            ->find();
         if (!$station) {
             throw new ValidateException('提货点不存在');
         }

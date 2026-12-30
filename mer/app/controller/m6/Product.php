@@ -34,6 +34,8 @@ class Product extends BaseController
         'sales' => 'sales',
         'sort' => 'sort',
         'product_id' => 'product_id',
+        // 2026-12-30：商品名称首字母（拼音）排序（表达式在 V6ProductService::NAME_SORT_SQL）
+        'name' => 'name', 'store_name' => 'name',
         // 2026-12-27 老板确认加白：供货价 / 商户毛利（排序表达式在 V6ProductService::merchantList：缺值恒排最后，需 product.cost.view）
         'cost' => 'cost',
         'gross' => 'gross',

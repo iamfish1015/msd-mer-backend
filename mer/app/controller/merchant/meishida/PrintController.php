@@ -128,7 +128,7 @@ class PrintController extends BaseController
         try {
             $merId = $this->merId();
             if ($merId <= 0) throw new PrintException(PrintErrorCode::BAD_REQUEST, '请先登录品牌账号');
-            $in = $this->request->params(['doc_type', 'biz_type', 'biz_no', 'paper']);
+            $in = $this->request->params(['doc_type', 'biz_type', 'biz_no', 'paper', 'orientation']);
             foreach ($in as $k => $v) {
                 if ($v === null) $in[$k] = '';
             }

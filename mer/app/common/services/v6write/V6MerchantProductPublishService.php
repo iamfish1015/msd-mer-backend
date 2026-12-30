@@ -45,8 +45,12 @@ use app\common\services\meishida\ProductMaterialPendingService;
 use app\common\services\meishida\ProductPublishGuardService;
 use app\common\services\meishida\SkuNameService;
 use app\common\services\meishida\SkuUnitService;
+use app\common\repositories\store\product\SpuRepository;
+use app\common\services\v6\V6ProductDeleteService;
+use app\common\services\v6\V6ProductService;
 use app\common\services\v6\V6Support;
 use think\exception\ValidateException;
+use think\facade\Cache;
 use think\facade\Db;
 use think\facade\Log;
 
@@ -105,10 +109,11 @@ class V6MerchantProductPublishService
     const PRICE_STOCK_FIELDS = ['price', 'stock', 'cost', 'skus', 'tiers', 'save_type', 'request_id', 'idempotency_key', 'note'];
 
     /**
-     * SKU 级可保存字段白名单（2026-12-23 B1：每个规格自己的规格名称 / 售卖单位 / 包装规格）。
-     * 不在此列的 SKU 字段一律忽略（老端多传 weight/ot_price 等不报错、不落库）。
+     * SKU 级可保存字段白名单（2026-12-23 B1：每个规格自己的规格名称 / 售卖单位 / 包装规格；
+     * 2026-12-30 B2：新增逐规格净重 weight，商户端规格表可直接维护）。
+     * 不在此列的 SKU 字段一律忽略（老端多传 ot_price 等不报错、不落库）。
      */
-    const SKU_PATCH_FIELDS = ['price', 'stock', 'cost', 'sku', 'unit', 'box_spec'];
+    const SKU_PATCH_FIELDS = ['price', 'stock', 'cost', 'sku', 'unit', 'box_spec', 'weight'];
     /**
      * 「资料类」字段白名单：只有出现在这里的键才视为「改了资料」→ 待审/已通过时 409。
      * 用白名单而不是「payload 里所有键取反」，是因为 TP 会把路由变量（id/controller/action）合并进 param()，
@@ -551,6 +556,27 @@ class V6MerchantProductPublishService
                         $p['box_spec'] = $boxIn;
                     }
                 }
+                // 净重（kg，选填）：整件净重，供买家端净含量 / 折合斤价展示；空 = 0；负数 / 非数字拦下
+                if (array_key_exists('weight', $item)) {
+                    $wv = $item['weight'];
+                    if ($wv === null || $wv === '' || $wv === 0 || $wv === '0') {
+                        $p['weight'] = 0.0;
+                    } elseif (!is_numeric($wv)) {
+                        throw new V6WriteException(400, 'PARAM_INVALID', $lineLabel . '净重必须是数字',
+                            ['field' => 'skus[' . $idx . '].weight', 'value_id' => $rowVid]);
+                    } else {
+                        $wn = round((float)$wv, 2);
+                        if ($wn < 0) {
+                            throw new V6WriteException(400, 'PARAM_INVALID', $lineLabel . '净重不能为负',
+                                ['field' => 'skus[' . $idx . '].weight', 'value_id' => $rowVid]);
+                        }
+                        if ($wn > 999999.99) {
+                            throw new V6WriteException(400, 'PARAM_INVALID', $lineLabel . '净重数值过大',
+                                ['field' => 'skus[' . $idx . '].weight', 'value_id' => $rowVid]);
+                        }
+                        $p['weight'] = $wn;
+                    }
+                }
                 if ($p) $skuPatch[$rowVid] = $p;
             }
             // 同商品内规格名称不得重名：C 端「规格值串 → SKU」就是按这个串匹配的，
@@ -579,7 +605,7 @@ class V6MerchantProductPublishService
             }
         }
         if (!$patch && !$skuPatch && $costPatch === null && !$skuCostPatch) {
-            throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的字段（当前状态只允许改价格/库存/成本/规格名称/售卖单位/包装规格）', [
+            throw new V6WriteException(400, 'PARAM_INVALID', '没有可保存的字段（当前状态只允许改价格/库存/成本/规格名称/售卖单位/包装规格/净重）', [
                 'field' => 'body',
                 'allowed' => array_merge(self::SKU_PATCH_FIELDS, ['skus', 'tiers']),
             ]);
@@ -693,11 +719,14 @@ class V6MerchantProductPublishService
                 }
                 if (!$want) continue;
                 $got = Db::name('store_product_attr_value')->where('product_id', $pid)->where('value_id', $vid)
-                    ->field('sku' . ($unitColsReady ? ',unit,box_spec' : ''))->find() ?: [];
+                    ->field('sku,weight' . ($unitColsReady ? ',unit,box_spec' : ''))->find() ?: [];
                 foreach ($want as $f => $v) {
                     if ((string)($got[$f] ?? '') !== $v) {
                         $skuTextMismatch['value_id ' . $vid . '.' . $f] = ['want' => $v, 'actual' => (string)($got[$f] ?? '')];
                     }
+                }
+                if (array_key_exists('weight', $p) && abs((float)($got['weight'] ?? 0) - (float)$p['weight']) > 0.0001) {
+                    $skuTextMismatch['value_id ' . $vid . '.weight'] = ['want' => (float)$p['weight'], 'actual' => (float)($got['weight'] ?? 0)];
                 }
             }
             if ($skuTextMismatch) {
@@ -1352,6 +1381,9 @@ class V6MerchantProductPublishService
                         $mismatch['row' . $i . '.box_spec'] = ['want' => (string)$r['box_spec'], 'actual' => (string)($got['box_spec'] ?? '')];
                     }
                 }
+                if (abs((float)($got['weight'] ?? 0) - (float)$r['weight']) > 0.0001) {
+                    $mismatch['row' . $i . '.weight'] = ['want' => (float)$r['weight'], 'actual' => (float)($got['weight'] ?? 0)];
+                }
             }
             $pNow = Db::name('store_product')->where('product_id', $pid)->field('spec_type,price,stock,cost,unit_name')->find() ?: [];
             if ((int)($pNow['spec_type'] ?? -1) !== $specType) {
@@ -1745,8 +1777,12 @@ class V6MerchantProductPublishService
 
     /**
      * POST /m6/api/product/delete/:id
-     * 草稿软删（is_del=1）：只允许草稿(0)/已驳回(2)；待审/已通过 → 409（fail-closed）。
-     * 后台回收站（v6.ProductDelete）可恢复，故为软删而非物理删。
+     * 商户删除自己的商品（软删 is_del=1，写入平台后台回收站可恢复）。
+     * 口径（2026-12-30）：
+     *   · 草稿(0) / 已驳回(2) / 待审核(1) / 已通过(3，含在售 / 已下架 / 缺货) 一律可删；
+     *   · 唯一硬闸门 = 在途订单（未删单且未完成/未退款）：有则 409 PRODUCT_IN_USE，建议先下架、订单完成后再删；
+     *   · 删除同时下架（is_show=0）并同步 SPU 隐藏；清掉待审变更（在售商品的 audit_status 回到已通过）；
+     *   · 写 eb_meishida_product_recycle（与平台删除同结构，平台回收站可查看/恢复）。
      */
     public function deleteDraft(array $payload, array $ctx, int $merId, int $productId): array
     {
@@ -1757,23 +1793,165 @@ class V6MerchantProductPublishService
         }
         $read = $this->readBack($merId, $productId);
         $status = (int)$read['audit_status'];
-        if (!in_array($status, [self::AUDIT_DRAFT, self::AUDIT_REJECTED], true)) {
-            throw new V6WriteException(409, 'DRAFT_ONLY', '只有草稿/已驳回的商品可以删除；'
-                . '当前状态为「' . (self::AUDIT_STATUS_TEXT[$status] ?? (string)$status) . '」', [
-                    'audit_status' => $status,
-                    'allowed_status' => [self::AUDIT_DRAFT, self::AUDIT_REJECTED],
-                ]);
+        $p = Db::name('store_product')->where('product_id', $productId)->where('is_del', 0)->find();
+        if (!$p) {
+            throw new V6WriteException(404, 'NOT_FOUND', '商品不存在或已删除', ['product_id' => $productId]);
         }
-        $operator = V6WriteSupport::merchantOperator($ctx);
-        $now = V6WriteSupport::now();
+        if ((int)$p['mer_id'] !== $merId) {
+            throw new V6WriteException(403, 'TENANT_MISMATCH', '无权操作其它品牌的商品', ['missing' => 'mer.scope', 'product_id' => $productId]);
+        }
 
-        return Db::transaction(function () use ($merId, $productId, $adminId, $operator, $read, $now) {
-            Db::name('store_product')->where('product_id', $productId)->where('mer_id', $merId)
-                ->update(['is_del' => 1, 'is_show' => 0, 'status' => 0]);
-            try {
-                Db::name('store_spu')->where('product_id', $productId)->update(['status' => 0]);
-            } catch (\Throwable $e) {
+        // 在售/上架中有货：商户需先下架，再删除（与前端「先下架并继续」引导同口径）
+        $isOnSaleNow = (int)($p['is_show'] ?? 0) === 1
+            && (int)($p['status'] ?? 0) === 1
+            && (int)($p['stock'] ?? 0) > 0;
+        if ($isOnSaleNow) {
+            throw new V6WriteException(
+                409,
+                'PRODUCT_ON_SALE',
+                '该商品正在在售，不能直接删除，请先下架后再删除',
+                [
+                    'product_id' => $productId,
+                    'advice' => 'off_shelf',
+                    'can_off_shelf' => 1,
+                    'is_show' => 1,
+                    'status' => (int)($p['status'] ?? 0),
+                    'stock' => (int)($p['stock'] ?? 0),
+                    'audit_status' => $status,
+                    'hint' => '在售商品需先下架（下架后买家立即看不到，可随时重新上架），下架成功后再删除；历史订单不受影响',
+                ]
+            );
+        }
+
+        // 在途订单闸门（与平台删除 V6ProductDeleteService 同口径）
+        $o = null;
+        try {
+            /** @var V6ProductDeleteService $delSvc */
+            $delSvc = app()->make(V6ProductDeleteService::class);
+            $o = $delSvc->orderRefsMap([$productId])[$productId] ?? null;
+        } catch (V6WriteException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw new V6WriteException(503, 'DEPENDENCY_UNAVAILABLE', '订单引用校验服务暂不可用，请稍后重试');
+        }
+        $inflight = $o ? (int)$o['inflight'] : 0;
+        if ($inflight > 0) {
+            throw new V6WriteException(
+                409,
+                'PRODUCT_IN_USE',
+                '该商品有 ' . $inflight . ' 笔在途订单，不能删除，可先下架；订单完成后再删除',
+                [
+                    'product_id' => $productId,
+                    'order_count' => $inflight,
+                    'unpaid_count' => (int)($o['unpaid'] ?? 0),
+                    'paid_inflight_count' => (int)($o['paid_inflight'] ?? 0),
+                    'order_ids' => array_slice((array)($o['order_ids'] ?? []), 0, 5),
+                    'advice' => 'off_shelf',
+                ]
+            );
+        }
+
+        $operator = V6WriteSupport::merchantOperator($ctx);
+        $reqMeta = V6WriteSupport::requestMeta();
+        $now = V6WriteSupport::now();
+        $wasOnSale = (int)($p['is_show'] ?? 0) === 1;
+        $extRow = is_array($read['ext'] ?? null) ? $read['ext'] : [];
+        $pendingRaw = trim((string)($extRow['pending_payload'] ?? ''));
+        $hadPending = $pendingRaw !== '';
+        $salePrice = (float)($p['min_price'] ?? 0) > 0 ? (float)$p['min_price'] : (float)($p['price'] ?? 0);
+        $orderRef = [
+            'inflight_count' => 0,
+            'unpaid_count' => 0,
+            'paid_inflight_count' => 0,
+            'historical_count' => $o ? (int)$o['historical'] : 0,
+            'order_ids' => $o ? array_slice((array)($o['order_ids'] ?? []), 0, 20) : [],
+        ];
+        $profitRef = ['count' => 0, 'order_ids' => []];
+        $before = [
+            'product_id' => $productId,
+            'store_name' => (string)$p['store_name'],
+            'bar_code' => (string)($p['bar_code'] ?? ''),
+            'mer_id' => $merId,
+            'cate_id' => (int)($p['cate_id'] ?? 0),
+            'price' => $salePrice > 0 ? round($salePrice, 2) : null,
+            'stock' => isset($p['stock']) ? (int)$p['stock'] : null,
+            'status' => (int)($p['status'] ?? 0),
+            'status_text' => V6ProductService::STATUS_TEXT[(int)($p['status'] ?? 0)] ?? '未知',
+            'is_show' => (int)($p['is_show'] ?? 0),
+            'is_del' => 0,
+            'image' => (string)($p['image'] ?? ''),
+            'order_ref' => $orderRef,
+            'profit_ref' => $profitRef,
+            'snapshot_at' => $now,
+        ];
+
+        $out = Db::transaction(function () use ($merId, $productId, $adminId, $operator, $reqMeta, $read, $p, $extRow, $now, $status, $wasOnSale, $hadPending, $before, $orderRef, $profitRef) {
+            // 与平台删除同口径：只置 is_del/is_show 与清定时，不抹掉 status（恢复后仍能回到原状态口径）
+            $affected = Db::name('store_product')
+                ->where('product_id', $productId)->where('mer_id', $merId)->where('is_del', 0)
+                ->update([
+                    'is_del' => 1,
+                    'is_show' => 0,
+                    'auto_on_time' => null,
+                    'auto_off_time' => null,
+                ]);
+            if ($affected <= 0) {
+                throw new V6WriteException(409, 'ALREADY_DELETED', '商品已删除，请刷新后查看', ['product_id' => $productId]);
             }
+            // 待审区：删除即撤回待审变更；不能留下「待审核但无待审内容」的僵尸态：
+            //   已通过过的商品（audit_time 非空，含在售改价待审 kept_online）清待审后回已通过；
+            //   从未通过过的新商品待审删除后回草稿（恢复后仍是草稿可编辑）。
+            $extPatch = ['pending_payload' => null, 'pending_time' => null, 'update_time' => $now];
+            if ($status === self::AUDIT_PENDING) {
+                $hadAuditTime = trim((string)Db::name('meishida_product_ext')->where('product_id', $productId)->value('audit_time')) !== '';
+                $extPatch['audit_status'] = $hadAuditTime ? self::AUDIT_APPROVED : self::AUDIT_DRAFT;
+                $extPatch['reject_reason'] = '';
+            } elseif ($wasOnSale && $status === self::AUDIT_APPROVED) {
+                $extPatch['audit_status'] = self::AUDIT_APPROVED;
+                $extPatch['reject_reason'] = '';
+            }
+            try {
+                Db::name('meishida_product_ext')->where('product_id', $productId)->update($extPatch);
+            } catch (\Throwable $e) {
+                if ($hadPending) {
+                    throw new V6WriteException(500, 'READBACK_MISMATCH', '删除时清理待审变更失败，已回滚');
+                }
+            }
+
+            // 回收站记录（平台后台「商品回收站」可查看与恢复）
+            $batchNo = 'MD' . date('YmdHis') . substr(md5(uniqid('', true)), 0, 6);
+            $rec = Db::name('meishida_product_recycle')->where('product_id', $productId)->find();
+            $recycle = [
+                'mer_id' => $merId,
+                'store_name' => V6WriteSupport::cut((string)$p['store_name'], 128),
+                'state' => 1,
+                'delete_reason' => '商户自行删除',
+                'batch_no' => $batchNo,
+                'deleted_by' => $adminId,
+                'deleted_by_account' => V6WriteSupport::cut((string)($operator['account'] ?? ''), 32),
+                'deleted_by_name' => V6WriteSupport::cut(trim((string)($operator['name'] ?? '')) . '（商户）', 64),
+                'deleted_ip' => V6WriteSupport::cut((string)($reqMeta['ip'] ?? ''), 64),
+                'deleted_at' => $now,
+                'before_json' => V6WriteSupport::canonical($before),
+                'ref_json' => V6WriteSupport::canonical(['order' => $orderRef, 'profit' => $profitRef]),
+                'restored_by' => 0,
+                'restored_by_name' => '',
+                'restored_at' => null,
+                'purged_by' => 0,
+                'purged_by_name' => '',
+                'purged_at' => null,
+                'update_time' => $now,
+            ];
+            if ($rec) {
+                $recycle['delete_count'] = (int)$rec['delete_count'] + 1;
+                Db::name('meishida_product_recycle')->where('id', (int)$rec['id'])->update($recycle);
+            } else {
+                $recycle['product_id'] = $productId;
+                $recycle['delete_count'] = 1;
+                $recycle['create_time'] = $now;
+                Db::name('meishida_product_recycle')->insert($recycle);
+            }
+
             $row = (array)(Db::name('store_product')->where('product_id', $productId)->find() ?: []);
             if ((int)($row['is_del'] ?? 0) !== 1) {
                 throw new V6WriteException(500, 'READBACK_MISMATCH', '删除后回读异常：is_del 未置 1，已回滚');
@@ -1782,28 +1960,103 @@ class V6MerchantProductPublishService
                 'product.merchant.delete_draft',
                 [
                     'target' => ['type' => 'product', 'id' => $productId, 'sn' => (string)($row['bar_code'] ?? '')],
-                    'before' => ['is_del' => 0, 'audit_status' => (int)$read['audit_status']],
-                    'after' => ['is_del' => 1, 'is_show' => 0, 'status' => 0],
+                    'before' => [
+                        'is_del' => 0,
+                        'audit_status' => (int)$read['audit_status'],
+                        'is_show' => (int)($p['is_show'] ?? 0),
+                        'status' => (int)($p['status'] ?? 0),
+                    ],
+                    'after' => ['is_del' => 1, 'is_show' => 0, 'recycle_state' => 1, 'pending_cleared' => $hadPending ? 1 : 0],
                     'merchant_id' => $merId,
-                    'remark' => '商户删除草稿（软删）：' . V6WriteSupport::cut((string)($row['store_name'] ?? ''), 40),
+                    'remark' => '商户删除商品（软删，进回收站）：' . V6WriteSupport::cut((string)$p['store_name'], 40)
+                        . '；删除前状态：' . (self::AUDIT_STATUS_TEXT[$status] ?? (string)$status) . ($wasOnSale ? ' · 在售' : ''),
                 ],
-                array_merge(V6WriteSupport::requestMeta(), ['operator' => $operator, 'source' => 'merchant']),
+                array_merge($reqMeta, ['operator' => $operator, 'source' => 'merchant']),
                 ['domain' => 'product', 'module' => 'product', 'action' => 'delete'],
                 true
             );
-            return [
-                'product_id' => $productId,
-                'mer_id' => $merId,
-                'deleted' => 1,
-                'soft_delete' => 1,
-                'is_del' => 1,
-                'audit_status' => (int)$read['audit_status'],
-                'message' => '草稿已删除（可在平台后台回收站恢复）',
-                'operator' => ['merchant_admin_id' => $adminId, 'account' => (string)($operator['account'] ?? '')],
-                'readback' => 1,
-                'deleted_at' => $now,
-            ];
+            return ['deleted_at' => $now, 'batch_no' => $batchNo];
         });
+
+        // 删除后清理缓存 + SPU 隐藏（best-effort；与平台删除 afterChange 同口径）
+        try {
+            Cache::tag('get_product')->clear();
+            cache('_get_content_' . $productId, null);
+        } catch (\Throwable $e) {
+        }
+        try {
+            app()->make(SpuRepository::class)->changeStatus($productId, 0);
+        } catch (\Throwable $e) {
+            try {
+                Db::name('store_spu')->where('product_id', $productId)->update(['status' => 0]);
+            } catch (\Throwable $ignore) {
+            }
+        }
+
+        $msg = $status === self::AUDIT_DRAFT
+            ? '草稿已删除（可在平台后台回收站恢复）'
+            : '商品已删除（可在平台后台回收站恢复）';
+        return [
+            'product_id' => $productId,
+            'mer_id' => $merId,
+            'deleted' => 1,
+            'soft_delete' => 1,
+            'is_del' => 1,
+            'audit_status' => $status,
+            'was_on_sale' => $wasOnSale ? 1 : 0,
+            'pending_cleared' => $hadPending ? 1 : 0,
+            'message' => $msg,
+            'operator' => ['merchant_admin_id' => $adminId, 'account' => (string)($operator['account'] ?? '')],
+            'readback' => 1,
+            'batch_no' => (string)$out['batch_no'],
+            'deleted_at' => (string)$out['deleted_at'],
+        ];
+    }
+
+    /**
+     * POST /m6/api/product/delete/batch
+     * 批量删除（单次 ≤50；逐条独立事务 + 逐条结果，在途订单等失败项不影响其它商品）。
+     */
+    public function deleteBatch(array $params, array $ctx, int $merId): array
+    {
+        $raw = $params['ids'] ?? ($params['product_ids'] ?? []);
+        if (is_string($raw)) {
+            $raw = explode(',', $raw);
+        }
+        $ids = array_values(array_filter(array_unique(array_map('intval', (array)$raw)), static function ($v) {
+            return $v > 0;
+        }));
+        if (!$ids) {
+            throw new V6WriteException(400, 'PARAM_INVALID', '请先勾选商品', ['field' => 'ids']);
+        }
+        if (count($ids) > 50) {
+            throw new V6WriteException(400, 'BATCH_TOO_LARGE', '单次最多处理 50 件，请分批处理', [
+                'field' => 'ids', 'limit' => 50, 'count' => count($ids),
+            ]);
+        }
+        $success = 0;
+        $failed = 0;
+        $results = [];
+        foreach ($ids as $id) {
+            try {
+                $r = $this->deleteDraft(['product_id' => $id], $ctx, $merId, $id);
+                $success++;
+                $results[] = ['product_id' => $id, 'ok' => true, 'code' => 'OK', 'message' => (string)($r['message'] ?? '已删除')];
+            } catch (V6WriteException $e) {
+                $failed++;
+                $results[] = ['product_id' => $id, 'ok' => false, 'code' => $e->getErrorCode(), 'message' => $e->getMessage()];
+            } catch (\Throwable $e) {
+                $failed++;
+                $results[] = ['product_id' => $id, 'ok' => false, 'code' => 'INTERNAL_ERROR', 'message' => '处理失败，请稍后重试'];
+            }
+        }
+        return [
+            'total' => count($ids),
+            'success' => $success,
+            'failed' => $failed,
+            'results' => $results,
+            'message' => '已删除 ' . $success . ' 件' . ($failed > 0 ? '，' . $failed . ' 件未删除' : ''),
+        ];
     }
 
     /**

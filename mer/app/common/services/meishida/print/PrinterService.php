@@ -125,6 +125,8 @@ class PrinterService
                     . '（支持：' . implode('/', PrintTemplateService::DOC_PAPERS[$docType]) . '）'
             );
         }
+        $orientation = strtolower(trim((string)($in['orientation'] ?? 'portrait')));
+        if (!in_array($orientation, ['portrait', 'landscape'], true)) $orientation = 'portrait';
 
         $actor = $this->normalizeActor($actor);
         $merId = (int)$actor['mer_id'];
@@ -169,6 +171,7 @@ class PrinterService
             'paper' => $paper,
             'mer_id' => $merId,
         ]);
+        $snapshot['orientation'] = $orientation;
 
         // ---- 落任务 ----
         $created = $this->tasks->create([
@@ -345,6 +348,8 @@ class PrinterService
             throw new PrintException(PrintErrorCode::BAD_REQUEST, '单据类型 doc_type 必须是 pick/handover/receipt');
         }
         if ($bizNo === '') throw new PrintException(PrintErrorCode::BAD_REQUEST, '缺少单据号 biz_no');
+        $orientation = strtolower(trim((string)($in['orientation'] ?? 'portrait')));
+        if (!in_array($orientation, ['portrait', 'landscape'], true)) $orientation = 'portrait';
         $snapshot = $this->templates->snapshot($bizType, $bizNo, [
             'doc_type' => $docType,
             'paper' => $paper,
@@ -356,12 +361,15 @@ class PrinterService
             'printer_name' => (string)($in['printer_name'] ?? '（预览）'),
             'task_no' => '（预览，不落任务）',
             'reprint' => 0,
+            'orientation' => $orientation,
         ]);
         return [
             'doc_type' => $docType,
             'doc_type_name' => PrintTemplateService::DOC_TYPES[$docType],
             'paper' => $paper,
-            'paper_name' => PrintTemplateService::PAPER_NAMES[$paper] ?? $paper,
+            'paper_name' => (PrintTemplateService::PAPER_NAMES[$paper] ?? $paper)
+                . (PrintTemplateService::isLabelPaper($paper) && $paper !== 'label60x40' ? '（' . ($orientation === 'landscape' ? '横版' : '竖版') . '）' : ''),
+            'orientation' => $orientation,
             'biz_type' => $bizType,
             'biz_no' => $bizNo,
             'format' => $rendered['format'],
@@ -465,6 +473,8 @@ class PrinterService
         // 快照即真相：即使业务数据后来改了，打的仍是建任务那一刻的内容
         $payload['doc_type'] = (string)$task['doc_type'];
         $payload['paper'] = (string)$task['paper'];
+        $orientation = strtolower(trim((string)($payload['orientation'] ?? 'portrait')));
+        if (!in_array($orientation, ['portrait', 'landscape'], true)) $orientation = 'portrait';
 
         $meta = [
             'printed_at' => date('Y-m-d H:i:s'),
@@ -473,11 +483,24 @@ class PrinterService
             'task_no' => (string)$task['task_no'],
             'reprint' => $isReprint ? 1 : 0,
             'reprint_label' => $isReprint ? ('第 ' . $reprintSeq . ' 次补打') : '',
+            'orientation' => $orientation,
         ];
-        $rendered = $this->templates->render($payload, (string)$task['paper'], $meta);
+        if ((string)$task['doc_type'] === 'label'
+            && PrintTemplateService::isLabelPaper((string)$task['paper'])
+            && (string)$device['driver'] === 'feie') {
+            // 飞鹅标签机：Open_printLabelMsg 专用排版（SIZE/TEXT/QR 点阵坐标）
+            $rendered = [
+                'format' => 'text',
+                'content' => $this->templates->renderFeieLabel($payload, (string)$task['paper'], $meta, $orientation),
+                'rows' => 1,
+            ];
+        } else {
+            $rendered = $this->templates->render($payload, (string)$task['paper'], $meta);
+        }
         $job = [
             'doc_no' => (string)$task['doc_no'],
             'paper' => (string)$task['paper'],
+            'orientation' => $orientation,
             'format' => (string)$rendered['format'],
             'content' => (string)$rendered['content'],
             'task_no' => (string)$task['task_no'],
@@ -725,6 +748,8 @@ class PrinterService
     {
         $row = $this->tasks->present($task);
         $row['content'] = (string)($task['content_snapshot'] ?? '');
+        $ori = strtolower(trim((string)($row['payload']['orientation'] ?? 'portrait')));
+        $row['orientation'] = $ori === 'landscape' ? 'landscape' : 'portrait';
         $row['reprint_used'] = $this->tasks->reprintUsed(
             (int)$task['mer_id'],
             (string)$task['doc_type'],

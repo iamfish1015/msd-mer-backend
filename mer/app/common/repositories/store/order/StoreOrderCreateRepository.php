@@ -174,7 +174,16 @@ class StoreOrderCreateRepository extends StoreOrderRepository
                     throw new ValidateException("【{$merchantCart['mer_name']}】供货方暂未设置提货点，请切换其他配送方式");
                 }
             }
-            [$merTake, $merDelivery, $merCityTakes] = $this->validateDelivery($merchantCart['delivery_way']);
+            $merWayRaw = $merchantCart['delivery_way'] ?? '';
+            $merWayList = is_array($merWayRaw) ? $merWayRaw : explode(',', (string)$merWayRaw);
+            $merWayList = array_values(array_filter(array_map(static fn($v) => trim((string)$v), $merWayList), 'strlen'));
+            if (!$merWayList) {
+                // 2026-12-30 商户未配置配送方式（历史空值）时不施加商户级限制，按商品级 delivery_way 判定；
+                // 原逻辑把空值默认成「仅快递」，与商品「同城配送(3)」取交集为空 → 下单报「配送方式有误」。
+                [$merTake, $merDelivery, $merCityTakes] = [true, true, true];
+            } else {
+                [$merTake, $merDelivery, $merCityTakes] = $this->validateDelivery($merWayRaw);
+            }
 
             [$_merTake, $_merDelivery, $_merCityTakes] = [$merTake, $merDelivery,$merCityTakes];
             $product_cart = [];

@@ -30,7 +30,7 @@ class PrintDeviceRepository
     const CLOUD_PLATFORMS = ['none' => '无（浏览器/局域网）', 'feie' => '飞鹅', 'yilianyun' => '易联云', 'express' => '快递电子面单'];
 
     /** 纸型 */
-    const PAPERS = ['a4' => 'A4', 'mm80' => '80mm 热敏', 'mm58' => '58mm 热敏', 'label60x40' => '60×40 标签', 'waybill100x150' => '100×150 面单'];
+    const PAPERS = ['a4' => 'A4', 'mm80' => '80mm 热敏', 'mm58' => '58mm 热敏', 'label40x60' => '40×60 不干胶标签', 'label50x70' => '50×70 不干胶标签', 'label60x40' => '60×40 标签', 'waybill100x150' => '100×150 面单'];
 
     /**
      * 设备清单
@@ -175,6 +175,8 @@ class PrintDeviceRepository
             throw new PrintException(PrintErrorCode::DEVICE_NO_DRIVER, '不支持的接入方式：' . $driver);
         }
         $paper = (string)$pick('paper', 'a4');
+        // 兼容旧设备纸型别名：60x40 统一为 label60x40
+        if ($paper === '60x40') $paper = 'label60x40';
         if (!isset(self::PAPERS[$paper])) {
             throw new PrintException(PrintErrorCode::BAD_REQUEST, '不支持的纸型：' . $paper);
         }

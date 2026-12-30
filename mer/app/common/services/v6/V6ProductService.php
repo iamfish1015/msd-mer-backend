@@ -122,11 +122,15 @@ class V6ProductService
         'audit_status' => 'e.audit_status',
         'update_time' => 'e.update_time',
         'submit_time' => 'e.submit_time',
+        'name' => 'p.store_name',
         'audit_time' => 'e.audit_time',
     ];
 
     /** 售价口径 SQL（与 formatRow 展示同源：min_price>0 取 min_price，否则 price） */
     private const SALE_PRICE_SQL = '(CASE WHEN p.min_price > 0 THEN p.min_price ELSE p.price END)';
+
+    /** 商品名称首字母（拼音）排序：先剥掉开头标点/括号（【安井】按「安」排），再转 GBK 排序（GBK 序≈拼音 A→Z） */
+    private const NAME_SORT_SQL = "CONVERT(REGEXP_REPLACE(COALESCE(p.store_name, ''), '^[[:punct:][:space:]【】［］〔〕《》〈〉「」『』〖〗（）()“”‘’·]+', '') USING gbk)";
 
     /**
      * 审核队列行字段（分页查询用；2026-12-21 三态 state 筛选/排序分支必须与主查询取同一组列，
@@ -295,6 +299,9 @@ class V6ProductService
             // 2026-12-27 供货价排序（老板追加：金额类列给正倒序）：未录（NULL 或 <=0，页面显示「—」）恒排最后
             $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 THEN 1 ELSE 0 END ASC');
             $q->orderRaw('p.cost ' . (strtolower((string)$dir) === 'asc' ? 'ASC' : 'DESC'));
+        } elseif ($sort === 'name') {
+            // 2026-12-30：商品名称首字母（拼音 A→Z / Z→A）排序
+            $q->orderRaw(self::NAME_SORT_SQL . (strtolower((string)$dir) === 'asc' ? ' ASC' : ' DESC'));
         } else {
             $q->order($sortCol, $dir);
         }
@@ -308,6 +315,13 @@ class V6ProductService
             return (int)$r['product_id'];
         }, $rows);
         $ext = $this->extMap($ids);
+        // 2026-12-30：列表行下发「待审供货价」（卖家已提交、待平台通过的新值；与审核台 cost_impact 同源）
+        $pendingCostMap = [];
+        try {
+            $pendingCostMap = \app\common\services\meishida\ProductMaterialPendingService::pendingCostMap($ids);
+        } catch (\Throwable $e) {
+            $degraded[] = 'product.pending_cost_list';
+        }
         $merNames = $this->merNames(array_values(array_unique(array_map(static function ($r) {
             return (int)$r['mer_id'];
         }, $rows))));
@@ -321,7 +335,8 @@ class V6ProductService
 
         $list = [];
         foreach ($rows as $r) {
-            $list[] = $this->formatRow($r, $ext[(int)$r['product_id']] ?? null, $merNames, $cates, true, $degraded);
+            $item = $this->formatRow($r, $ext[(int)$r['product_id']] ?? null, $merNames, $cates, true, $degraded);
+            $list[] = $this->withPendingCost($item, $r, $pendingCostMap[(int)$r['product_id']] ?? null);
         }
 
         // 页签计数（2026-12-21：与列表**同一批筛选条件**，只去掉页签维度 → 切页签不会出现数字漂移）
@@ -642,6 +657,13 @@ class V6ProductService
         } catch (\Throwable $e) {
             $degraded[] = 'product.pending_list';
         }
+        // 2026-12-30：审核队列行也下发「待审供货价」具体数值（审核员打开队列/抽屉即可看到 旧 → 新）
+        $pendingCostMap = [];
+        try {
+            $pendingCostMap = \app\common\services\meishida\ProductMaterialPendingService::pendingCostMap($ids);
+        } catch (\Throwable $e) {
+            $degraded[] = 'product.pending_cost_list';
+        }
         $list = [];
         foreach ($rows as $r) {
             $pid = (int)$r['product_id'];
@@ -700,6 +722,7 @@ class V6ProductService
             $item['pending_fields'] = $pm['pending_fields'];
             $item['pending_time'] = (string)$pm['pending_time'];
             $item['kept_online'] = (int)$pm['kept_online'];
+            $item = $this->withPendingCost($item, $r, $pendingCostMap[$pid] ?? null);
             $list[] = $item;
         }
 
@@ -1018,6 +1041,9 @@ class V6ProductService
             // 2026-12-27 供货价排序（老板确认加白）：未填（NULL 或 <=0，页面显示「未填」）恒排最后
             $q->orderRaw('CASE WHEN p.cost IS NULL OR p.cost <= 0 THEN 1 ELSE 0 END ASC');
             $q->orderRaw('p.cost ' . $dirSql);
+        } elseif ($sort === 'name') {
+            // 2026-12-30：商品名称首字母（拼音 A→Z / Z→A）排序
+            $q->orderRaw(self::NAME_SORT_SQL . ' ' . $dirSql);
         } elseif ($sort === 'gross' || $sort === 'platform_fee' || $sort === 'line_fee') {
             // 2026-12-27 商户毛利（预估）/ 平台分润 / 分润对象（中间池）排序（老板确认加白，金额类列全给正倒序）：
             //   三项都是可分配利润（售价 − 供货价）的固定比例（自然单 40% / 50% / 10%，未设置分润对象时平台 90%），
@@ -1105,6 +1131,34 @@ class V6ProductService
     // ==================================================================
     // 行格式化
     // ==================================================================
+    /**
+     * 列表行补「待审供货价」字段（与商户端列表同一结构，前端 PendingCost 直接解析）。
+     * 审核期间 cost 仍是旧值（生效值），pending_cost.cost_pending.new 是卖家提交、待平台通过的新值。
+     */
+    private function withPendingCost(array $item, array $r, ?array $pc): array
+    {
+        if (!$pc) {
+            $item['has_cost_pending'] = 0;
+            $item['pending_cost'] = null;
+            return $item;
+        }
+        $rowCost = round((float)($r['cost'] ?? 0), 2);
+        $newCost = round((float)($pc['new'] ?? 0), 2);
+        $item['has_cost_pending'] = 1;
+        $item['pending_cost'] = [
+            'has_cost_pending' => 1,
+            'cost_pending'     => [
+                'old'         => $rowCost > 0 ? $rowCost : null,
+                'new'         => $newCost,
+                'delta'       => round($newCost - $rowCost, 2),
+                'old_is_null' => $rowCost > 0 ? 0 : 1,
+            ],
+            'pending_time'     => (string)($pc['pending_time'] ?? ''),
+            'sku_diff'         => $pc['sku_diff'] ?? [],
+        ];
+        return $item;
+    }
+
     private function formatRow(array $r, ?array $ext, array $merNames, array $cates, bool $withCost, array &$degraded): array
     {
         $pid = (int)$r['product_id'];

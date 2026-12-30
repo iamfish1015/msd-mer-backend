@@ -101,7 +101,7 @@ class ProductMaterialPendingService
         'is_import' => '是否进口', self::CONTENT_KEY => '商品详情',
         'video_cover' => '视频封面', 'product_advantage' => '产品优势',
         'fit_store' => '适合门店', 'recommend_way' => '推荐做法',
-        self::COST_KEY => '供货价',
+        self::COST_KEY => '供货价', self::SKU_COST_KEY => '供货价（规格）',
     ];
 
     /** @var bool|null 当前库是否已加 pending 列（null=未知） */

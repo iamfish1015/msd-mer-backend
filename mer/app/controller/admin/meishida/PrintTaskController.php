@@ -140,7 +140,7 @@ class PrintTaskController extends BaseController
     public function preview()
     {
         try {
-            $in = $this->request->params(['doc_type', 'biz_type', 'biz_no', 'paper', 'mer_id']);
+            $in = $this->request->params(['doc_type', 'biz_type', 'biz_no', 'paper', 'orientation', 'mer_id']);
             foreach ($in as $k => $v) {
                 if ($v === null) $in[$k] = '';
             }

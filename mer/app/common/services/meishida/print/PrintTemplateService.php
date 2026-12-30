@@ -35,7 +35,7 @@ class PrintTemplateService
         'pick' => ['a4', 'mm80', 'mm58'],
         'handover' => ['a4'],
         'receipt' => ['a4', 'mm80', 'mm58'],
-        'label' => ['mm58', 'mm80'],
+        'label' => ['mm58', 'mm80', 'label40x60', 'label50x70', 'label60x40'],
     ];
 
     /** 纸型 => 中文名 */
@@ -43,9 +43,39 @@ class PrintTemplateService
         'a4' => 'A4',
         'mm80' => '80mm 热敏',
         'mm58' => '58mm 热敏',
+        'label40x60' => '40×60 不干胶标签',
+        'label50x70' => '50×70 不干胶标签',
         'label60x40' => '60×40 标签',
         'waybill100x150' => '100×150 面单',
     ];
+
+    /** 不干胶标签纸：纸型 => [宽mm, 高mm]（竖版基准；label60x40 为旧命名固定 60×40） */
+    const LABEL_PAPERS = [
+        'label40x60' => [40, 60],
+        'label50x70' => [50, 70],
+        'label60x40' => [60, 40],
+    ];
+
+    /** 是否不干胶标签纸型 */
+    public static function isLabelPaper(string $paper): bool
+    {
+        return isset(self::LABEL_PAPERS[strtolower(trim($paper))]);
+    }
+
+    /**
+     * 标签纸实际排版宽高（mm）：竖版=纸张基准（40×60 / 50×70），横版=宽高互换（60×40 / 70×50）
+     * label60x40 旧纸型固定 60×40，不随方向变化。
+     * @return array{0:int,1:int} [宽mm, 高mm]
+     */
+    public static function labelDims(string $paper, string $orientation = 'portrait'): array
+    {
+        $paper = strtolower(trim($paper));
+        if ($paper === 'label60x40') return [60, 40];
+        $base = self::LABEL_PAPERS[$paper] ?? [40, 60];
+        $o = strtolower(trim($orientation));
+        if ($o === 'landscape') return [(int)$base[1], (int)$base[0]];
+        return [(int)$base[0], (int)$base[1]];
+    }
 
     /** 档位 => 中文名 */
     const SESSIONS = ['morning' => '早班 08:00', 'noon' => '午班 13:00'];
@@ -407,6 +437,24 @@ class PrintTemplateService
             'task_no' => '',
             'reprint' => 0,
         ], $meta);
+        $orientation = strtolower(trim((string)($meta['orientation'] ?? 'portrait')));
+        if (!in_array($orientation, ['portrait', 'landscape'], true)) $orientation = 'portrait';
+
+        // 2026-12-30：不干胶标签（40×60 / 50×70）→ HTML 标签页（浏览器打印 / 平台预览）
+        if (self::isLabelPaper($paper)) {
+            [$wmm, $hmm] = self::labelDims($paper, $orientation);
+            return [
+                'format' => 'html',
+                'content' => $this->renderHtmlLabel($doc, $paper, $meta, $orientation),
+                'doc_no' => (string)$doc['doc_no'],
+                'doc_type' => $docType,
+                'paper' => $paper,
+                'orientation' => $orientation,
+                'width_mm' => $wmm,
+                'height_mm' => $hmm,
+                'rows' => 1,
+            ];
+        }
 
         if ($paper === 'a4') {
             $content = $this->renderA4($doc, $meta);
@@ -619,6 +667,214 @@ td.c { text-align:center; } td.r { text-align:right; }
     }
 
     // ---------------- 80mm / 58mm 文本（飞鹅标记 / 纯文本） ----------------
+
+    // ---------------- 不干胶标签（40×60 / 50×70，横竖自适应） ----------------
+
+    /** 不干胶标签 HTML（浏览器打印 / 平台预览）：按纸型与横竖排版，字号随纸张大小自适应 */
+    protected function renderHtmlLabel(array $doc, string $paper, array $meta, string $orientation): string
+    {
+        $li = (array)($doc['label_info'] ?? []);
+        [$w, $h] = self::labelDims($paper, $orientation);
+        $tzMap = ['frozen' => '冷冻', 'chill' => '冷藏', 'ambient' => '常温'];
+        $zone = (string)($li['temp_zone'] ?? 'frozen');
+        $zoneText = $tzMap[$zone] ?? ($zone !== '' ? $zone : '冷冻');
+        $e = static function ($v): string {
+            return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
+        };
+        $minSide = min($w, $h);
+        $base = round(max(5.0, min(8.2, $minSide / 6.8)), 2);
+        $prod = round($base * 1.25, 2);
+        $head = round($base * 1.08, 2);
+        $foot = round($base * 0.86, 2);
+        $qrMm = (int)max(11, round($minSide * 0.32));
+        $pad = $w <= 40 ? '1.2mm' : '1.5mm';
+        $merName = (string)($li['mer_name'] ?? '') !== '' ? (string)$li['mer_name'] : '每食达';
+        $spec = trim((string)($li['spec'] ?? ''));
+        $product = trim((string)($li['product_name'] ?? '') . ($spec !== '' ? ' ' . $spec : ''));
+        $receiver = trim((string)($li['receiver_name'] ?? '') . ' ' . (string)($li['receiver_phone'] ?? ''));
+        $addr = (string)($li['receiver_address'] ?? '');
+        $station = trim((string)($li['station_name'] ?? '') . ' ' . (string)($li['route_line'] ?? ''));
+        $orderSn = (string)($li['order_sn'] ?? ($doc['doc_no'] ?? ''));
+        $logisticsNo = (string)($li['logistics_no'] ?? '');
+        $tagNo = (string)($li['tag_no'] ?? $orderSn);
+        $qrContent = (string)($li['qr_content'] ?? ($doc['qr_content'] ?? $orderSn));
+        $qrSvg = $this->qr->svg($qrContent);
+        $reprint = !empty($meta['reprint'])
+            ? '<div class="lb-reprint">[补打' . $e($meta['reprint_label'] ?? '') . ']</div>'
+            : '';
+        $qtyText = (int)($li['qty'] ?? 0) . ' 件 · ' . number_format((float)($li['weight_kg'] ?? 0), 2, '.', '') . ' kg';
+        $footParts = ['单号 ' . $orderSn];
+        if ($logisticsNo !== '') $footParts[] = '物流 ' . $logisticsNo;
+        $footParts[] = '标签 ' . $tagNo;
+        $footHtml = '';
+        foreach ($footParts as $fp) $footHtml .= '<span>' . $e($fp) . '</span>';
+
+        return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>同城标签 ' . $e($orderSn) . '</title><style>'
+            . '@page{size:' . $w . 'mm ' . $h . 'mm;margin:0}'
+            . '*{box-sizing:border-box}html,body{margin:0;padding:0}'
+            . 'body{font-family:"Microsoft YaHei",Arial,sans-serif;color:#000;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+            . '.lb{width:' . $w . 'mm;height:' . $h . 'mm;padding:' . $pad . ';overflow:hidden;display:flex;flex-direction:column;gap:0.45mm;font-size:' . $base . 'pt;page-break-after:always;break-after:page}'
+            . '.lb:last-child{page-break-after:auto;break-after:auto}'
+            . '.lb-top{display:flex;justify-content:space-between;gap:1mm;font-size:1.08em;font-weight:700;border-bottom:0.25mm solid #000;padding-bottom:0.35mm;line-height:1.15;flex-shrink:0}'
+            . '.lb-top .mer{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}'
+            . '.lb-top .tz{flex-shrink:0}'
+            . '.lb-body{flex:1;min-height:0;display:flex;gap:1mm;overflow:hidden}'
+            . '.lb-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:0.25mm;overflow:hidden}'
+            . '.lb-prod{font-size:1.25em;font-weight:700;line-height:1.16;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}'
+            . '.lb-qty{font-size:1em;font-weight:700;line-height:1.16}'
+            . '.lb-addr{font-size:1em;line-height:1.22;overflow:hidden}'
+            . '.lb-station{font-size:.86em;line-height:1.2;overflow:hidden}'
+            . '.lb-qr{width:' . $qrMm . 'mm;height:' . $qrMm . 'mm;flex-shrink:0;align-self:center;display:flex;align-items:center;justify-content:center}'
+            . '.lb-qr svg{width:100%;height:100%;display:block}'
+            . '.lb-qr .qr-fallback{font-size:4pt;text-align:center;word-break:break-all}'
+            . '.lb-ft{flex-shrink:0;border-top:0.2mm dashed #000;padding-top:0.35mm;font-size:.86em;line-height:1.2;display:flex;flex-wrap:wrap;gap:0 1.5mm;overflow:hidden}'
+            . '.lb-reprint{font-size:.86em;font-weight:700;flex-shrink:0}'
+            . '@media screen{body{background:#eef1f5;padding:6mm}.lb{background:#fff;margin:0 auto 5mm;box-shadow:0 1px 5px rgba(0,0,0,.22)}}'
+            . '</style></head><body><div class="lb">'
+            . '<div class="lb-top"><span class="mer">' . $e($merName) . '</span><span class="tz">' . $e($zoneText) . '</span></div>'
+            . $reprint
+            . '<div class="lb-body"><div class="lb-main">'
+            . '<div class="lb-prod">' . $e($product) . '</div>'
+            . '<div class="lb-qty">' . $e($qtyText) . '</div>'
+            . '<div class="lb-addr">' . $e($receiver) . '<br>' . $e($addr) . '</div>'
+            . ($station !== '' ? '<div class="lb-station">站区 ' . $e($station) . '</div>' : '')
+            . '</div><div class="lb-qr">' . $qrSvg . '</div></div>'
+            . '<div class="lb-ft">' . $footHtml . '</div>'
+            . '</div>'
+            . '<script>(function(){document.querySelectorAll(".lb").forEach(function(el){var fs=parseFloat(getComputedStyle(el).fontSize)||14;var g=0;function need(){var m=el.querySelector(".lb-main");return (m&&m.scrollHeight>m.clientHeight+1)||el.scrollHeight>el.clientHeight+1;}while(need()&&fs>6&&g++<40){fs=Math.max(6,fs-0.5);el.style.fontSize=fs+"px";}});})();</script></body></html>';
+    }
+
+    /**
+     * 飞鹅标签机内容（Open_printLabelMsg 指令：SIZE / TEXT / QR；1mm=8dots）
+     * 40×60 竖版 → SIZE 40,60；横版 → 60,40；50×70 竖版 → 50,70；横版 → 70,50。
+     */
+    public function renderFeieLabel(array $doc, string $paper, array $meta = [], string $orientation = 'portrait'): string
+    {
+        $li = (array)($doc['label_info'] ?? []);
+        [$wmm, $hmm] = self::labelDims($paper, $orientation);
+        $cw = $wmm * 8;
+        $ch = $hmm * 8;
+        $margin = 8;
+        $lineH = 26;
+        $fontDots = 24;
+        $asciiDots = 12;
+        $maxDots = $cw - $margin * 2;
+        $tzMap = ['frozen' => '冷冻', 'chill' => '冷藏', 'ambient' => '常温'];
+        $zone = (string)($li['temp_zone'] ?? 'frozen');
+        $zoneText = $tzMap[$zone] ?? ($zone !== '' ? $zone : '冷冻');
+        $merName = (string)($li['mer_name'] ?? '') !== '' ? (string)$li['mer_name'] : '每食达';
+        $spec = trim((string)($li['spec'] ?? ''));
+        $product = trim((string)($li['product_name'] ?? '') . ($spec !== '' ? ' ' . $spec : ''));
+        $receiver = trim((string)($li['receiver_name'] ?? '') . ' ' . (string)($li['receiver_phone'] ?? ''));
+        $addr = (string)($li['receiver_address'] ?? '');
+        $station = trim((string)($li['station_name'] ?? '') . ' ' . (string)($li['route_line'] ?? ''));
+        $orderSn = (string)($li['order_sn'] ?? ($doc['doc_no'] ?? ''));
+        $logisticsNo = (string)($li['logistics_no'] ?? '');
+        $tagNo = (string)($li['tag_no'] ?? $orderSn);
+        $qrContent = trim((string)($li['qr_content'] ?? ($doc['qr_content'] ?? $orderSn)));
+        if ($qrContent === '') $qrContent = $orderSn;
+
+        $qSize = (int)(round(min($cw, $ch) * 0.30 / 8) * 8);
+        $qSize = max(72, $qSize);
+        $gap = 8;
+        $footMaxDots = max(80, $cw - $margin * 2 - $qSize - $gap);
+
+        $mainLines = [];
+        $pushWrapped = static function (string $text, int $dots) use (&$mainLines, $fontDots, $asciiDots) {
+            $text = trim($text);
+            if ($text === '') return;
+            foreach (self::wrapDots($text, $dots, $fontDots, $asciiDots) as $ln) $mainLines[] = $ln;
+        };
+        $pushWrapped($merName . '  ' . $zoneText, $maxDots);
+        if (!empty($meta['reprint'])) {
+            $pushWrapped('[补打' . (string)($meta['reprint_label'] ?? '') . ']', $maxDots);
+        }
+        $pushWrapped($product, $maxDots);
+        $pushWrapped((int)($li['qty'] ?? 0) . '件 ' . number_format((float)($li['weight_kg'] ?? 0), 2, '.', '') . 'kg', $maxDots);
+        $pushWrapped('收货 ' . $receiver, $maxDots);
+        $pushWrapped('地址 ' . $addr, $maxDots);
+        if ($station !== '') $pushWrapped('站区 ' . $station, $maxDots);
+
+        $footTexts = ['单号 ' . $orderSn];
+        if ($logisticsNo !== '') $footTexts[] = '物流 ' . $logisticsNo;
+        $footTexts[] = '标签 ' . $tagNo;
+        $footLines = [];
+        foreach ($footTexts as $ft) {
+            foreach (self::wrapDots($ft, $footMaxDots, $fontDots, $asciiDots) as $ln) $footLines[] = $ln;
+        }
+        $footH = count($footLines) * $lineH;
+        $bottomH = max($qSize, $footH);
+        $mainBottom = $ch - $margin - $bottomH - $gap;
+        $maxMain = max(1, (int)floor(($mainBottom - $margin + ($lineH - $fontDots)) / $lineH));
+        if (count($mainLines) > $maxMain) {
+            $kept = array_slice($mainLines, 0, $maxMain);
+            $last = (string)array_pop($kept);
+            $kept[] = self::clipDots($last, $maxDots - $fontDots, $fontDots, $asciiDots) . '…';
+            $mainLines = $kept;
+        }
+
+        $esc = static function (string $s): string {
+            $s = str_replace(["\r", "\n", "\t"], ' ', $s);
+            return str_replace(['<', '>'], ['&lt;', '&gt;'], $s);
+        };
+        $out = '<SIZE>' . $wmm . ',' . $hmm . '</SIZE><DIRECTION>1</DIRECTION>';
+        $y = $margin;
+        foreach ($mainLines as $ln) {
+            $out .= '<TEXT x="' . $margin . '" y="' . $y . '" font="12" w="1" h="1" r="0">' . $esc($ln) . '</TEXT>';
+            $y += $lineH;
+        }
+        $fy = $ch - $margin - $bottomH;
+        foreach ($footLines as $ln) {
+            $out .= '<TEXT x="' . $margin . '" y="' . $fy . '" font="12" w="1" h="1" r="0">' . $esc($ln) . '</TEXT>';
+            $fy += $lineH;
+        }
+        $qx = $cw - $margin - $qSize;
+        $qy = $ch - $margin - $qSize;
+        $qw = $qSize <= 96 ? 3 : 4;
+        $out .= '<QR x="' . $qx . '" y="' . $qy . '" e="L" w="' . $qw . '">' . $esc($qrContent) . '</QR>';
+
+        return $out;
+    }
+
+    /** 按点阵宽度折行（中文 24dots / ASCII 12dots，font=12 简体中文） */
+    private static function wrapDots(string $text, int $maxDots, int $fontDots = 24, int $asciiDots = 12): array
+    {
+        $text = trim((string)preg_replace('/\s+/u', ' ', $text));
+        if ($text === '') return [];
+        $maxDots = max($fontDots, $maxDots);
+        $lines = [];
+        $cur = '';
+        $curW = 0;
+        $chars = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($chars as $ch) {
+            $w = strlen($ch) === 1 ? $asciiDots : $fontDots;
+            if ($curW + $w > $maxDots && $cur !== '') {
+                $lines[] = $cur;
+                $cur = '';
+                $curW = 0;
+            }
+            $cur .= $ch;
+            $curW += $w;
+        }
+        if ($cur !== '') $lines[] = $cur;
+        return $lines;
+    }
+
+    /** 按点阵宽度截断（不超宽） */
+    private static function clipDots(string $text, int $maxDots, int $fontDots = 24, int $asciiDots = 12): string
+    {
+        $maxDots = max(0, $maxDots);
+        $out = '';
+        $w = 0;
+        $chars = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($chars as $ch) {
+            $cw = strlen($ch) === 1 ? $asciiDots : $fontDots;
+            if ($w + $cw > $maxDots) break;
+            $out .= $ch;
+            $w += $cw;
+        }
+        return $out;
+    }
 
     /**
      * 同城标签（58mm 小票版式，飞鹅标记）：品牌/温区、商品规格、件数重量、收货人电话地址、订单号/物流号、二维码

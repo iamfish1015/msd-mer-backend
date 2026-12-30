@@ -75,9 +75,28 @@ abstract class AbstractPrintDriver
                 'response' => ['format' => 'html', 'content' => $html, 'note' => '浏览器打印：前端拿到 HTML 后调用 window.print()'],
             ];
         }
+        $paper = (string)($device['paper'] ?? 'mm80');
+        if (\app\common\services\meishida\print\PrintTemplateService::isLabelPaper($paper)) {
+            [$wmm, $hmm] = \app\common\services\meishida\print\PrintTemplateService::labelDims($paper, 'portrait');
+            $safeNo = str_replace(['<', '>'], ['&lt;', '&gt;'], $deviceNo);
+            $content = '<SIZE>' . $wmm . ',' . $hmm . '</SIZE><DIRECTION>1</DIRECTION>'
+                . '<TEXT x="10" y="10" font="12" w="1" h="1" r="0">打印测试页</TEXT>'
+                . '<TEXT x="10" y="40" font="12" w="1" h="1" r="0">' . $safeNo . '</TEXT>'
+                . '<TEXT x="10" y="70" font="12" w="1" h="1" r="0">纸型 ' . $paper . '</TEXT>'
+                . '<QR x="' . max(10, $wmm * 8 - 96) . '" y="' . max(10, $hmm * 8 - 96) . '" e="L" w="3">TEST-' . date('YmdHis') . '</QR>';
+            $job = [
+                'doc_no' => 'TEST-' . date('YmdHis'),
+                'paper' => $paper,
+                'format' => 'text',
+                'content' => $content,
+                'task_no' => '',
+                'reprint' => 0,
+            ];
+            return $this->print($device, $job);
+        }
         $job = [
             'doc_no' => 'TEST-' . date('YmdHis'),
-            'paper' => (string)($device['paper'] ?? 'mm80'),
+            'paper' => $paper,
             'format' => 'text',
             'content' => $this->buildTestText($device, $now),
             'task_no' => '',

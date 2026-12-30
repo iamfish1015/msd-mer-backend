@@ -83,6 +83,8 @@ class MerchantRepository extends BaseRepository
      */
     public function create(array $data)
     {
+        // 2026-12-30 新商户默认启用同城配送（邮政同城为平台主力配送方案）
+        $data['delivery_way'] = '3';
         return app()->make(MerchantCoreService::class)->createMerchant($data, function () use ($data) {
             return $this->dao->create($data);
         });
@@ -467,6 +469,9 @@ class MerchantRepository extends BaseRepository
         $data['is_margin'] = $margin['is_margin'] ?? 0;
         $data['margin'] = $margin['margin'] ?? 0;
         $data['ot_margin'] = $margin['margin'] ?? 0;
+
+        // 2026-12-30 新商户默认启用同城配送（邮政同城为平台主力配送方案）
+        $data['delivery_way'] = '3';
 
         // 处理管理员信息，如果存在则保留
         $admin_info = [];

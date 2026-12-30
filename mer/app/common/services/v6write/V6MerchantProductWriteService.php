@@ -234,10 +234,13 @@ class V6MerchantProductWriteService
             if ($ppChanged) $changedFields[] = 'product_params';
         }
 
-        // SKU：只允许改本商品已有 value_id 的价格/成本/库存（不增删规格）
+        // SKU：本通道（/m6/api/product/save，商户端「保存资料」）只落已有 value_id 的价格/成本/库存（不增删规格）。
+        // 2026-12-30 修：规格名（sku）/ 规格描述（detail）/ 售卖单位（unit）/ 包装规格（box_spec）不归本通道落库，
+        //   若显式带了与库里不同的值 → 直接 400 拒绝并指路「保存改价与库存」（/m6/api/product/update/:id 规格表），
+        //   不能再「校验通过但静默丢弃」——商户端曾同时改名称+规格后点「保存资料」，规格改动被静默还原。
         if (isset($params['skus']) && is_array($params['skus'])) {
             $skuRows = Db::name('store_product_attr_value')->where('product_id', $pid)
-                ->field('value_id,unique,price,cost,stock')->select()->toArray();
+                ->field('value_id,unique,sku,detail,unit,box_spec,price,cost,stock')->select()->toArray();
             $skuMap = [];
             foreach ($skuRows as $s) {
                 $skuMap[(int)$s['value_id']] = $s;
@@ -249,13 +252,40 @@ class V6MerchantProductWriteService
                     $errors['skus'] = '规格不存在或不属于该商品';
                     continue;
                 }
-                // 本通道只落 SKU 的价/成本/库存；若本次显式带了单位/包装规格，按同一必填口径先校验（空值不许提交）
                 $lineLabel = SkuNameService::rowLabel((int)$idx);
-                if (array_key_exists('unit', $item) && SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX) === '') {
-                    $errors['skus.' . $vid . '.unit'] = $lineLabel . '售卖单位不能为空';
+                $guide = '请点「保存改价与库存」提交规格表修改（保存资料不改规格）';
+                // 规格名（sku）：带了不同值 → 拒绝（相同值视为整行回传，忽略不报错）
+                if (array_key_exists('sku', $item)) {
+                    $inSkuName = SkuNameService::clean($item['sku']);
+                    if ($inSkuName !== SkuNameService::clean($skuMap[$vid]['sku'] ?? '')) {
+                        $errors['skus.' . $vid . '.sku'] = $lineLabel . '产品规格不能用「保存资料」修改，' . $guide;
+                    }
                 }
-                if (array_key_exists('box_spec', $item) && SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX) === '') {
-                    $errors['skus.' . $vid . '.box_spec'] = $lineLabel . '包装规格不能为空';
+                // 规格描述（detail）：本通道不改，带的组合与库里不同 → 拒绝
+                if (array_key_exists('detail', $item)) {
+                    $inCombo = SkuNameService::comboKey($item['detail']);
+                    $dbCombo = SkuNameService::comboKey($skuMap[$vid]['detail'] ?? '');
+                    if ($inCombo !== '' && $inCombo !== $dbCombo) {
+                        $errors['skus.' . $vid . '.detail'] = $lineLabel . '规格结构不能用「保存资料」修改，' . $guide;
+                    }
+                }
+                // 售卖单位：空值按必填拦截；非空但与库里不同 → 拒绝
+                if (array_key_exists('unit', $item)) {
+                    $inUnit = SkuUnitService::clean($item['unit'], SkuUnitService::UNIT_MAX);
+                    if ($inUnit === '') {
+                        $errors['skus.' . $vid . '.unit'] = $lineLabel . '售卖单位不能为空';
+                    } elseif ($inUnit !== SkuUnitService::clean($skuMap[$vid]['unit'] ?? '', SkuUnitService::UNIT_MAX)) {
+                        $errors['skus.' . $vid . '.unit'] = $lineLabel . '售卖单位不能用「保存资料」修改，' . $guide;
+                    }
+                }
+                // 包装规格：空值按必填拦截；非空但与库里不同 → 拒绝
+                if (array_key_exists('box_spec', $item)) {
+                    $inBox = SkuUnitService::clean($item['box_spec'], SkuUnitService::BOX_SPEC_MAX);
+                    if ($inBox === '') {
+                        $errors['skus.' . $vid . '.box_spec'] = $lineLabel . '包装规格不能为空';
+                    } elseif ($inBox !== SkuUnitService::clean($skuMap[$vid]['box_spec'] ?? '', SkuUnitService::BOX_SPEC_MAX)) {
+                        $errors['skus.' . $vid . '.box_spec'] = $lineLabel . '包装规格不能用「保存资料」修改，' . $guide;
+                    }
                 }
                 $patch = [];
                 foreach (['price' => 'price', 'cost' => 'cost', 'stock' => 'stock'] as $k => $rule) {

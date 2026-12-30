@@ -39,7 +39,7 @@ class FeieDriver extends AbstractPrintDriver
 
     public function supportedPapers(): array
     {
-        return ['mm80', 'mm58'];
+        return ['mm80', 'mm58', 'label40x60', 'label50x70', 'label60x40'];
     }
 
     /** 云平台探活：Open_queryPrinterStatus，返回 data 含"在线"/"离线" */
@@ -72,12 +72,16 @@ class FeieDriver extends AbstractPrintDriver
         if (trim($content) === '') {
             throw new PrintException(PrintErrorCode::DOC_EMPTY, '打印件为空，已阻止打印');
         }
+        // 2026-12-30：飞鹅标签机（40×60 / 50×70 不干胶）走专用接口 Open_printLabelMsg；小票纸仍走 Open_printMsg
+        $paper = strtolower(trim((string)($job['paper'] ?? '')));
+        $isLabel = \app\common\services\meishida\print\PrintTemplateService::isLabelPaper($paper);
+        $apiname = $isLabel ? 'Open_printLabelMsg' : 'Open_printMsg';
         $params = [
             'sn' => $sn,
             'content' => $content,
             'times' => max(1, (int)($job['times'] ?? $this->config->feieTimes())),
         ];
-        $resp = $this->call('Open_printMsg', $params);
+        $resp = $this->call($apiname, $params);
         $ok = (string)($resp['msg'] ?? '') === 'ok';
         return [
             'ok' => $ok,
@@ -85,7 +89,7 @@ class FeieDriver extends AbstractPrintDriver
             'error_msg' => $ok ? '' : ('飞鹅返回：' . (string)($resp['msg'] ?? 'unknown')),
             'request' => [
                 'driver' => 'feie',
-                'apiname' => 'Open_printMsg',
+                'apiname' => $apiname,
                 'sn' => $sn,
                 'user' => $this->config->feieUserMasked(),
                 'sig_algo' => 'sha1(user+ukey+stime)',

@@ -3,7 +3,8 @@
 // | 每食达 V6 · 商品「口径」唯一真源（2026-12-21）
 // +----------------------------------------------------------------------
 // | 老板 2026-12-21 14:51 拍板：**在售 = 审核通过 + 已上架 + 有库存**
-// |   SQL：is_del=0 AND is_show=1 AND status=1 AND audit_status=3 AND stock>0
+// |   SQL：is_del=0 AND is_show=1 AND status=1 AND audit_status IN (1,3) AND stock>0
+// |   2026-12-30：audit_status=1 且仍在售 = 在售商品改价/资料待审（kept_online），买家仍可购买 → 仍算在售
 // |
 // | 为什么要单独一个类：
 // |   改造前「在售」口径散在 4 处（商品库页签 / 商品库列表 / 商户端列表 / 商户列表在售数），
@@ -56,13 +57,18 @@ class V6ProductCaliber
     // SQL 片段
     // ==================================================================
 
-    /** 在售条件（默认别名 p/e） */
+    /**
+     * 在售条件（默认别名 p/e）
+     * 2026-12-30：在售商品改供货价/资料进待审期间保持上架（kept_online，e.audit_status=1 且 is_show=1）
+     *   → 仍算在售，不许从「在售」清单里消失（否则平台改价审核期间在售页签看不到这件商品）；
+     *   新商品待审是 is_show=0，不会混入。故 audit_status 取 1 或 3；未上架/无库存/非上架状态仍不算。
+     */
     public static function onSaleSql(string $p = 'p', string $e = 'e'): string
     {
         return $p . '.is_del = 0'
             . ' AND ' . $p . '.is_show = 1'
             . ' AND ' . $p . '.status = 1'
-            . ' AND ' . $e . '.audit_status = 3'
+            . ' AND ' . $e . '.audit_status IN (1, 3)'
             . ' AND COALESCE(' . $p . '.stock, 0) > 0';
     }
 

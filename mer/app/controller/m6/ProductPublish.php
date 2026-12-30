@@ -86,7 +86,7 @@ class ProductPublish extends BaseController
     }
 
     // ==================================================================
-    // POST /m6/api/product/delete/:id   （草稿软删）
+    // POST /m6/api/product/delete/:id   （软删：草稿/驳回/待审/在售均可，进回收站）
     // ==================================================================
     public function del($id)
     {
@@ -98,6 +98,22 @@ class ProductPublish extends BaseController
 
         $res = V6WriteSupport::run('product.merchant.delete_draft', 'merchant', array_merge($params, ['_product_id' => $productId]), $meta, function () use ($params, $ctx, $merId, $productId) {
             return ['data' => $this->svc->deleteDraft($params, $ctx, $merId, $productId)];
+        });
+        return json($this->withReplayed($res), (int)($res['http'] ?? 200));
+    }
+
+    // ==================================================================
+    // POST /m6/api/product/delete/batch   （批量删除，≤50，逐条结果）
+    // ==================================================================
+    public function delBatch()
+    {
+        [$merId, $ctx, $err] = $this->guard();
+        if ($err !== null) return $err;
+        $params = (array)$this->request->param();
+        $meta = $this->meta($ctx, $merId);
+
+        $res = V6WriteSupport::run('product.merchant.delete.batch', 'merchant', $params, $meta, function () use ($params, $ctx, $merId) {
+            return ['data' => $this->svc->deleteBatch($params, $ctx, $merId)];
         });
         return json($this->withReplayed($res), (int)($res['http'] ?? 200));
     }

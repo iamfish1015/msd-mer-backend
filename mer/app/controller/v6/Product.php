@@ -46,7 +46,7 @@ class Product extends BaseController
         'quality_score' => 'quality_score', 'quality' => 'quality_score',
         'audit_status' => 'audit_status',
         'update_time' => 'update_time', 'updatedAt' => 'update_time',
-        'name' => 'create_time', // 名称排序无意义且 store_name 未建索引 → 落到稳定次序（文档已注明）
+        'name' => 'name', 'store_name' => 'name', // 2026-12-30：商品名称首字母（拼音）排序（表达式在 V6ProductService::NAME_SORT_SQL）
     ];
 
     /**

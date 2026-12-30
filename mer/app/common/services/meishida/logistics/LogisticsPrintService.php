@@ -32,6 +32,7 @@ class LogisticsPrintService
 
     /** 允许的模板 */
     const TEMPLATES = ['label_60x40', 'delivery_note', 'handover'];
+    const LABEL_PAPERS = ['label40x60', 'label50x70', 'label60x40'];
 
     /** 订单快照中允许打单的状态（前置：wait_print；printed 仅补打） */
     const STATE_WAIT_PRINT = 'wait_print';
@@ -106,6 +107,16 @@ class LogisticsPrintService
         if (!in_array($template, self::TEMPLATES, true)) {
             throw new LogisticsException(LogisticsErrorCode::BAD_REQUEST, '不支持的打印模板：' . $template);
         }
+        // 2026-12-30：不干胶标签纸规格 + 横竖（不传时保持旧行为：云打印走 label_cloud_paper 默认 mm58）
+        $labelPaper = strtolower(trim((string)($params['paper'] ?? '')));
+        if ($labelPaper !== '' && !in_array($labelPaper, self::LABEL_PAPERS, true)) {
+            throw new LogisticsException(LogisticsErrorCode::BAD_REQUEST, '不支持的标签纸规格：' . $labelPaper . '（支持 40×60=label40x60 / 50×70=label50x70）');
+        }
+        $orientation = strtolower(trim((string)($params['orientation'] ?? '')));
+        if ($orientation !== '' && !in_array($orientation, ['portrait', 'landscape'], true)) {
+            throw new LogisticsException(LogisticsErrorCode::BAD_REQUEST, 'orientation 仅支持 portrait（竖版）/ landscape（横版）');
+        }
+        if ($orientation === '') $orientation = 'portrait';
         $reprintReason = trim((string)($params['reprintReason'] ?? ''));
         if ($isReprint && $reprintReason === '') {
             throw new LogisticsException(LogisticsErrorCode::PRINT_REPRINT_REASON_REQUIRED, '补打必须填写补打原因（reprintReason）', [
@@ -138,14 +149,14 @@ class LogisticsPrintService
         foreach ($orderIds as $oid) $lockKeys[] = 'print:oid:' . $oid;
         return $this->locks->withLocks($lockKeys, function () use (
             $merId, $params, $operator, $operatorRole, $printSource, $isReprint, $orderSns, $orderIds,
-            $template, $reprintReason, $qrVersionParam, $printerSn, $idemKey
+            $template, $reprintReason, $qrVersionParam, $printerSn, $idemKey, $labelPaper, $orientation
         ) {
             // 临界区内再次检查幂等（同 key 并发）
             if ($idemKey !== '') {
                 $replay = $this->replayIdem($idemKey, $merId, $operatorRole);
                 if ($replay !== null) return $replay;
             }
-            return $this->doPrint($merId, $orderSns, $orderIds, $template, $isReprint, $reprintReason, $qrVersionParam, $printerSn, $idemKey, $operator, $operatorRole, $printSource);
+            return $this->doPrint($merId, $orderSns, $orderIds, $template, $isReprint, $reprintReason, $qrVersionParam, $printerSn, $idemKey, $operator, $operatorRole, $printSource, $labelPaper, $orientation);
         }, 30, 8000);
     }
 
@@ -242,7 +253,9 @@ class LogisticsPrintService
         string $idemKey,
         array $operator,
         string $operatorRole,
-        string $printSource
+        string $printSource,
+        string $labelPaper = '',
+        string $orientation = 'portrait'
     ): array {
         // 1) 取订单（保持请求顺序；缺失 → ORDER_NOT_FOUND）
         $orders = $this->fetchOrders($orderSns, $orderIds);
@@ -442,6 +455,8 @@ class LogisticsPrintService
         $labelSnapshot = [
             'version' => 2,
             'template' => $template,
+            'paper' => $labelPaper,
+            'orientation' => $orientation,
             'printedAt' => $now,
             'cutoff' => $firstCutoff,
             'session' => $session,
@@ -558,7 +573,7 @@ class LogisticsPrintService
             $finalOrders[] = $this->orderResult($p);
         }
         // 7) 同城标签云打印：自动把每张标签发到云打印机（默认平台仓 P-01 58mm 小票）；失败不阻塞打单
-        $cloudPrint = $this->dispatchLabelCloudPrint($finalOrders, $operator, (string)$tx['taskNo']);
+        $cloudPrint = $this->dispatchLabelCloudPrint($finalOrders, $operator, (string)$tx['taskNo'], $labelPaper, $orientation);
 
         return [
             'taskId' => (int)$tx['taskId'],
@@ -567,6 +582,8 @@ class LogisticsPrintService
             'printSource' => $printSource,
             'operatorRole' => $operatorRole,
             'template' => $template,
+            'paper' => $labelPaper,
+            'orientation' => $orientation,
             'reprint' => $isReprint ? 1 : 0,
             'reprintReason' => $reprintReason,
             'cutoff' => $firstCutoff,
@@ -586,14 +603,14 @@ class LogisticsPrintService
      * 由 config/meishida_print.php 的 label_cloud_print（默认 true）/ label_cloud_paper（默认 mm58）控制；
      * 任何失败只记在返回值 cloudPrint 里，绝不影响打单本身。
      */
-    protected function dispatchLabelCloudPrint(array $finalOrders, array $operator, string $taskNo): array
+    protected function dispatchLabelCloudPrint(array $finalOrders, array $operator, string $taskNo, string $labelPaper = '', string $orientation = 'portrait'): array
     {
-        $out = ['enabled' => false, 'paper' => 'mm58', 'total' => 0, 'sent' => 0, 'queued' => 0, 'failed' => 0, 'items' => []];
+        $out = ['enabled' => false, 'paper' => $labelPaper !== '' ? $labelPaper : 'mm58', 'orientation' => $orientation, 'total' => 0, 'sent' => 0, 'queued' => 0, 'failed' => 0, 'items' => []];
         try {
             /** @var \app\common\services\meishida\print\PrintConfig $cfg */
             $cfg = app()->make(\app\common\services\meishida\print\PrintConfig::class);
             $out['enabled'] = $cfg->labelCloudPrint();
-            $out['paper'] = $cfg->labelCloudPaper();
+            $out['paper'] = $labelPaper !== '' ? $labelPaper : $cfg->labelCloudPaper();
             if (!$out['enabled']) return $out;
             /** @var \app\common\services\meishida\print\PrinterService $printer */
             $printer = app()->make(\app\common\services\meishida\print\PrinterService::class);
@@ -617,7 +634,8 @@ class LogisticsPrintService
                     'biz_type' => 'order',
                     'biz_no' => $sn,
                     'paper' => $paper,
-                    'idempotency_key' => 'LBL-' . substr(md5($taskNo . '|' . $sn . '|' . $idx . '|' . microtime(true)), 0, 24),
+                    'orientation' => $orientation,
+                    'idempotency_key' => 'LBL-' . substr(md5($taskNo . '|' . $sn . '|' . $idx . '|' . $paper . '|' . $orientation . '|' . microtime(true)), 0, 24),
                     'remark' => '同城打单自动云打印 ' . $taskNo,
                 ], $actor);
                 $queued = !empty($res['queued']);
@@ -959,6 +977,8 @@ class LogisticsPrintService
             'printSource' => (string)$task['print_source'],
             'operatorRole' => (string)$task['operator_role'],
             'template' => (string)$task['template'],
+            'paper' => (string)($label['paper'] ?? ''),
+            'orientation' => (string)($label['orientation'] ?? 'portrait'),
             'reprint' => (int)$task['reprint'],
             'reprintReason' => (string)$task['reprint_reason'],
             'cutoff' => (string)($label['cutoff'] ?? ($task['cutoff_at'] ?? '')),

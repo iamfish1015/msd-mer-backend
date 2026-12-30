@@ -30,7 +30,7 @@ class BrowserDriver extends AbstractPrintDriver
 
     public function supportedPapers(): array
     {
-        return ['a4'];
+        return ['a4', 'label40x60', 'label50x70', 'label60x40'];
     }
 
     /** 浏览器打印依赖操作员本机浏览器：不做云端探活，状态恒为 2（未知/不适用） */
@@ -43,7 +43,7 @@ class BrowserDriver extends AbstractPrintDriver
     {
         $this->assertPaper($job);
         if ((string)($job['format'] ?? '') !== 'html') {
-            throw new PrintException(PrintErrorCode::DEVICE_PAPER_MISMATCH, '浏览器打印只接受 A4 HTML 打印件');
+            throw new PrintException(PrintErrorCode::DEVICE_PAPER_MISMATCH, '浏览器打印只接受 HTML 打印件');
         }
         $html = (string)($job['content'] ?? '');
         if (trim($html) === '') {
@@ -56,7 +56,7 @@ class BrowserDriver extends AbstractPrintDriver
             'request' => [
                 'driver' => 'browser',
                 'device_no' => (string)($device['device_no'] ?? ''),
-                'paper' => 'a4',
+                'paper' => (string)($job['paper'] ?? 'a4'),
                 'format' => 'html',
                 'bytes' => strlen($html),
                 'open_window' => true,
