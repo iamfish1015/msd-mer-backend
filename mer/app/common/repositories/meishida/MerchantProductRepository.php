@@ -230,17 +230,50 @@ class MerchantProductRepository
             $payload, $product, $extBefore, $attrBefore, $contentBefore, $auditRequired, $pendingSupported
         );
         $wasLive = $decision['live'];
-        $wasApproved = $decision['approved'];
         $reaudit = $decision['reaudit'];
         $usePending = $decision['use_pending'];
-        // 2026-12-20 P0 + G8「供货价修改需平台审核」：只要商品有「对外生效版本」（在售 或 审核已通过，含已下架），
-        // 小程序链改供货价 → fail-closed 拦下并指路电脑端（小程序本期不做待审 UI，绝不静默直改分润基数）。
-        if ($wasApproved && $auditRequired && $pendingSupported) {
-            $this->assertCostChangeNeedsAudit($payload, $product, (int)$id);
-        }
+        // 2026-12-31 老板拍板「小程序改供货价也走待审」：只要有「对外生效版本」（在售 / 审核已通过 /
+        // 已有供货价待审），小程序链改供货价的新值写进 ext.pending_payload（cost / sku_cost），
+        // 主表与 SKU 保持旧值、ext.audit_status 转待审 —— 与电脑端同一条平台审核队列（审核台展示旧→新，
+        // 通过后由 ProductMaterialPendingService::apply() 落新值；审核期间分润仍按旧供货价结算）。
+        // 售价/库存照常即时生效；增删规格无法逐行对齐，仍在 splitCostForPendingLegacy() 里 fail-closed 拦下。
+        $pendingNow = \app\common\services\meishida\ProductMaterialPendingService::load($id);
+        $pendingOnlyCost = !empty($pendingNow)
+            && !array_diff(array_keys($pendingNow), [
+                \app\common\services\meishida\ProductMaterialPendingService::COST_KEY,
+                \app\common\services\meishida\ProductMaterialPendingService::SKU_COST_KEY,
+            ]);
+        $costReviewRequired = $auditRequired && $pendingSupported && (
+            \app\common\services\meishida\ProductMaterialPendingService::costReviewRequired(
+                (int)($extBefore['audit_status'] ?? -1),
+                (int)($product['is_show'] ?? 0)
+            ) || $pendingOnlyCost
+        );
         $pendingMaterial = [];
+        $costPending = [];
+        $costCancelKeys = [];
+        $costDropProduct = false;
+        $costCancelStale = false;
+        $costReverted = 0;
+        // 2026-12-31：新端（小程序编辑页回显「待审新价」）带 cost_pending_aware=1 + cost_pending_ack（加载时的待审基线摘要）——
+        // 把某规格供货价改回「当前生效价」保存 = 撤销该规格的待审供货价；
+        // 旧端/电脑端输入框只看得到生效价，回传同值只表示「没改供货价」→ 不动待审区；
+        // 基线不一致（他人已更新/清空待审）→ 不撤销，回执 cost_cancel_stale=1 让编辑页刷新。
+        $costPendingAware = !empty($payload['cost_pending_aware']);
+        $costPendingAck = is_scalar($payload['cost_pending_ack'] ?? null) ? trim((string)$payload['cost_pending_ack']) : '';
         $writePayload = $payload;
         $productRepo = app()->make(ProductRepository::class);
+        if ($costReviewRequired) {
+            [$writePayload, $costPending, $costCancelKeys, $costDropProduct, $costCancelStale, $costReverted] =
+                $this->splitCostForPendingLegacy($writePayload, $product, (int)$id, $pendingNow, $costPendingAware, $costPendingAck);
+            if ($costPending || $costCancelKeys || $costDropProduct) {
+                // G5 同权（2026-12-20 定稿）：改/撤供货价 = 改价权限 product.price.edit（电脑端同一操作强制此码，小程序旧链补齐）
+                $this->staff($uid, $merId, 'product.price.edit');
+            }
+        } elseif ($this->payloadChangesCost($writePayload, $product, (int)$id)) {
+            // 草稿/驳回且未上架（改供货价直接写库，不生成待审）：同样必须 product.price.edit（与电脑端 G5 同权，fail-closed）
+            $this->staff($uid, $merId, 'product.price.edit');
+        }
         if ($usePending) {
             // 先按「新值」跑一遍归一+校验（不写库），把规范后的新值与待审区字段摘出来；
             // 再用「旧值」覆盖写库 payload —— 主表/SPU 因此一个字节都不会被新值碰到。
@@ -319,14 +352,60 @@ class MerchantProductRepository
                 'reject_reason' => '',
             ]);
         }
-        if ($usePending) {
-            // 在售 + 需审核 + 资料变更：不下架、不切 SPU，只把新值落待审区（主表已是旧值）
-            Db::transaction(function () use ($id, $pendingMaterial) {
-                \app\common\services\meishida\ProductMaterialPendingService::merge($id, $pendingMaterial);
-                $this->saveAuditStatus($id, self::AUDIT_PENDING, [
-                    'submit_time' => date('Y-m-d H:i:s'),
+        $pendingAuditAfter = null;
+        if ($usePending || $costPending || $costCancelKeys || $costDropProduct) {
+            // 在售 + 需审核：不下架、不切 SPU，只把新值落待审区（主表/SKU 已是旧值）；
+            // 仅撤销（改回生效价）且待审区清空时，审核态复位「已通过」，商品上下架不动
+            $pendingAuditAfter = Db::transaction(function () use ($id, $pendingMaterial, $costPending, $costCancelKeys, $costDropProduct, $usePending, $product) {
+                $svc = \app\common\services\meishida\ProductMaterialPendingService::class;
+                $svc::lock($id);
+                if ($pendingMaterial) {
+                    $svc::merge($id, $pendingMaterial);
+                }
+                $hasCancel = !empty($costCancelKeys) || $costDropProduct;
+                if ($hasCancel) {
+                    $svc::dropCostEntries($id, $costCancelKeys, $costDropProduct);
+                }
+                if ($costPending) {
+                    $svc::merge($id, $costPending);
+                }
+                if ($usePending || $costPending) {
+                    $this->saveAuditStatus($id, self::AUDIT_PENDING, [
+                        'submit_time' => date('Y-m-d H:i:s'),
+                        'reject_reason' => '',
+                    ]);
+                    return self::AUDIT_PENDING;
+                }
+                if (!$hasCancel) {
+                    return null;
+                }
+                $remain = $svc::load($id);
+                if (!empty($remain)) {
+                    // 其余规格/字段仍在待审：保持待审态
+                    $this->saveAuditStatus($id, self::AUDIT_PENDING, ['reject_reason' => '']);
+                    return self::AUDIT_PENDING;
+                }
+                // 待审区已空：只有「本来就有已通过基线（有审核时间快照 / 已通过 / 在售）」的商品才复位「已通过」；
+                // 加锁后重读 ext 行（不用事务外旧快照），无基线的（如首次待审的草稿）保持原状态，不能借撤销把商品标成已通过
+                $extNow = Db::name(self::EXT_TABLE)->where('product_id', $id)->find() ?: [];
+                $nowStatus = isset($extNow['audit_status']) ? (int)$extNow['audit_status'] : null;
+                $keepTime = trim((string)($extNow['audit_time'] ?? ''));
+                $hasApprovedBaseline = $keepTime !== '' || $nowStatus === self::AUDIT_APPROVED || (int)($product['is_show'] ?? 0) === 1;
+                if (!$hasApprovedBaseline) {
+                    // 原本就没有已通过版本（草稿/未上架且无审核时间快照）：不能留着 1（待审区空却卡在「审核中」→ publish 恒返回审核中），回草稿
+                    $this->saveAuditStatus($id, self::AUDIT_DRAFT, ['reject_reason' => '']);
+                    return self::AUDIT_DRAFT;
+                }
+                $extra = [
+                    'audit_time' => $keepTime !== '' ? $keepTime : date('Y-m-d H:i:s'),
                     'reject_reason' => '',
-                ]);
+                ];
+                if (isset($extNow['audit_admin_name']) && (string)$extNow['audit_admin_name'] !== '') {
+                    $extra['audit_admin_id'] = (int)($extNow['audit_admin_id'] ?? 0);
+                    $extra['audit_admin_name'] = (string)$extNow['audit_admin_name'];
+                }
+                $this->saveAuditStatus($id, self::AUDIT_APPROVED, $extra);
+                return self::AUDIT_APPROVED;
             });
         } elseif ($reaudit) {
             if ($wasLive) {
@@ -342,9 +421,21 @@ class MerchantProductRepository
                 $this->saveAuditStatus($id, self::AUDIT_DRAFT, ['reject_reason' => '']);
             }
         }
-        // 落库后的审核状态与上下架一律取 auditDecision() 的预判，不在这里二次判断（避免两套口径）
-        $auditAfter = $decision['audit_after'];
-        if ($usePending) {
+        // 落库后的审核状态与上下架一律取 auditDecision() 的预判，不在这里二次判断（避免两套口径）；
+        // 例外：供货价进待审区 / 改回生效价撤销待审 → 以待审区事务的结论为准（审核队列只查 audit_status=1）
+        $auditAfter = $pendingAuditAfter !== null ? $pendingAuditAfter : $decision['audit_after'];
+        $hasCostCancel = !empty($costCancelKeys) || $costDropProduct;
+        if ($costPending) {
+            $message = ($costReverted > 0 ? '已撤销 ' . $costReverted . ' 项待审供货价；' : '')
+                . '售价/库存已生效；供货价已提交平台审核，审核期间仍按原供货价结算';
+            if ($usePending) {
+                $message = '已保存并提交资料变更审核；' . $message;
+            }
+        } elseif ($hasCostCancel) {
+            $message = $auditAfter === self::AUDIT_APPROVED
+                ? '已保存；待审供货价已撤销，按当前生效供货价结算'
+                : '已保存；已撤销该规格的待审供货价，其余变更仍待平台审核';
+        } elseif ($usePending) {
             $message = '已保存并提交资料变更审核；审核期间买家继续看到当前信息，商品不会下架';
         } elseif ($reaudit) {
             $message = $wasLive
@@ -364,15 +455,38 @@ class MerchantProductRepository
         );
         if ($instantLabels) {
             $instantNote = implode('、', $instantLabels) . '已更新（保存即生效，无需审核）';
-            $message = ($usePending || $reaudit) ? $message . '；' . $instantNote : $instantNote;
+            $message = ($usePending || $reaudit || $costPending || $hasCostCancel)
+                ? $message . '；' . $instantNote
+                : $instantNote;
+        }
+        if ($costCancelStale) {
+            $message .= '；待审供货价已被其他操作更新，本次未撤销，请返回刷新后重试';
         }
         // P0-3：保存即自动算质量分（不再等运营手动「重算」）
         $this->recalcQuality($id);
+        // 2026-12-31：回执里的待审供货价 / 剩余待审字段以落库后的待审区为准（部分撤销、只改售价库存时也如实反映）
+        $pendingCostAfter = null;
+        $pendingRemaining = [];
+        if ($costReviewRequired || $costPending || $hasCostCancel) {
+            $pendingCostAfter = \app\common\services\meishida\ProductMaterialPendingService::pendingCostOf($id);
+            $pendingRemaining = array_keys(\app\common\services\meishida\ProductMaterialPendingService::load($id));
+        }
         return [
             'product_id' => $id, 'mer_id' => $merId, 'reaudit' => $reaudit,
             'is_show' => $decision['is_show_after'],
-            'kept_online' => $usePending ? 1 : 0,
-            'pending_fields' => array_keys($pendingMaterial),
+            'kept_online' => (($usePending || $costPending || $hasCostCancel) && $wasLive) ? 1 : 0,
+            'pending_fields' => array_merge(array_keys($pendingMaterial), array_keys($costPending)),
+            'pending_remaining' => $pendingRemaining,
+            // 2026-12-31：供货价改动已写进待审区（与电脑端同一审核队列）；主表/SKU 仍是旧供货价
+            'cost_pending' => $costPending ? 1 : 0,
+            // 2026-12-31：编辑页把待审供货价改回当前生效价 → 该规格待审已撤销；只统计用户可见的撤销（改回生效价/撤商品级），
+            // 改名换键、摘除冗余商品级 cost 不算撤销
+            'cost_cancelled' => $costReverted > 0 ? 1 : 0,
+            'cost_cancelled_count' => $costReverted,
+            // 编辑页带的待审基线已过期（他人已更新待审）→ 本次没有撤销，前端提示刷新
+            'cost_cancel_stale' => $costCancelStale ? 1 : 0,
+            'cost_pending_hint' => $costPending ? '供货价修改需平台审核，审核期间按原供货价结算' : '',
+            'pending_cost' => $pendingCostAfter,
             // 2026-12-20 13:35 免审口径：主图/图集已即时写主表 + 回刷 SPU
             'instant_fields' => $instantFields,
             'instant_labels' => $instantLabels,
@@ -423,8 +537,15 @@ class MerchantProductRepository
                 if ((int)($reviewable['has_pending'] ?? 0) === 1) {
                     $this->saveAuditStatus($id, self::AUDIT_PENDING, ['reject_reason' => '']);
                     $pendingFields = array_column((array)($reviewable['pending_fields'] ?? []), 'field');
-                    $onlyCost = !empty($pendingFields)
-                        && !array_diff($pendingFields, ['cost', 'sku_cost']);
+                    // diffForReview 会把 sku_cost 展开成 sku_cost.<value_id> 行；只有供货价待审时才说「供货价」
+                    $onlyCost = !empty($pendingFields);
+                    foreach ($pendingFields as $pf) {
+                        $pf = (string)$pf;
+                        if ($pf !== 'cost' && $pf !== 'sku_cost' && strpos($pf, 'sku_cost.') !== 0) {
+                            $onlyCost = false;
+                            break;
+                        }
+                    }
                     return [
                         'product_id' => $id,
                         'is_show' => 1,
@@ -666,6 +787,29 @@ class MerchantProductRepository
         }
         unset($sku);
         $product['attrValue'] = $skus;
+
+        // 2026-12-31：供货价待审回显 —— 主表/SKU 仍是当前生效（旧）供货价，编辑页要显示「待审新价」：
+        //   · pending_cost 与审核台同源（pendingCostOf：cost_pending{old,new} + sku_diff 每规格 old→new + pending_ack 基线摘要）；
+        //   · 每个规格行始终带 cost_pending_old / cost_pending_new（无待审 = null），旧端忽略新增字段不受影响。
+        $pendingCost = null;
+        try {
+            $pendingCost = \app\common\services\meishida\ProductMaterialPendingService::pendingCostOf($id);
+        } catch (\Throwable $e) {
+            // 回显失败不能静默：不返回待审信息 → 新端不会带基线标记，保存时也不会误撤待审；记告警便于排查
+            \think\facade\Log::warning('MerchantProductRepository::detail pendingCostOf fail pid=' . $id . ' ' . $e->getMessage());
+            $pendingCost = null;
+        }
+        $product['pending_cost'] = $pendingCost;
+        $pendingByVid = [];
+        foreach ((array)($pendingCost['sku_diff'] ?? []) as $pd) {
+            $pendingByVid[(int)($pd['value_id'] ?? 0)] = $pd;
+        }
+        foreach ($product['attrValue'] as &$skuRow) {
+            $pd = $pendingByVid[(int)($skuRow['value_id'] ?? 0)] ?? null;
+            $skuRow['cost_pending_old'] = $pd ? round((float)$pd['old'], 2) : null;
+            $skuRow['cost_pending_new'] = $pd ? round((float)$pd['new'], 2) : null;
+        }
+        unset($skuRow);
 
         // 2026-12-23 取消多档位价：档位数据不再下发（前端拿到空则按规格售价展示）
         $product['tier_prices'] = [];
@@ -1339,7 +1483,7 @@ class MerchantProductRepository
             }
         }
         // 2026-12-27 老板口径：资料变更商户自行修改即可，保存即生效；只有供货价需要平台审核。
-        // 老链（小程序 / 草稿全量保存）同样不再对内容变更触发复核或待审区（供货价另由 assertCostChangeNeedsAudit 拦截）。
+        // 老链（小程序 / 草稿全量保存）同样不再对内容变更触发复核或待审区（供货价另由 splitCostForPendingLegacy 写入待审区）。
         $usePending = false;
         $keepApproved = $changed && !$auditRequired;
         $reaudit = false;
@@ -1826,27 +1970,324 @@ class MerchantProductRepository
     }
 
     /**
-     * 2026-12-20 P0：小程序链「在售商品改供货价」检测。
+     * 2026-12-31 老板拍板「小程序改供货价也走待审」：把旧链 payload 里真的变了的供货价摘成待审载荷。
      *
      * 背景：供货价 eb_store_product.cost / eb_store_product_attr_value.cost = 平台分润与商户毛利的
      *       计算基数（ProfitCalcRepository::skuCosts() 结算时实时读这两张表），因此修改必须经平台审核。
-     * 口径：小程序本期不提供「旧值 vs 待审新值」并排审核界面 → 在售商品一旦检测到**供货价真的变了**，
-     *       直接 fail-closed 拦下并指路电脑端（售价/库存仍可正常保存），绝不静默直改基数。
-     * 判定：商品级 cost 与 attrValue[]/skus[] 每个规格的 cost 都比；只拦「值真的变了」的，
-     *       整行回传但值没变的（小程序每次保存都会带全量 sku）不算修改。
+     * 口径：商品有对外生效版本时，新值写回参数由调用方落 ext.pending_payload（cost / sku_cost），
+     *       本方法把写库 payload 的供货价换回旧值（主表/SKU 保持旧值 → 审核期间仍按旧价结算）；
+     *       只有「值真的变了」的规格才进待审（整行回传但值没变不算修改）；
+     *       回传值 == 当前待审值（编辑页原样回显）→ 视为未改，不刷新待审时间、不重复提交。
+     * 撤销：新端（$pendingAware=true，编辑页输入框回显待审新价）带加载时的待审摘要 $pendingAck，
+     *       且与当前待审一致时，把某规格改回「当前生效价」保存 = 撤销该规格的待审供货价（取消键）；
+     *       基线不一致（他人已更新/清空待审）→ 不撤销，返回 stale 标记让编辑页刷新。
+     * 对齐：按身份（value_id → unique → 规格值组合 setAttrValue 同口径）逐行匹配，无法一一对应 → fail-closed；
+     *       缺 cost 键的行回填旧值（不允许 normalize 补 0 绕过审核）；改名/改键时旧键待审迁移或由新键覆盖。
      *
+     * @param array  $pendingNow     当前待审区（ProductMaterialPendingService::load 结果）
+     * @param bool   $pendingAware   客户端是否感知待审（cost_pending_aware=1）
+     * @param string $pendingAck     编辑页加载时看到的待审基线摘要（pendingCostOf.pending_ack）
+     * @return array{0:array,1:array,2:string[],3:bool,4:bool,5:int}
+     *   [改写后的写库 payload（供货价=旧值）, 待审载荷, 要撤销/迁移的 sku_cost 键, 是否撤商品级 cost, 撤销基线是否已过期, 明确撤销的项数（用户可见）]
      * @throws ValidateException
      */
-    private function assertCostChangeNeedsAudit(array $payload, array $product, int $id): void
+    private function splitCostForPendingLegacy(array $payload, array $product, int $id, array $pendingNow, bool $pendingAware, string $pendingAck = ''): array
     {
+        $svc = \app\common\services\meishida\ProductMaterialPendingService::class;
         $rows = Db::name('store_product_attr_value')->where('product_id', $id)
-            ->field('value_id,sku,cost,is_show')->order('value_id asc')->select()->toArray();
-        $oldCosts = array_map(static fn($r) => round((float)$r['cost'], 2), $rows);
+            ->field('value_id,unique,sku,cost,detail')->order('value_id asc')->select()->toArray();
 
-        $changed = false;
+        // 已有待审供货价：按行（value_id）索引，键与 costImpact/apply 同口径（sku 展示名 → unique → value_id）
+        $bySku = $byUnique = [];
+        foreach ($rows as $r) {
+            $bySku[(string)$r['sku']] = $r;
+            $byUnique[(string)$r['unique']] = $r;
+        }
+        $pendingByVid = [];
+        $pendingSkuNow = (isset($pendingNow[$svc::SKU_COST_KEY]) && is_array($pendingNow[$svc::SKU_COST_KEY]))
+            ? $pendingNow[$svc::SKU_COST_KEY] : [];
+        foreach ($pendingSkuNow as $pk => $pv) {
+            if (!is_numeric($pv)) continue;
+            $k = (string)$pk;
+            $hit = $bySku[$k] ?? ($byUnique[$k] ?? null);
+            if ($hit === null) {
+                foreach ($rows as $r) {
+                    if ((string)$r['value_id'] === $k) { $hit = $r; break; }
+                }
+            }
+            if ($hit) {
+                $pendingByVid[(int)$hit['value_id']] = ['key' => $k, 'value' => round((float)$pv, 2)];
+            }
+        }
+        // 撤销/提交基线：编辑页加载时看到的待审摘要；与当前待审不一致（他人已更新/清空/已审核）时，
+        // 既不撤销、也不拿旧页面上的数字覆盖或复活待审（stale，回执提示刷新）
+        $hasBaseline = $pendingAware && $pendingAck !== '';
+        $canCancel = $hasBaseline && hash_equals($svc::ackOf($pendingNow), $pendingAck);
+        $staleBaseline = $hasBaseline && !$canCancel;
+
+        $items = [];
+        $itemsKey = '';
+        if (isset($payload['attrValue']) && is_array($payload['attrValue'])) {
+            $items = $payload['attrValue'];
+            $itemsKey = 'attrValue';
+        } elseif (isset($payload['skus']) && is_array($payload['skus'])) {
+            $items = $payload['skus'];
+            $itemsKey = 'skus';
+        }
+        $structureErr = '规格与现有规格无法一一对应（增删或调换规格会改变供货价对应关系），请到电脑端品牌后台「商品编辑」提交平台审核；'
+            . '本次请先取消规格增删再保存（售价、库存、资料可直接在小程序保存）';
+
+        // 逐行按身份匹配（不按位置：edit() 会删旧行按 payload 顺序重建，按位置会把别行的旧价写错）
+        $matchOf = [];
+        if ($items) {
+            if (count($items) !== count($rows)) {
+                // 增删规格（结构变更）：无法把新规格的供货价逐行对到旧行 → 不能安全双轨，fail-closed
+                throw new ValidateException($structureErr);
+            }
+            $used = [];
+            $unmatched = [];
+            foreach ($items as $i => $it) {
+                if (!is_array($it)) {
+                    throw new ValidateException($structureErr);
+                }
+                $hit = null;
+                // ① value_id（PC / 带标识的调用方）
+                $vidIn = (int)($it['value_id'] ?? 0);
+                if ($vidIn > 0) {
+                    foreach ($rows as $r) {
+                        if ((int)$r['value_id'] === $vidIn) { $hit = $r; break; }
+                    }
+                }
+                // ② unique
+                if ($hit === null) {
+                    $uniqIn = is_scalar($it['unique'] ?? null) ? trim((string)$it['unique']) : '';
+                    if ($uniqIn !== '' && isset($byUnique[$uniqIn])) $hit = $byUnique[$uniqIn];
+                }
+                // ③ 规格值组合（setAttrValue 的 unique 真源，与 resolveKeepUnique 同口径）
+                if ($hit === null) {
+                    $detailIn = [];
+                    if (isset($it['detail']) && is_array($it['detail'])) {
+                        foreach ($it['detail'] as $dv) {
+                            if (is_scalar($dv)) $detailIn[] = (string)$dv;
+                        }
+                    }
+                    $comboIn = implode(',', $detailIn);
+                    if ($comboIn !== '') {
+                        foreach ($rows as $r) {
+                            if (SkuNameService::comboOfRow($r) === $comboIn) { $hit = $r; break; }
+                        }
+                    } elseif (count($rows) === 1) {
+                        // 单规格：只有一行旧数据（detail 为空）→ 直接命中
+                        $hit = $rows[0];
+                    } else {
+                        $skuIn = is_scalar($it['sku'] ?? null) ? trim((string)$it['sku']) : '';
+                        if ($skuIn !== '') {
+                            foreach ($rows as $r) {
+                                if ((string)$r['sku'] === $skuIn) { $hit = $r; break; }
+                            }
+                        }
+                    }
+                }
+                if ($hit === null || isset($used[(int)$hit['value_id']])) {
+                    $unmatched[] = $i;
+                    continue;
+                }
+                $used[(int)$hit['value_id']] = true;
+                $matchOf[$i] = $hit;
+            }
+            // 兜底（旧端改名：detail 随名称变、又不带 value_id）：未匹配行按顺序对到未占用旧行，
+            // 仅当「没传 cost 或回传 cost == 该行当前生效价」（= 本次没有改这一行的供货价）才接受；有改价却对不上身份 → fail-closed
+            if ($unmatched) {
+                // 仅对「完全没有 value_id」的旧端载荷启用兜底；新端带了 value_id 仍对不上 = 规格真的换了 → fail-closed
+                $anyVidIn = false;
+                foreach ($items as $it0) {
+                    if (is_array($it0) && (int)($it0['value_id'] ?? 0) > 0) { $anyVidIn = true; break; }
+                }
+                if ($anyVidIn) {
+                    throw new ValidateException($structureErr);
+                }
+                $freeRows = [];
+                foreach ($rows as $r) {
+                    if (!isset($used[(int)$r['value_id']])) $freeRows[] = $r;
+                }
+                if (count($unmatched) !== count($freeRows)) {
+                    throw new ValidateException($structureErr);
+                }
+                foreach ($unmatched as $ord => $i) {
+                    $it = $items[$i];
+                    $cand = $freeRows[$ord];
+                    $c = (array_key_exists('cost', $it) && is_numeric($it['cost'])) ? round((float)$it['cost'], 2) : null;
+                    if ($c !== null && abs($c - round((float)$cand['cost'], 2)) > 0.0001) {
+                        throw new ValidateException($structureErr);
+                    }
+                    // 候选行有待审供货价 → 不猜（避免把被删行的待审价迁移到新规格上）
+                    if (isset($pendingByVid[(int)$cand['value_id']])) {
+                        throw new ValidateException($structureErr);
+                    }
+                    // 回写 value_id：setAttrValue 的 resolveKeepUnique 命中旧行 → 保留原 unique
+                    // （订单明细 product_sku 存 unique、结算按 unique 挂 SKU 成本；改名若换了 unique，旧未结算订单会回落主表价）
+                    $payload[$itemsKey][$i]['value_id'] = (int)$cand['value_id'];
+                    $used[(int)$cand['value_id']] = true;
+                    $matchOf[$i] = $cand;
+                }
+            }
+        }
+
+        $pendingSku = [];
+        $pendingSkuVid = [];
+        $cancelKeys = [];
+        $dropProductCost = false;
+        $cancelStale = false;
+        $reverted = 0;
+        $rowNo = 0;
+        foreach ($matchOf as $i => $row) {
+            $rowNo++;
+            $it = $items[$i];
+            $old = round((float)$row['cost'], 2);
+            $vid = (int)$row['value_id'];
+            $pend = $pendingByVid[$vid] ?? null;
+
+            // 该行保存后的展示名（与 ProductRepository::setAttrValue 同口径：名称=组合串原样落库，自填名 clean）
+            $detailIn = [];
+            if (isset($it['detail']) && is_array($it['detail'])) {
+                foreach ($it['detail'] as $dv) {
+                    if (is_scalar($dv)) $detailIn[] = (string)$dv;
+                }
+            }
+            $combo = implode(',', $detailIn);
+            $nameRaw = $it['sku'] ?? '';
+            $nameIn = is_scalar($nameRaw) ? trim((string)$nameRaw) : '';
+            if ($nameIn === '') {
+                $key = ($combo === '' && trim((string)$row['sku']) !== '') ? (string)$row['sku'] : $combo;
+            } elseif ($nameIn === $combo) {
+                $key = $combo;
+            } else {
+                $key = SkuNameService::clean($nameIn);
+            }
+            if ($key === '') {
+                // 单规格（仅一行）且库内 sku 为空：保持空键（电脑端单规格待审即用 ""），只有多规格才回落 unique / value_id
+                if (count($rows) > 1) {
+                    $key = trim((string)$row['unique']);
+                    if ($key === '') $key = (string)$vid;
+                }
+            }
+
+            if (!array_key_exists('cost', $it) || !is_numeric($it['cost'])) {
+                // 缺省/非数字供货价：沿用当前生效价（不能经 normalize 补 0 后直接写库绕过审核）
+                $payload[$itemsKey][$i]['cost'] = $old;
+                continue;
+            }
+            $new = round((float)$it['cost'], 2);
+
+            if (abs($new - $old) <= 0.0001) {
+                // 填回「当前生效价」：
+                //   · 感知待审的新端 + 基线一致 → 明确撤销该规格待审；
+                //   · 感知待审但基线已变 → 不撤销（stale，回执提示刷新）；
+                //   · 旧端/电脑端回传同值 = 没改；若该行改过名 → 旧键待审迁移到新键，避免孤儿键
+                if ($pend) {
+                    if ($pendingAware) {
+                        if ($canCancel) { $cancelKeys[] = $pend['key']; $reverted++; }
+                        else { $cancelStale = true; }
+                    } elseif ($pend['key'] !== $key) {
+                        $cancelKeys[] = $pend['key'];
+                        if ($pend['value'] > 0 && abs($pend['value'] - $old) > 0.0001) {
+                            $pendingSku[$key] = $pend['value'];
+                            $pendingSkuVid[$key] = $vid;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ($pend && $pend['key'] === $key && abs($new - $pend['value']) <= 0.0001) {
+                // 回传值 == 当前待审值（编辑页原样回显：只改售价/库存或什么都没改就保存）→ 视为未改供货价：
+                // 不重写待审、不刷新待审时间；写库仍用旧值
+                $payload[$itemsKey][$i]['cost'] = $old;
+                continue;
+            }
+            if ($staleBaseline) {
+                // 编辑页加载的待审基线已过期（他人已把待审改成别的值 / 已撤销 / 已被审核）：本次既不能撤销、
+                // 也不能拿旧页面上的数字覆盖或复活待审 → 视为未改（写库回旧值），回执 cost_cancel_stale=1 提示刷新
+                $cancelStale = true;
+                $payload[$itemsKey][$i]['cost'] = $old;
+                continue;
+            }
+            if ($new <= 0) {
+                throw new ValidateException('供货价必须大于 0 元（第 ' . $rowNo . ' 个规格）');
+            }
+            $pendingSku[$key] = $new;
+            $pendingSkuVid[$key] = $vid;
+            // 同一规格改过名 / 换了键：旧键待审要被新键覆盖 → 先撤旧键，避免同一行两份待审
+            if ($pend && $pend['key'] !== $key) $cancelKeys[] = $pend['key'];
+            // 写库回旧值：edit() 会按旧成本重建 SKU 行 → 分润基数在审核通过前保持旧值
+            $payload[$itemsKey][$i]['cost'] = $old;
+        }
+
+        $oldProduct = round((float)($product['cost'] ?? 0), 2);
+        $productPending = null;
+        $hasPendingProductCost = isset($pendingNow[$svc::COST_KEY]);
+        if (array_key_exists('cost', $payload) && is_numeric($payload['cost'])) {
+            $newProduct = round((float)$payload['cost'], 2);
+            if (abs($newProduct - $oldProduct) <= 0.0001) {
+                if ($pendingAware && $hasPendingProductCost) {
+                    if ($canCancel) { $dropProductCost = true; $reverted++; }
+                    else { $cancelStale = true; }
+                }
+            } else {
+                if ($newProduct <= 0) {
+                    throw new ValidateException('供货价必须大于 0 元');
+                }
+                if ($hasPendingProductCost && is_numeric($pendingNow[$svc::COST_KEY] ?? null)
+                    && abs($newProduct - round((float)$pendingNow[$svc::COST_KEY], 2)) <= 0.0001) {
+                    // 商品级回传值 == 当前待审值 → 视为未改
+                    $payload['cost'] = $oldProduct;
+                } elseif ($staleBaseline) {
+                    // 基线已过期：不覆盖 / 不复活商品级待审
+                    $cancelStale = true;
+                    $payload['cost'] = $oldProduct;
+                } else {
+                    $productPending = $newProduct;
+                    $payload['cost'] = $oldProduct;
+                }
+            }
+        }
+        // 规格级有提交/迁移/撤销时：仅当商品级待审 cost 恰等于「当前待审区按全部规格（待审规格取待审值、其余取生效值）派生的最低值」
+        // ——即纯派生冗余——才摘除；否则（独立的商品级待审，与规格最低值不一致）保留，不静默丢弃
+        if (($pendingSku || $cancelKeys) && $hasPendingProductCost) {
+            $pcNow = is_numeric($pendingNow[$svc::COST_KEY] ?? null) ? round((float)$pendingNow[$svc::COST_KEY], 2) : null;
+            if ($pcNow === null) {
+                $dropProductCost = true;
+            } else {
+                // 「冗余」= 按当前待审区自身（现有 sku_cost 覆盖到各行后，未涉及规格取生效值）算出的最低值恰好等于该 COST_KEY
+                $effByVid = [];
+                foreach ($rows as $r) {
+                    $effByVid[(int)$r['value_id']] = round((float)$r['cost'], 2);
+                }
+                foreach ($pendingByVid as $vid0 => $pd0) {
+                    $effByVid[$vid0] = $pd0['value'];
+                }
+                $vals = array_values(array_filter($effByVid, static fn($c) => $c > 0));
+                $derived = $vals ? round(min($vals), 2) : null;
+                $dropProductCost = ($derived !== null && abs($pcNow - $derived) < 0.0001);
+            }
+        }
+
+        $pending = $svc::normalizeCostPayload($productPending, $pendingSku);
+        $cancelKeys = array_values(array_unique($cancelKeys));
+        if (!$pending && !$cancelKeys && !$dropProductCost) {
+            return [$payload, [], [], false, $cancelStale, $reverted];
+        }
+        return [$payload, $pending, $cancelKeys, $dropProductCost, $cancelStale, $reverted];
+    }
+
+    /**
+     * 2026-12-31：草稿/驳回未上架商品（costReviewRequired=false，改供货价直接写库、不生成待审）也要校验改价权限：
+     * 只读判定 payload 里的供货价（商品级 cost / attrValue[].cost）是否与当前生效值不同；不修改 payload。
+     */
+    private function payloadChangesCost(array $payload, array $product, int $id): bool
+    {
         if (array_key_exists('cost', $payload) && is_numeric($payload['cost'])
             && abs(round((float)$payload['cost'], 2) - round((float)($product['cost'] ?? 0), 2)) > 0.0001) {
-            $changed = true;
+            return true;
         }
         $items = [];
         if (isset($payload['attrValue']) && is_array($payload['attrValue'])) {
@@ -1854,31 +2295,58 @@ class MerchantProductRepository
         } elseif (isset($payload['skus']) && is_array($payload['skus'])) {
             $items = $payload['skus'];
         }
-        if (!$changed && $items) {
-            $costItems = [];
-            foreach ($items as $it) {
-                if (is_array($it) && array_key_exists('cost', $it)) $costItems[] = $it;
+        if (!$items) {
+            return false;
+        }
+        $rows = Db::name('store_product_attr_value')->where('product_id', $id)
+            ->field('value_id,unique,sku,cost,detail')->order('value_id asc')->select()->toArray();
+        $bySku = $byUnique = $byId = [];
+        foreach ($rows as $r) {
+            $bySku[(string)$r['sku']] = $r;
+            $byUnique[(string)$r['unique']] = $r;
+            $byId[(int)$r['value_id']] = $r;
+        }
+        foreach ($items as $it) {
+            if (!is_array($it) || !array_key_exists('cost', $it) || !is_numeric($it['cost'])) {
+                continue;
             }
-            if ($costItems && count($items) !== count($oldCosts)) {
-                // 规格结构也变了（增删规格）：结构变更本身走下架重审，供货价一并按审核口径拦下
-                $changed = true;
-            } else {
-                foreach ($items as $i => $it) {
-                    if (!is_array($it) || !array_key_exists('cost', $it)) continue;
-                    $new = round((float)$it['cost'], 2);
-                    $old = $oldCosts[$i] ?? null;
-                    if ($old === null || abs($new - $old) > 0.0001) {
-                        $changed = true;
-                        break;
+            $new = round((float)$it['cost'], 2);
+            $hit = null;
+            $vidIn = (int)($it['value_id'] ?? 0);
+            if ($vidIn > 0 && isset($byId[$vidIn])) $hit = $byId[$vidIn];
+            if ($hit === null) {
+                $uniqIn = is_scalar($it['unique'] ?? null) ? trim((string)$it['unique']) : '';
+                if ($uniqIn !== '' && isset($byUnique[$uniqIn])) $hit = $byUnique[$uniqIn];
+            }
+            if ($hit === null) {
+                $detailIn = [];
+                if (isset($it['detail']) && is_array($it['detail'])) {
+                    foreach ($it['detail'] as $dv) {
+                        if (is_scalar($dv)) $detailIn[] = (string)$dv;
                     }
                 }
+                $comboIn = implode(',', $detailIn);
+                if ($comboIn !== '') {
+                    foreach ($rows as $r) {
+                        if (SkuNameService::comboOfRow($r) === $comboIn) { $hit = $r; break; }
+                    }
+                } elseif (count($rows) === 1) {
+                    $hit = $rows[0];
+                } else {
+                    $skuIn = is_scalar($it['sku'] ?? null) ? trim((string)$it['sku']) : '';
+                    if ($skuIn !== '' && isset($bySku[$skuIn])) $hit = $bySku[$skuIn];
+                }
+            }
+            if ($hit === null) {
+                // 新增规格/对不上身份：带正数供货价 → 视为改供货价（fail-closed 判权）
+                if ($new > 0) return true;
+                continue;
+            }
+            if (abs($new - round((float)$hit['cost'], 2)) > 0.0001) {
+                return true;
             }
         }
-        if (!$changed) return;
-        throw new ValidateException(
-            '该商品的供货价修改需提交平台审核：请在电脑端品牌后台「商品编辑」里改供货价；'
-            . '小程序可直接改售价与库存。本次请先取消供货价改动再保存'
-        );
+        return false;
     }
 
     /**
@@ -3393,10 +3861,6 @@ class MerchantProductRepository
             }
             if ($zeroPrice) {
                 $warnings[] = '未设置售价：SKU ' . implode('、', $zeroPrice);
-            }
-            // 2026-12-22 B1：空价/0 价档位行不再拦提交，但要明确告诉商家「这几档没保存」。
-            if ($tierSkipped) {
-                $warnings[] = '已忽略空价格的档位：' . implode('、', array_values(array_unique($tierSkipped))) . '（未保存，如需启用请填大于 0 的价格）';
             }
             if ($noCost) {
                 $warnings[] = '未设置红线价（供货价）：SKU ' . implode('、', $noCost);

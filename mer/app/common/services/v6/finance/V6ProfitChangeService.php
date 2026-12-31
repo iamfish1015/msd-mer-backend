@@ -260,9 +260,11 @@ class V6ProfitChangeService
         }
 
         $row = $this->loadChange($changeId);
-        // 审批权限（2026-12-25）：超管全量；持 profit.change.audit 的运营仅可审「调幅 ≤10 个百分点」的变更；
-        // 新增/删除合作线、调幅 >10 个百分点仍需超管（服务层兜底，fail-closed）。
-        if (empty($ctx['is_super'])) {
+        // 审批权限（2026-12-31）：超管或持 profit.rule.edit 的账号全量可审；仅持 profit.change.audit 的账号
+        // 只可审「调幅 ≤10 个百分点」的变更（新增/删除合作线、调幅 >10 个百分点仍需 profit.rule.edit；服务层兜底，fail-closed）。
+        $fullApprover = !empty($ctx['is_super'])
+            || \app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.rule.edit');
+        if (!$fullApprover) {
             $thr = $this->approvalThreshold($row);
             if (empty($ctx['can_ops_audit'])) {
                 throw new V6WriteException(403, 'PERM_DENIED', '仅超管或已授权的运营可审批分润变更单', ['missing' => 'profit.change.audit']);
@@ -667,13 +669,13 @@ class V6ProfitChangeService
     }
 
     /**
-     * 超管直达：创建+提交+审批通过（仅 is_super；非超管抛 403）。
-     * 供 v6 profit/line/save|delete 使用（这两条路由本身挂 profit.rule.edit 红线）。
+     * 直达：创建+提交+审批通过（需 profit.rule.edit；超管天然通过）。
+     * 供 v6 profit/line/save|delete 使用（这两条路由本身挂 profit.rule.edit）。
      */
     public function lineSaveDirect(array $in, array $ctx): array
     {
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '仅超管可直接设置合作线', ['missing' => 'profit.rule.edit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.rule.edit')) {
+            throw new V6WriteException(403, 'PERM_DENIED', '设置合作线需权限「设/改分润比例与规则」（profit.rule.edit）', ['missing' => 'profit.rule.edit']);
         }
         $created = $this->lineSave($in, $ctx);
         $changeId = (int)$created['change']['change_id'];
@@ -683,8 +685,8 @@ class V6ProfitChangeService
 
     public function lineDeleteDirect(array $in, array $ctx): array
     {
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '仅超管可直接删除合作线', ['missing' => 'profit.rule.edit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.rule.edit')) {
+            throw new V6WriteException(403, 'PERM_DENIED', '删除合作线需权限「设/改分润比例与规则」（profit.rule.edit）', ['missing' => 'profit.rule.edit']);
         }
         $created = $this->lineDelete($in, $ctx);
         $changeId = (int)$created['change']['change_id'];

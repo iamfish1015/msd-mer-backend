@@ -14,7 +14,7 @@
 // |   0 待审核 --approve--> 1 已通过（待打款） --pay--> 已打款（financial_status=1）
 // |   0 待审核 --reject(必填原因)--> -1 已驳回（**同事务退回商户余额**）
 // | 铁律：
-// |   1) 通过/驳回/打款均为红线操作：路由 profit.settle.audit + 服务层 is_super 双闸；
+// |   1) 通过/驳回/打款：路由 profit.settle.audit + 服务层权限码双闸（超管或持码账号可执行）；
 // |   2) **不做自动转账**：打款只登记「已打款 + 凭证号/截图/时间」，钱由平台线下转账；
 // |   3) 每步事务 + 行锁 + 幂等（重复打款 409 / 同凭证重放 200 idempotent）；
 // |   4) 驳回必须同事务把钱退回余额（addMoney），并复核余额增量，否则整体回滚；
@@ -229,8 +229,8 @@ class V6PlatformWithdrawService
         if ($financialId <= 0) {
             throw new V6WriteException(400, 'PARAM_INVALID', '缺少提现单号 financial_id', ['field' => 'financial_id']);
         }
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '提现审批为红线操作，仅超管可执行', ['missing' => 'profit.settle.audit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            throw new V6WriteException(403, 'PERM_DENIED', '提现审批需权限「提现/打款审核」（profit.settle.audit）', ['missing' => 'profit.settle.audit']);
         }
         $reason = trim($reason);
         if (!$approve) {
@@ -367,8 +367,8 @@ class V6PlatformWithdrawService
         if ($financialId <= 0) {
             throw new V6WriteException(400, 'PARAM_INVALID', '缺少提现单号 financial_id', ['field' => 'financial_id']);
         }
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '打款登记为红线操作，仅超管可执行', ['missing' => 'profit.settle.audit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            throw new V6WriteException(403, 'PERM_DENIED', '打款登记需权限「提现/打款审核」（profit.settle.audit）', ['missing' => 'profit.settle.audit']);
         }
         $voucherNo = trim((string)($in['voucher_no'] ?? ''));
         if ($voucherNo === '') {

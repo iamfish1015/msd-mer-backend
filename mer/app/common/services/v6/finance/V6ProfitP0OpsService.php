@@ -68,7 +68,7 @@ class V6ProfitP0OpsService
             $period,
             (int)($ctx['operator_id'] ?? 0),
             (string)($in['remark'] ?? ''),
-            !empty($ctx['is_super'])
+            \app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')
         );
         $res['caliber'] = ProfitP0Caliber::block();
         return $this->ok($res);
@@ -76,8 +76,8 @@ class V6ProfitP0OpsService
 
     public function lockUnlock(array $in, array $ctx): array
     {
-        if (empty($ctx['is_super'])) {
-            throw ProfitP0Caliber::err('PERM_DENIED', '解锁仅超管可执行', 403, '', ['missing' => 'profit.settle.audit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            throw ProfitP0Caliber::err('PERM_DENIED', '解锁需权限「提现/打款审核」（profit.settle.audit）', 403, '', ['missing' => 'profit.settle.audit']);
         }
         $lockId = (int)($in['lock_id'] ?? 0);
         if ($lockId <= 0) {
@@ -119,7 +119,7 @@ class V6ProfitP0OpsService
 
     public function adjustCreate(array $in, array $ctx): array
     {
-        $res = $this->ops->createAdjust($in, (int)($ctx['operator_id'] ?? 0), (string)($ctx['request_id'] ?? ''), !empty($ctx['is_super']));
+        $res = $this->ops->createAdjust($in, (int)($ctx['operator_id'] ?? 0), (string)($ctx['request_id'] ?? ''), \app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.rule.edit'));
         $res['caliber'] = ProfitP0Caliber::block();
         return $this->ok($res);
     }
@@ -151,7 +151,7 @@ class V6ProfitP0OpsService
 
     public function disputeDecide(array $in, array $ctx): array
     {
-        $res = $this->ops->decideDispute($in, (int)($ctx['operator_id'] ?? 0), !empty($ctx['is_super']));
+        $res = $this->ops->decideDispute($in, (int)($ctx['operator_id'] ?? 0), \app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit'));
         $res['note'] = '裁定已落 profit_adjust；账单重算（version_no+1 / version_hash 更新）由 T2 账单生成触发，T3 不直写账单表';
         $res['caliber'] = ProfitP0Caliber::block();
         return $this->ok($res);

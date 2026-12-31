@@ -690,8 +690,8 @@ class V6FulfillBatchService
         }
         $remark = V6WriteSupport::cut(trim((string)($params['remark'] ?? '')), 100);
         $force = !empty($params['force']) && (string)$params['force'] !== '0';
-        if ($force && !V6PlatformPermService::isSuper($admin)) {
-            throw new V6WriteException(403, 'FORCE_REQUIRES_SUPER', '强制改派会覆盖已有配送员，仅平台超管可操作', ['field' => 'force']);
+        if ($force && !V6PlatformPermService::allows($admin, 'fulfill.batch.edit')) {
+            throw new V6WriteException(403, 'FORCE_REQUIRES_SUPER', '强制改派会覆盖已有配送员，需要「批次/交接编辑」（fulfill.batch.edit）权限', ['field' => 'force']);
         }
 
         $batch = Db::name('msd_logistics_batch')->where('batch_no', $batchNo)->find();
@@ -964,8 +964,8 @@ class V6FulfillBatchService
      */
     public function unassign(array $params, array $admin, int $adminId): array
     {
-        if (!V6PlatformPermService::isSuper($admin)) {
-            throw new V6WriteException(403, 'SUPER_ADMIN_ONLY', '撤回派单会影响配送交接，仅平台超管可操作', ['field' => 'super_admin']);
+        if (!V6PlatformPermService::allows($admin, 'fulfill.batch.edit')) {
+            throw new V6WriteException(403, 'SUPER_ADMIN_ONLY', '撤回派单会影响配送交接，需要「批次/交接编辑」（fulfill.batch.edit）权限', ['field' => 'super_admin']);
         }
         $reqMeta = V6WriteSupport::requestMeta();
         $operator = V6WriteSupport::platformOperator($admin, $adminId);

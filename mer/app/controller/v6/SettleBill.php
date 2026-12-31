@@ -18,7 +18,7 @@
 // |     （金额 = 结算单 net，状态待打款），平台超管「打款登记」后回写结算单为「已打款」；
 // |     打款口径与既有批次打款一致（凭证号 + eb_meishida_settle_pay_voucher 唯一键防重复打款）。
 // | 权限码沿用既有：读 = profit.settle.view；生成/确认 = profit.settle.view；
-// |   打款/关闭 = profit.settle.audit（红线，仅超管）。
+// |   打款/关闭 = profit.settle.audit（超管或持码账号）。
 // +----------------------------------------------------------------------
 
 namespace app\controller\v6;
@@ -98,8 +98,8 @@ class SettleBill extends BaseController
     public function markPaid()
     {
         $ctx = $this->ctx();
-        if (empty($ctx['is_super'])) {
-            return V6Support::permDenied('profit.settle.audit', '标记打款为红线操作，仅超管可执行');
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            return V6Support::permDenied('profit.settle.audit', '标记打款需权限「提现/打款审核」（profit.settle.audit）');
         }
         $res = $this->repo->markPaid(
             (int)$this->request->param('bill_id', 0),
@@ -113,8 +113,8 @@ class SettleBill extends BaseController
     public function close()
     {
         $ctx = $this->ctx();
-        if (empty($ctx['is_super'])) {
-            return V6Support::permDenied('profit.settle.audit', '关闭结算单为红线操作，仅超管可执行');
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            return V6Support::permDenied('profit.settle.audit', '关闭结算单需权限「提现/打款审核」（profit.settle.audit）');
         }
         $res = $this->repo->close(
             (int)$this->request->param('bill_id', 0),
@@ -135,8 +135,8 @@ class SettleBill extends BaseController
     public function payBatch()
     {
         $ctx = $this->ctx();
-        if (empty($ctx['is_super'])) {
-            return V6Support::permDenied('profit.settle.audit', '结算单打款登记为红线操作，仅超管可执行');
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            return V6Support::permDenied('profit.settle.audit', '结算单打款登记需权限「提现/打款审核」（profit.settle.audit）');
         }
         $res = $this->repo->payBatch((int)$this->request->param('bill_id', 0), $ctx, [
             'voucher_no' => trim((string)$this->request->param('voucher_no', '')),

@@ -6,7 +6,7 @@
 //   'v6-profit-assign.fragment.php' < 'v6.php'（'-' 0x2D < '.' 0x2E）⇒ 先注册，不会被 Route::miss 吃掉。
 // 中间件栈照抄 route/v6-profit-alliance.fragment.php：
 //   AllowOriginMiddleware → V6MaintenanceMiddleware('platform') → V6PlatformAuthMiddleware
-// 权限码：读 profit.view；写 profit.rule.edit（红线码，仅超管）。
+// 权限码：读 profit.view；审核（通过/驳回）profit.assign.audit（可授予）；平台新建/停用 profit.rule.edit。
 // -----------------------------------------------------------------------
 
 use app\common\middleware\AllowOriginMiddleware;
@@ -24,11 +24,11 @@ Route::group('v6/api', function () {
     Route::get('profit/assign/candidates', [app\controller\v6\ProfitAssign::class, 'candidates'])
         ->option(['_auth' => true, '_perm' => 'profit.view']);
 
-    // ---------------- 写：平台直建 / 审核 / 立即停用（红线码：仅超管） ----------------
+    // ---------------- 写：审核（通过/驳回）= profit.assign.audit；平台直建 / 立即停用 = profit.rule.edit ----------------
     Route::post('profit/assign/create', [app\controller\v6\ProfitAssign::class, 'create'])
         ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
     Route::post('profit/assign/audit', [app\controller\v6\ProfitAssign::class, 'audit'])
-        ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
+        ->option(['_auth' => true, '_perm' => 'profit.assign.audit']);
     Route::post('profit/assign/stop', [app\controller\v6\ProfitAssign::class, 'stop'])
         ->option(['_auth' => true, '_perm' => 'profit.rule.edit']);
 

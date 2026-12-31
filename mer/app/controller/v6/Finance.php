@@ -7,8 +7,8 @@
 // | 路由（见 route-append-weekly-pay.txt，**不改 route/v6.php 既有行**，由 lead 合并）：
 // |   GET  finance/withdraw/list     profit.settle.view   （平台看提现申请）
 // |   GET  finance/withdraw/detail   profit.settle.view
-// |   POST finance/withdraw/decide   profit.settle.audit  ← 红线：仅超管（通过/驳回，驳回必填原因）
-// |   POST finance/withdraw/pay      profit.settle.audit  ← 红线：仅超管（只登记打款，不自动转账）
+// |   POST finance/withdraw/decide   profit.settle.audit  ← 通过/驳回（驳回必填原因）
+// |   POST finance/withdraw/pay      profit.settle.audit  ← 只登记打款，不自动转账
 // |   GET  finance/reconcile/diff    profit.settle.view   （批次/明细/打款三边差异）
 // |
 // | 铁律：控制器不含 SQL；写接口 X-Idempotency-Key 幂等 + 事务 + 审计；
@@ -186,9 +186,9 @@ class Finance extends BaseController
         if ((int)$ctx['operator_id'] <= 0) {
             return json(V6WriteSupport::errBody(401, 'UNAUTHORIZED', '未登录或登录已过期'), 401);
         }
-        // 红线双闸（路由 _perm 之外再校验一次，防路由漏挂）
-        if (empty($ctx['is_super'])) {
-            return json(V6WriteSupport::errBody(403, 'PERM_DENIED', '提现审批/打款为红线操作，仅超管可执行', [
+        // 双闸（路由 _perm 之外再校验一次，防路由漏挂）：超管或持 profit.settle.audit 的账号可执行
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            return json(V6WriteSupport::errBody(403, 'PERM_DENIED', '提现审批/打款需权限「提现/打款审核」（profit.settle.audit）', [
                 'missing' => 'profit.settle.audit',
             ]), 403);
         }

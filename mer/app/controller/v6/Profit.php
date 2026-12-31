@@ -16,14 +16,14 @@
 // |   GET  profit/change/detail   profit.rule.view|profit.snapshot.view|profit.view
 // |   POST profit/change/create   profit.view                       （运营可发起，草稿）
 // |   POST profit/change/submit   profit.view                       （草稿→待审）
-// |   POST profit/change/decide   profit.rule.edit   ← 红线：仅 level=0 超管
+// |   POST profit/change/decide   profit.rule.edit|profit.change.audit（超管或持码账号；阈值见服务层）
 // |   POST profit/change/cancel   profit.view                       （本人或超管）
-// |   POST profit/line/save       profit.rule.edit   ← 红线：仅超管（走变更单+直达生效）
-// |   POST profit/line/delete     profit.rule.edit   ← 红线：仅超管
+// |   POST profit/line/save       profit.rule.edit   ← 走变更单+直达生效
+// |   POST profit/line/delete     profit.rule.edit   ←
 // |   GET  profit/settle/detail   profit.settle.view
 // |   POST profit/settle/generate profit.settle.view               （生成周批次；cron 后续接同一方法）
 // |   POST profit/settle/confirm  profit.settle.view
-// |   POST profit/settle/pay      profit.settle.audit ← 红线：仅超管
+// |   POST profit/settle/pay      profit.settle.audit ← 超管或持码账号
 // |
 // | 铁律：未登录 401 / 缺码 403+data.missing / 红线仅超管（V6PlatformPermService 已实现）；
 // |       金额整数分；写接口 X-Idempotency-Key 幂等 + 事务 + 审计；控制器不含 SQL。
@@ -321,8 +321,8 @@ class Profit extends BaseController
         return $this->write('profit/change/submit', 'profit.change.submit', $params, function (array $params, array $ctx) {
             /** @var V6ProfitChangeService $svc */
             $svc = app()->make(V6ProfitChangeService::class);
-            // 非超管不允许 auto_approve（fail-closed）
-            $auto = !empty($params['auto_approve']) && !empty($ctx['is_super']);
+            // auto_approve（直达生效）需「设/改分润比例与规则」权限码（超管天然有；fail-closed）
+            $auto = !empty($params['auto_approve']) && app(V6PlatformPermService::class)->can((array)($ctx['admin'] ?? []), 'profit.rule.edit');
             return $svc->submit((int)$params['change_id'], $ctx, $auto);
         });
     }
@@ -337,10 +337,11 @@ class Profit extends BaseController
         return $this->write('profit/change/decide', 'profit.change.decide', $params, function (array $params, array $ctx) {
             /** @var V6ProfitChangeService $svc */
             $svc = app()->make(V6ProfitChangeService::class);
-            // 2026-12-25：超管全量可审；持 profit.change.audit 的运营可审「调幅 ≤10 个百分点」的变更（阈值判定在服务层，fail-closed）
+            // 2026-12-31：超管、持 profit.rule.edit 的账号全量可审；仅持 profit.change.audit 的账号可审「调幅 ≤10 个百分点」的变更（阈值判定在服务层，fail-closed）
             $ctx['can_ops_audit'] = !empty($ctx['is_super'])
                 ? true
-                : app(V6PlatformPermService::class)->can((array)($ctx['admin'] ?? []), 'profit.change.audit');
+                : (app(V6PlatformPermService::class)->can((array)($ctx['admin'] ?? []), 'profit.rule.edit')
+                    || app(V6PlatformPermService::class)->can((array)($ctx['admin'] ?? []), 'profit.change.audit'));
             return $svc->decide((int)$params['change_id'], (int)$params['approve'], (string)$params['remark'], $ctx);
         });
     }

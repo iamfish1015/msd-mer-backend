@@ -59,10 +59,10 @@ class ProfitP0OpsRepository
      * 扎账（幂等：同一 period 重复调用返回首次结果，status 已 1/4 → STATE_CONFLICT）
      * @return array{lock:array,replayed:bool}
      */
-    public function applyLock(string $period, int $adminId, string $remark = '', bool $isSuper = false): array
+    public function applyLock(string $period, int $adminId, string $remark = '', bool $allowed = false): array
     {
-        if (!$isSuper) {
-            throw ProfitP0Caliber::err('PERM_DENIED', '仅超管可扎账', 403, '', ['missing' => 'profit.settle.audit']);
+        if (!$allowed) {
+            throw ProfitP0Caliber::err('PERM_DENIED', '扎账需权限「提现/打款审核」（profit.settle.audit）', 403, '', ['missing' => 'profit.settle.audit']);
         }
         $period = ProfitP0Caliber::assertPeriod($period);
         $existing = $this->periodLock($period);
@@ -177,10 +177,10 @@ class ProfitP0OpsRepository
     // 调整项
     // ==================================================================
 
-    public function createAdjust(array $in, int $adminId, string $requestId = '', bool $isSuper = false): array
+    public function createAdjust(array $in, int $adminId, string $requestId = '', bool $allowed = false): array
     {
-        if (!$isSuper) {
-            throw ProfitP0Caliber::err('PERM_DENIED', '调整项仅超管可新增', 403, '', ['missing' => 'profit.rule.edit']);
+        if (!$allowed) {
+            throw ProfitP0Caliber::err('PERM_DENIED', '新增调整项需权限「设/改分润比例与规则」（profit.rule.edit）', 403, '', ['missing' => 'profit.rule.edit']);
         }
         $period = ProfitP0Caliber::assertPeriod((string)($in['period'] ?? ''));
         if ($period === '') {
@@ -354,10 +354,10 @@ class ProfitP0OpsRepository
     }
 
     /** 争议裁定（生成调整项；不重算账单，见类头 ③） */
-    public function decideDispute(array $in, int $adminId, bool $isSuper = false): array
+    public function decideDispute(array $in, int $adminId, bool $allowed = false): array
     {
-        if (!$isSuper) {
-            throw ProfitP0Caliber::err('PERM_DENIED', '争议裁定仅超管可执行', 403, '', ['missing' => 'profit.settle.audit']);
+        if (!$allowed) {
+            throw ProfitP0Caliber::err('PERM_DENIED', '争议裁定需权限「提现/打款审核」（profit.settle.audit）', 403, '', ['missing' => 'profit.settle.audit']);
         }
         $disputeId = (int)($in['dispute_id'] ?? 0);
         if ($disputeId <= 0) {

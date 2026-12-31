@@ -1,8 +1,11 @@
 <?php
 // +----------------------------------------------------------------------
-// | 每食达 V6 · 平台端权限判定（9 域 56 码，来源 V5.2 方案 §二 码表）
+// | 每食达 V6 · 平台端权限判定（9 域 63 码，来源 V5.2 方案 §二 码表）
 // |   2026-12-18 追加 2 码（商品安全删除）：product.manage.delete（可授予）
 // |   / product.manage.purge（红线，仅超管）——见 CATALOG ③ 与 RED_LINE_CODES。
+// |   2026-12-31：新增 profit.assign.audit（分润设置审核通过/驳回，可授予）；
+// |     业务码 merchant.subject.edit / merchant.offline / profit.rule.edit / profit.settle.audit 移出红线，
+// |     并按 BUSINESS_FULL_ROLE_IDS 对每食达运营(21)/运营管理(22)/运营管理（除系统/账号设置）(26) 开放全部非系统业务码。
 // +----------------------------------------------------------------------
 // | 为什么要有这一层：
 // |   现有 /sys 的鉴权是「路由 name ↔ eb_system_menu 字典」，新端 /v6/api 不复用那条判定链
@@ -58,7 +61,7 @@ class V6PlatformPermService
         'merchant.buyer.auth.audit' => '买家认证审核',
         'merchant.subject.edit' => '改商户主体资料',
         'merchant.offline' => '商户下线/停业',
-        // ⑤ 分润财务 profit（7）
+        // ⑤ 分润财务 profit（8）
         'profit.view' => '看分润总览',
         'profit.rule.view' => '看分润规则/合作线',
         'profit.rule.edit' => '设/改分润比例与规则',
@@ -67,6 +70,7 @@ class V6PlatformPermService
         'profit.bill.view' => '看分润账单',
         'profit.settle.view' => '看结算/提现单',
         'profit.settle.audit' => '提现/打款审核',
+        'profit.assign.audit' => '审核分润设置（通过/驳回）',
         // ⑥ 履约 fulfill（6）
         'fulfill.board.view' => '看履约看板',
         'fulfill.batch.edit' => '批次/交接编辑',
@@ -97,18 +101,26 @@ class V6PlatformPermService
         'sys.config.edit' => '改系统配置（支付/微信/短信）',
     ];
 
-    /** 红线 8 码：永不授予非超管（写进角色映射也拒绝） */
+    /**
+     * 红线 4 码：永不授予非超管（写进角色映射也拒绝）。
+     * 2026-12-31 老板口径：业务码 merchant.subject.edit / merchant.offline / profit.rule.edit / profit.settle.audit
+     * 移出红线、改为可按角色授予；「分润设置审核通过/驳回」拆出独立非红线码 profit.assign.audit。
+     * 仍只给超管：系统/账号/配置三条 + 彻底删除商品。
+     */
     public const RED_LINE_CODES = [
-        'merchant.subject.edit',
-        'merchant.offline',
-        'profit.rule.edit',
-        'profit.settle.audit',
         'sys.admin.edit',
         'sys.role.edit',
         'sys.config.edit',
         // 彻底删除商品（不可恢复的墓碑操作）：只给超管，任何角色授予都被拒绝
         'product.manage.purge',
     ];
+
+    /**
+     * 业务全权角色（2026-12-31 老板拍板）：每食达运营(21) / 运营管理(22) / 运营管理（除系统/账号设置）(26)。
+     * 这些角色在原有「菜单节点 → 码」映射之外，追加全部「非系统域（sys.*）、非红线」的权限码，
+     * 可完整操作平台分润、分销等业务关键功能；系统域（账号/角色/配置）与红线码仍只给 level=0 超管。
+     */
+    public const BUSINESS_FULL_ROLE_IDS = [21, 22, 26];
 
     /**
      * 菜单节点 route → 权限码 映射（按真实 role21/role22 rules 校验过）。
@@ -263,6 +275,17 @@ class V6PlatformPermService
                 }
             }
         }
+        if (array_intersect($roles, self::BUSINESS_FULL_ROLE_IDS)) {
+            foreach (self::CATALOG as $code => $_) {
+                if (strpos($code, 'sys.') === 0) {
+                    continue;
+                }
+                if (in_array($code, self::RED_LINE_CODES, true)) {
+                    continue;
+                }
+                $codes[$code] = true;
+            }
+        }
         $out = array_keys($codes);
         sort($out);
         return $out;
@@ -284,6 +307,16 @@ class V6PlatformPermService
             }
             $codes = $this->codesForAdmin($admin);
             return in_array($code, $codes, true);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** 静态便捷判权：供控制器 / 服务层二次判权（与路由 _perm 同源；异常一律 false） */
+    public static function allows(array $admin, string $code): bool
+    {
+        try {
+            return app()->make(self::class)->can($admin, $code);
         } catch (\Throwable $e) {
             return false;
         }

@@ -143,6 +143,12 @@ class MerchantProductController extends BaseController
                 $payload[$key] = (string)$this->request->param($key, '');
             }
         }
+        // 2026-12-31：待审感知标记（新端编辑页回显「待审新价」；带此标记 + 基线摘要一致且把供货价改回生效价 = 撤销该规格待审供货价）
+        if ($this->request->param('cost_pending_aware', null) !== null) {
+            $payload['cost_pending_aware'] = (int)$this->request->param('cost_pending_aware', 0) === 1 ? 1 : 0;
+            $ack = trim((string)$this->request->param('cost_pending_ack', ''));
+            if ($ack !== '') $payload['cost_pending_ack'] = substr($ack, 0, 64);
+        }
         return $payload;
     }
 

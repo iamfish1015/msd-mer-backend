@@ -2333,7 +2333,13 @@ class V6MerchantProductPublishService
             $old = round((float)($oldSkus[$i]['cost'] ?? 0), 2);
             $new = round((float)($row['cost'] ?? 0), 2);
             if (abs($new - $old) < 0.0001) continue;
-            $pendingSku[(string)$oldSkus[$i]['sku']] = $new;
+            // 2026-12-31：待审键 = 保存后的规格展示名（buildProductPayload 已按 setAttrValue 同口径算好：
+            // 自填名 clean，未填用规格值组合）；改名时旧键会失配 → apply() 找不到规格而阻断通过。空则回落旧名/unique/value_id
+            $newName = is_scalar($row['sku'] ?? null) ? trim((string)$row['sku']) : '';
+            if ($newName === '') $newName = trim((string)($oldSkus[$i]['sku'] ?? ''));
+            if ($newName === '') $newName = trim((string)($row['unique'] ?? ($oldSkus[$i]['unique'] ?? '')));
+            if ($newName === '') $newName = (string)($row['value_id'] ?? ($oldSkus[$i]['value_id'] ?? ''));
+            $pendingSku[$newName] = $new;
             $repoPayload['attrValue'][$i]['cost'] = $old;
             $changed = true;
         }

@@ -302,8 +302,8 @@ class V6SettlementService
         if ($batchId <= 0) {
             throw new V6WriteException(400, 'PARAM_INVALID', '缺少 batch_id', ['field' => 'batch_id']);
         }
-        if (empty($ctx['is_super'])) {
-            throw new V6WriteException(403, 'PERM_DENIED', '标记打款为红线操作，仅超管可执行', ['missing' => 'profit.settle.audit']);
+        if (!\app\common\services\v6\V6PlatformPermService::allows((array)($ctx['admin'] ?? []), 'profit.settle.audit')) {
+            throw new V6WriteException(403, 'PERM_DENIED', '标记打款需权限「提现/打款审核」（profit.settle.audit）', ['missing' => 'profit.settle.audit']);
         }
         $voucherNo = trim((string)($voucher['voucher_no'] ?? ''));
         $voucherUrl = trim((string)($voucher['voucher_url'] ?? ''));

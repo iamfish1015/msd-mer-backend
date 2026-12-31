@@ -5,7 +5,7 @@
 // 路由：route/v6-profit-assign.fragment.php（独立 fragment，glob 升序先于 route/v6.php 载入）
 // 权限码（复用现网 CATALOG）：
 //   读：profit.view
-//   写：profit.rule.edit（红线码：仅超管）
+//   写：审核（通过/驳回）profit.assign.audit；平台新建/停用 profit.rule.edit
 // 写接口统一走 V6WriteSupport::run（X-Idempotency-Key 幂等 + 统一信封）。
 // ----------------------------------------------------------------------
 // GET  profit/assign/list?status=&mer_id=&page=&pageSize=   分页列表 + 待审核数

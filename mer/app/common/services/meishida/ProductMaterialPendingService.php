@@ -248,10 +248,18 @@ class ProductMaterialPendingService
                 'old_is_null' => $old > 0 ? 0 : 1,
             ],
             'pending_time'     => (string)Db::name(self::EXT_TABLE)->where('product_id', $productId)->value('pending_time'),
+            // 待审基线摘要（编辑页加载时下发、保存时回传 cost_pending_ack；不一致 = 待审已被他人更新，不得撤销）
+            'pending_ack'      => self::ackOf($pending),
             'sku_diff'         => $impact['sku_diff'],
             'note'             => (string)($impact['note'] ?? ''),
             'settle_note'      => (string)($impact['settle_note'] ?? ''),
         ];
+    }
+
+    /** 待审区基线摘要（编辑页加载时下发、保存时回传；不一致 = 待审已被他人更新，不得撤销） */
+    public static function ackOf(array $pending): string
+    {
+        return $pending ? md5(json_encode($pending, JSON_UNESCAPED_UNICODE)) : '';
     }
 
     /**
@@ -320,6 +328,7 @@ class ProductMaterialPendingService
             : $oldProduct;
         $skuDiff = [];
         $negative = [];
+        $matchedNew = [];
         $skuCosts = is_array($pending[self::SKU_COST_KEY] ?? null) ? $pending[self::SKU_COST_KEY] : [];
         foreach ($skuCosts as $key => $newCost) {
             // 键优先按 SKU 展示串（写入口统一用它），其次 unique，最后 value_id
@@ -327,8 +336,9 @@ class ProductMaterialPendingService
             if (!$row) continue;
             $oldCost = round((float)$row['cost'], 2);
             $newCost = round((float)$newCost, 2);
+            if ($newCost > 0) $matchedNew[(int)$row['value_id']] = $newCost;
             if (abs($newCost - $oldCost) < 0.0001) continue;
-            $label = trim((string)($row['sku'] ?? '')) !== '' ? trim((string)$row['sku']) : ('规格#' . $row['value_id']);
+            $label = trim((string)($row['sku'] ?? '')) !== '' ? trim((string)$row['sku']) : '默认规格';
             $skuDiff[] = [
                 'value_id' => (int)$row['value_id'],
                 'sku'      => $label,
@@ -341,9 +351,19 @@ class ProductMaterialPendingService
                 $negative[] = ['sku' => $label, 'price' => $price, 'cost' => $newCost];
             }
         }
-        // 只给 SKU 级新值（多规格）时：商品级「待审新值」= 本次新 SKU 供货价最低值（与 apply 落主表口径一致）
-        if (!isset($pending[self::COST_KEY]) && $skuDiff) {
-            $newProduct = min(array_map(static fn($d) => (float)$d['new'], $skuDiff));
+        // 商品级「待审新值」：
+        //   · 有 sku_cost 待审 → = 全部规格供货价（未改规格取生效值，改了取待审值）的最低值，与 apply() 落主表同口径；
+        //   · 只有商品级 cost 待审 → 取该值（$newProduct 初值）。
+        if ($skuCosts) {
+            $allNew = [];
+            foreach ($rows as $r) {
+                $vid = (int)$r['value_id'];
+                $c = array_key_exists($vid, $matchedNew) ? $matchedNew[$vid] : round((float)$r['cost'], 2);
+                if ($c > 0) $allNew[] = $c;
+            }
+            if ($allNew) {
+                $newProduct = round(min($allNew), 2);
+            }
         }
         return [
             'has_cost'        => 1,
@@ -459,9 +479,14 @@ class ProductMaterialPendingService
             return;
         }
         try {
-            Db::query('SELECT product_id FROM `' . self::EXT_TABLE . '` WHERE product_id = ? FOR UPDATE', [$productId]);
+            // 用查询构造器加锁（raw SQL 不会补 eb_ 前缀，历史写法恒报表不存在 → 行锁形同虚设）；
+            // 先锁商品行（必有），再锁扩展行 —— 首次保存时扩展行可能还不存在，只锁扩展行锁不到任何行
+            Db::name(self::PRODUCT_TABLE)->where('product_id', $productId)->lock(true)->find();
+            Db::name(self::EXT_TABLE)->where('product_id', $productId)->lock(true)->find();
         } catch (\Throwable $e) {
+            // fail-closed：拿不到锁不能继续 merge/write（否则并发保存互相覆盖/重复 insert）
             Log::warning('ProductMaterialPendingService::lock fail pid=' . $productId . ' ' . $e->getMessage());
+            throw $e;
         }
     }
 
@@ -476,6 +501,17 @@ class ProductMaterialPendingService
             return [];
         }
         $current = self::load($productId);
+        // 2026-12-31：sku_cost 按规格键逐项合并（不能顶层 array_merge 整块覆盖：
+        // 旧端/部分提交只带了部分规格时，会把其它规格的待审供货价静默清掉）
+        if (isset($values[self::SKU_COST_KEY]) && is_array($values[self::SKU_COST_KEY])
+            && isset($current[self::SKU_COST_KEY]) && is_array($current[self::SKU_COST_KEY])) {
+            // 逐键赋值：array_merge 会把「100」「750」这类纯数字规格名键重排成 0、1…（待审键失配 → apply 找不到规格）
+            $skuMerged = $current[self::SKU_COST_KEY];
+            foreach ($values[self::SKU_COST_KEY] as $k => $v) {
+                $skuMerged[$k] = $v;
+            }
+            $values[self::SKU_COST_KEY] = $skuMerged;
+        }
         $merged = array_merge($current, $values);
         self::write($productId, $merged);
         return $merged;
@@ -561,6 +597,38 @@ class ProductMaterialPendingService
     }
 
     /**
+     * 2026-12-31：编辑页把某个规格的供货价改回「当前生效价」保存 = 撤销该规格的待审供货价。
+     * 只动待审区里的 sku_cost / cost 键，其余字段原样保留；返回剩余待审字段集（空数组 = 待审区已清空）。
+     *
+     * @param string[] $skuKeys         要撤销的 sku_cost 键（与 costImpact/apply 同键）
+     * @param bool     $dropProductCost 是否一并撤销商品级 cost 待审
+     * @return array 剩余待审字段集（空数组 = 已清空；调用方据此决定是否把审核态复位「已通过」）
+     */
+    public static function dropCostEntries(int $productId, array $skuKeys, bool $dropProductCost = false): array
+    {
+        if (!self::supported()) {
+            return [];
+        }
+        $pending = self::load($productId);
+        if (!$pending) {
+            return [];
+        }
+        if (!empty($pending[self::SKU_COST_KEY]) && is_array($pending[self::SKU_COST_KEY])) {
+            foreach ($skuKeys as $k) {
+                unset($pending[self::SKU_COST_KEY][(string)$k]);
+            }
+            if (empty($pending[self::SKU_COST_KEY])) {
+                unset($pending[self::SKU_COST_KEY]);
+            }
+        }
+        if ($dropProductCost) {
+            unset($pending[self::COST_KEY]);
+        }
+        self::write($productId, $pending);
+        return $pending;
+    }
+
+    /**
      * 审核通过：把待审值一次性合并进主表 + 合规扩展 + SPU + 详情，然后清空待审区。
      * 幂等：pending 为空时直接返回 []（重复通过 / 首次上架都不会重复执行）。
      * 调用方负责事务；本方法内部先 take lock 再重读，并发审核见注释②。
@@ -614,20 +682,34 @@ class ProductMaterialPendingService
                 $bySku[(string)$r['sku']] = (int)$r['value_id'];
             }
             $applied = [];
+            $missingKeys = [];
             foreach ($skuCosts as $key => $cost) {
                 $k = (string)$key;
                 // 键优先按 SKU 展示串（PC/小程序两条链都能稳定给出），其次 unique，最后 value_id
                 $vid = $bySku[$k] ?? ($byUnique[$k] ?? ($byId[(int)$k] ?? 0));
                 if ($vid <= 0) {
-                    Log::warning('ProductMaterialPending apply sku cost: sku not found pid=' . $productId . ' key=' . $key);
+                    $missingKeys[] = $k;
                     continue;
                 }
                 Db::name('store_product_attr_value')->where('product_id', $productId)->where('value_id', $vid)
                     ->update(['cost' => $cost]);
                 $applied[] = $cost;
             }
-            if ($applied && $productCost === null) {
-                $productCost = min($applied);
+            if ($missingKeys) {
+                // fail-closed：有规格对不上就中止本次通过（调用方事务回滚、待审保留），
+                // 不能跳过该规格再清空待审 → 否则调价静默丢失却提示「新信息已生效」
+                Log::warning('ProductMaterialPending apply sku cost: sku not found pid=' . $productId . ' keys=' . implode('|', $missingKeys));
+                throw new \think\exception\ValidateException('待审供货价中有规格已不存在（' . implode('、', $missingKeys) . '），本次审核未生效；请驳回后让商家重新提交');
+            }
+            if ($applied) {
+                // 主表 cost = 该商品全部 SKU 供货价的最低值（含本次未改的规格），不能只按本次写入的 SKU 取 min
+                $allCosts = Db::name('store_product_attr_value')->where('product_id', $productId)->column('cost');
+                $valid = [];
+                foreach ($allCosts as $c) {
+                    $c = round((float)$c, 2);
+                    if ($c > 0) $valid[] = $c;
+                }
+                $productCost = $valid ? round(min($valid), 2) : min($applied);
             }
         }
         if ($productCost !== null) {
@@ -762,6 +844,11 @@ class ProductMaterialPendingService
                 $old = round((float)($p['cost'] ?? 0), 2);
                 $new = round((float)$v, 2);
                 if (abs($new - $old) < 0.0001) continue;
+                // 2026-12-31：有 sku_cost 待审时，apply()/costImpact() 一律按全部规格最低值派生主表 cost（忽略商品级 COST_KEY），
+                // 商品级「旧→新」行不会按它生效 → 一律不展示，避免审核台出现与实际落库不一致的条目
+                if (!empty($pending[self::SKU_COST_KEY]) && is_array($pending[self::SKU_COST_KEY])) {
+                    continue;
+                }
                 $out[] = [
                     'field'    => $k,
                     'label'    => '供货价（商品）',
@@ -913,6 +1000,10 @@ class ProductMaterialPendingService
                 }
                 // 供货价：商品级与主表 cost 比；SKU 级取待审最低值与主表 cost 比（逐 SKU 精确对比留给详情页）
                 if ($k === self::COST_KEY) {
+                    // 2026-12-31：同时有 sku_cost 待审时商品级 cost 为派生冗余（与详情 diffForReview 同口径，不重复计数）
+                    if (!empty($payloads[$pid]['pending'][self::SKU_COST_KEY]) && is_array($payloads[$pid]['pending'][self::SKU_COST_KEY])) {
+                        continue;
+                    }
                     $old = round((float)($p['cost'] ?? 0), 2);
                     if (is_numeric($v) && abs(round((float)$v, 2) - $old) >= 0.0001) {
                         $fields[] = ['field' => $k, 'label' => self::FIELD_LABELS[$k] ?? $k];
